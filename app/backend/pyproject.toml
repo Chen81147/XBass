@@ -1,0 +1,14 @@
+[project]
+name = "xbass-backend"
+version = "0.1.0"
+description = "XBass local API: audio -> bass tab"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "python-multipart>=0.0.9",
+  "mido>=1.3",
+]
+
+[tool.uv]
+package = false

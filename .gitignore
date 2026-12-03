@@ -1,0 +1,28 @@
+.DS_Store
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Local media / model caches / outputs
+data/input/*
+data/output/*
+.cache/
+*.log
+scripts/logs/
+
+# Third-party source checkouts (see vendor/README.md)
+vendor/*
+!vendor/README.md
+
+# Local env
+.env
+.env.local
