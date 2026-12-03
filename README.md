@@ -4,10 +4,11 @@
 
 ## 状态（2026-12-03）
 
-- 阶段：**POC 已跑通**
+- 阶段：**POC + 最小编辑器已跑通**
 - 已验证链路：`Dettato（30s 真实歌曲）→ MIDI → alphaTex → .gp（GP7）`
 - 已验证：生成的 `.gp` 能被 alphaTab 重新读取，4 弦贝斯调弦 `G2 D2 A1 E1`，Guitar Pro 8 已安装可人工打开确认
-- 未完成：MuScriptor（权重 gated，需要 HF token）、浏览器编辑器、GP5 导出、MuseScore 4
+- 已验证：浏览器里上传 → 渲染标准谱+四线谱 → 点击音符 → 改弦/改品 → 撤销 → 导出 GP7（Playwright E2E 通过）
+- 未完成：MuScriptor（权重 gated，需要 HF token）、GP5 导出、波形同步、MuseScore 4
 
 ## 目录
 
@@ -42,6 +43,30 @@ scripts/poc_muscriptor.sh data/input/your-song.wav small
 
 > HuggingFace 直连不可用时，脚本默认走 `HF_ENDPOINT=https://hf-mirror.com`。
 > PyPI 直连慢时，`setup.sh` 默认走阿里云镜像。
+
+## 最小编辑器
+
+```bash
+# 终端 1：API
+cd app/backend
+.venv/bin/uvicorn main:app --reload --port 8000
+
+# 终端 2：前端
+cd app/web
+npm run dev
+# 打开 http://localhost:5173
+```
+
+功能：
+
+- 上传音频，后台跑 Dettato，轮询进度
+- alphaTab 渲染标准谱 + 四线谱
+- 播放/暂停/停止、0.5–1.5x 变速
+- 点击音符，在左侧改弦/改品，“应用”后重绘
+- 撤销
+- 导出 GP7，并把编辑后的 `.gp` 存回项目目录
+
+![编辑器截图](docs/ui-editor.png)
 
 ## 当前流水线
 

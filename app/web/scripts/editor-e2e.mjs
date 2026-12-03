@@ -1,0 +1,80 @@
+#!/usr/bin/env node
+/** Editor interaction smoke test. Requires dev servers + a finished project. */
+import fs from "node:fs";
+import { chromium } from "playwright-core";
+
+const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const PROJECT = process.env.E2E_PROJECT || "05482624";
+const URL = "http://127.0.0.1:5173/";
+
+const browser = await chromium.launch({ executablePath: CHROME, headless: true });
+const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+const errors = [];
+page.on("pageerror", (e) => errors.push(String(e)));
+page.on("console", (m) => {
+  if (m.type() === "error" && !m.text().includes("404")) errors.push(m.text());
+});
+
+await page.goto(URL, { waitUntil: "domcontentloaded" });
+await page.waitForFunction(() => !!window.__xbassApi, null, { timeout: 15000 });
+await page.evaluate((id) => window.__xbassApi.load(`/api/projects/${id}/gp`), PROJECT);
+await page.waitForTimeout(2500);
+
+const picked = await page.evaluate(() => {
+  const api = window.__xbassApi;
+  const staff = api.score.tracks[0].staves[0];
+  const bar = staff.bars.find((b) =>
+    b.voices[0].beats.some((x) => x.notes.length > 0),
+  );
+  const beat = bar.voices[0].beats.find((x) => x.notes.length > 0);
+  const note = beat.notes[0];
+  window.__xbassSelectNote(note);
+  return { fret: note.fret, string: note.string, bar: bar.index + 1 };
+});
+console.log("picked:", picked);
+await page.waitForTimeout(500);
+
+const newFret = (picked.fret + 2) % 12;
+await page.locator(".inspector input[type=number]").nth(1).fill(String(newFret));
+await page.getByRole("button", { name: "应用" }).click();
+await page.waitForTimeout(300);
+
+const after = await page.evaluate(() => {
+  const api = window.__xbassApi;
+  const staff = api.score.tracks[0].staves[0];
+  const bar = staff.bars.find((b) =>
+    b.voices[0].beats.some((x) => x.notes.length > 0),
+  );
+  const beat = bar.voices[0].beats.find((x) => x.notes.length > 0);
+  return beat.notes[0].fret;
+});
+console.log("after edit:", after);
+
+await page.getByRole("button", { name: "撤销" }).click();
+await page.waitForTimeout(300);
+const restored = await page.evaluate(() => {
+  const api = window.__xbassApi;
+  const staff = api.score.tracks[0].staves[0];
+  const bar = staff.bars.find((b) =>
+    b.voices[0].beats.some((x) => x.notes.length > 0),
+  );
+  const beat = bar.voices[0].beats.find((x) => x.notes.length > 0);
+  return beat.notes[0].fret;
+});
+console.log("restored:", restored);
+
+const [download] = await Promise.all([
+  page.waitForEvent("download", { timeout: 30000 }),
+  page.getByRole("button", { name: "导出 GP7" }).click(),
+]);
+const path = await download.path();
+const size = path ? fs.statSync(path).size : 0;
+console.log("download:", download.suggestedFilename(), size, "bytes");
+
+await page.getByRole("button", { name: "应用" }).scrollIntoViewIfNeeded().catch(() => {});
+await page.screenshot({ path: "/Users/cody/music/xbass/docs/ui-editor.png", fullPage: true });
+console.log("errors:", errors);
+await browser.close();
+
+const ok = after === newFret && restored === picked.fret && size > 1000 && errors.length === 0;
+process.exit(ok ? 0 : 1);
