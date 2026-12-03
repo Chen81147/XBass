@@ -83,5 +83,6 @@ alphaTex 片段：
 ## 文档
 
 - [技术调研（2026-12 复核版）](docs/音频转GuitarPro谱-技术调研.md)
+- [POC 记录（2026-12-03）](docs/POC-2026-12-03.md)
 - [评测说明](eval/README.md)
 - [第三方源码说明](vendor/README.md)
