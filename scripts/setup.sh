@@ -20,8 +20,23 @@ uv python install 3.11
 
 echo "==> Python venv + engines"
 uv venv --python 3.11 .venv
-uv pip install --python .venv/bin/python -e vendor/muscriptor
-uv pip install --python .venv/bin/python -e vendor/dettato
+
+if [ -d vendor/dettato ]; then
+  uv pip install --python .venv/bin/python -e vendor/dettato
+else
+  echo "vendor/dettato is missing. See README '获取第三方源码'." >&2
+  exit 1
+fi
+
+if [ -d vendor/muscriptor ]; then
+  uv pip install --python .venv/bin/python -e vendor/muscriptor
+else
+  echo "==> vendor/muscriptor not found; skipping optional MuScriptor"
+fi
+
+# Beat This! runs locally to detect the BPM of the original recording. It is
+# small (~77 MB checkpoint, fetched on first use) and does not upload audio.
+uv pip install --python .venv/bin/python "beat-this>=1.1,<2"
 
 echo "==> backend venv"
 (cd app/backend && uv venv --python 3.11 && uv pip install -e .)

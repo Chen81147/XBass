@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,9 +28,84 @@ TUNINGS: dict[str, list[int]] = {
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
+# The 12 major keys the UI offers, ordered around the circle of fifths.
+# (display name, pitch class, alphaTex key-signature token)
+MAJOR_KEYS: list[tuple[str, int, str]] = [
+    ("C", 0, "c"),
+    ("G", 7, "g"),
+    ("D", 2, "d"),
+    ("A", 9, "a"),
+    ("E", 4, "e"),
+    ("B", 11, "b"),
+    ("F#", 6, "f#"),
+    ("C#", 1, "c#"),
+    ("F", 5, "f"),
+    ("Bb", 10, "bb"),
+    ("Eb", 3, "eb"),
+    ("Ab", 8, "ab"),
+]
+
+# Krumhansl-Schmuckler major-key profile. Used to find the *source* key of the
+# transcription so that changing the key in the UI is a real transposition
+# rather than an arbitrary shift from C.
+_MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+
 
 def midi_name(pitch: int) -> str:
     return f"{NOTE_NAMES[pitch % 12]}{pitch // 12 - 1}"
+
+
+def _key_by_name(name: str) -> tuple[str, int, str] | None:
+    wanted = name.strip().lower().replace("♯", "#").replace("♭", "b")
+    aliases = {
+        "db": "c#", "c#": "c#",
+        "gb": "f#", "f#": "f#",
+        "a#": "bb", "bb": "bb",
+        "d#": "eb", "eb": "eb",
+        "g#": "ab", "ab": "ab",
+    }
+    wanted = aliases.get(wanted, wanted)
+    for key in MAJOR_KEYS:
+        if key[0].lower() == wanted or key[2] == wanted:
+            return key
+    return None
+
+
+def _correlation(a: list[float], b: list[float]) -> float:
+    mean_a = sum(a) / len(a)
+    mean_b = sum(b) / len(b)
+    num = sum((x - mean_a) * (y - mean_b) for x, y in zip(a, b))
+    den_a = math.sqrt(sum((x - mean_a) ** 2 for x in a))
+    den_b = math.sqrt(sum((y - mean_b) ** 2 for y in b))
+    return num / (den_a * den_b) if den_a and den_b else 0.0
+
+
+def detect_key(notes: list[Note]) -> tuple[str, int, str]:
+    """Estimate the major key of the bass line (best-effort)."""
+    if not notes:
+        return MAJOR_KEYS[0]
+    histogram = [0.0] * 12
+    for note in notes:
+        histogram[note.pitch % 12] += max(0.05, note.end - note.start)
+    best_key = MAJOR_KEYS[0]
+    best_score = -2.0
+    for key in MAJOR_KEYS:
+        tonic = key[1]
+        profile = [_MAJOR_PROFILE[(pc - tonic) % 12] for pc in range(12)]
+        score = _correlation(histogram, profile)
+        if score > best_score:
+            best_score = score
+            best_key = key
+    return best_key
+
+
+def transpose_notes(notes: list[Note], semitones: int) -> list[Note]:
+    if semitones == 0:
+        return notes
+    return [
+        Note(note.start, note.end, note.pitch + semitones, note.velocity)
+        for note in notes
+    ]
 
 
 @dataclass
@@ -71,18 +147,66 @@ def first_bpm(tempos: list[tuple[int, int]]) -> float:
     return 60_000_000 / tempos[0][1]
 
 
+BASS_PROGRAMS = set(range(32, 40))  # GM acoustic/electric/fretless/slap bass
+
+
+def _track_info(track) -> tuple[str, int | None, bool, list[int]]:
+    name = ""
+    program: int | None = None
+    is_drum = False
+    pitches: list[int] = []
+    for msg in track:
+        if msg.type == "track_name":
+            name = msg.name or ""
+        elif msg.type == "program_change":
+            program = msg.program
+        elif msg.type in ("note_on", "note_off") and getattr(msg, "channel", 0) == 9:
+            is_drum = True
+        if msg.type == "note_on" and msg.velocity > 0:
+            pitches.append(msg.note)
+    return name, program, is_drum, pitches
+
+
+def select_tracks(tracks, wanted: str | None):
+    """Pick the bass track even if chunked grouping named it differently.
+
+    Priority: name contains "bass" -> GM bass program -> lowest median pitch
+    among pitched, non-drum tracks -> any non-drum track -> everything.
+    """
+    if not wanted:
+        return list(tracks)
+    wanted_l = wanted.lower()
+    infos = [(track, *_track_info(track)) for track in tracks]
+
+    by_name = [track for track, name, _, _, _ in infos if wanted_l in name.lower()]
+    if by_name:
+        return by_name
+
+    by_program = [
+        track for track, _, program, is_drum, _ in infos
+        if program in BASS_PROGRAMS and not is_drum
+    ]
+    if by_program:
+        return by_program
+
+    pitched = [
+        (track, pitches) for track, _, _, is_drum, pitches in infos
+        if not is_drum and pitches
+    ]
+    if pitched:
+        return [min(pitched, key=lambda item: sum(item[1]) / len(item[1]))[0]]
+
+    non_drum = [track for track, _, _, is_drum, _ in infos if not is_drum]
+    return non_drum or [track for track, *_ in infos]
+
+
 def parse_notes(path: Path, track_filter: str | None) -> tuple[list[Note], float]:
     mid = mido.MidiFile(path)
     tempos = tempo_map(mid)
 
-    tracks = mid.tracks
-    if track_filter:
-        wanted = track_filter.lower()
-        selected = [t for t in tracks if any(
-            m.type == "track_name" and wanted in m.name.lower() for m in t
-        )]
-        if selected:
-            tracks = selected
+    tracks = select_tracks(mid.tracks, track_filter)
+    names = [name or "(unnamed)" for name, _, _, _ in (_track_info(t) for t in tracks)]
+    print(f"selected track(s): {', '.join(names)}", file=sys.stderr)
 
     notes: list[Note] = []
     for track in tracks:
@@ -221,15 +345,22 @@ def emit_rest(n16: int) -> list[str]:
 
 
 def to_alphatex(notes: list[Note], frets: list[tuple[int, int]], tuning: list[int],
-                bpm: float, title: str, artist: str) -> str:
+                bpm: float, title: str, artist: str, key_token: str) -> str:
     high_to_low = list(reversed(tuning))
     lines = [
         f'\\title "{title}"',
         f'\\artist "{artist}"',
         f"\\tempo {bpm:.0f}",
         "\\ts (4 4)",
+        # Natural-major key signature. alphaTex's \ks takes a single token that
+        # encodes both the tonic and the mode ("d" == D major, "bb" == Bb major).
+        # The score is transposed so the accidentals match the sounding notes.
+        f"\\ks {key_token}",
         f"\\tuning ({' '.join(midi_name(p) for p in high_to_low)})",
         '\\track ("Bass" "Bass") { instrument electricbass }',
+        # Bass parts belong on the bass (F) clef. alphaTab inherits the clef
+        # for all following bars, so one directive is enough.
+        "\\clef bass",
     ]
 
     # Quantize to a 16th grid. 1 beat = 4 sixteenths.
@@ -293,19 +424,46 @@ def main() -> None:
     ap.add_argument("--tuning", default="4", choices=sorted(TUNINGS))
     ap.add_argument("--track", default="bass", help="track name filter, empty = all")
     ap.add_argument("--bpm", type=float, default=None, help="override detected tempo")
+    ap.add_argument(
+        "--key",
+        default=None,
+        help="target major key (C, G, D, A, E, B, F#, C#, F, Bb, Eb, Ab); "
+        "omit to keep the detected original key",
+    )
     args = ap.parse_args()
 
     notes, bpm = parse_notes(args.midi, args.track or None)
     if args.bpm:
         bpm = args.bpm
+
+    source_key = detect_key(notes)
+    target_key = _key_by_name(args.key) if args.key else source_key
+    if target_key is None:
+        raise SystemExit(f"unknown major key: {args.key!r}")
+
+    delta = (target_key[1] - source_key[1]) % 12
+    if delta > 6:
+        delta -= 12
+    notes = transpose_notes(notes, delta)
+    print(
+        f"key: {source_key[0]} major -> {target_key[0]} major "
+        f"({delta:+d} semitones)",
+        file=sys.stderr,
+    )
+
     tuning = TUNINGS[args.tuning]
     frets = assign_fret(notes, tuning)
-    tex = to_alphatex(notes, frets, tuning, bpm, args.title, args.artist)
+    tex = to_alphatex(
+        notes, frets, tuning, bpm, args.title, args.artist, target_key[2]
+    )
 
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(tex, encoding="utf-8")
-        print(f"wrote {args.output} ({len(notes)} notes, {bpm:.1f} BPM)")
+        print(
+            f"wrote {args.output} ({len(notes)} notes, {bpm:.1f} BPM, "
+            f"{target_key[0]} major)"
+        )
     else:
         print(tex)
 
