@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 /** Editor interaction smoke test. Requires dev servers + a finished project. */
 import fs from "node:fs";
+import nodePath from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const PROJECT = process.env.E2E_PROJECT || "05482624";
 const URL = "http://127.0.0.1:5173/";
+const ROOT = nodePath.resolve(nodePath.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -67,12 +70,12 @@ const [download] = await Promise.all([
   page.waitForEvent("download", { timeout: 30000 }),
   page.getByRole("button", { name: "导出 GP7" }).click(),
 ]);
-const path = await download.path();
-const size = path ? fs.statSync(path).size : 0;
+const filePath = await download.path();
+const size = filePath ? fs.statSync(filePath).size : 0;
 console.log("download:", download.suggestedFilename(), size, "bytes");
 
 await page.getByRole("button", { name: "应用" }).scrollIntoViewIfNeeded().catch(() => {});
-await page.screenshot({ path: "/Users/cody/music/xbass/docs/ui-editor.png", fullPage: true });
+await page.screenshot({ path: nodePath.join(ROOT, "docs/ui-editor.png"), fullPage: true });
 console.log("errors:", errors);
 await browser.close();
 
