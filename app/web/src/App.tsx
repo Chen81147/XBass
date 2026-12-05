@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import * as alphaTab from "@coderline/alphatab";
 
 type JobStatus = "queued" | "running" | "done" | "error" | "interrupted";
@@ -55,9 +55,101 @@ const LAST_JOB_KEY = "xbass:lastJobId";
 const THEME_KEY = "xbass:theme";
 const KEY_PREFIX = "xbass:key:";
 const STAVE_KEY = "xbass:staveProfile";
+const PLAYBACK_KEY = "xbass:playback";
+const SIDEBAR_KEY = "xbass:sidebarCollapsed";
+const RAIL_KEY = "xbass:railCollapsed";
+const PLAYBACK_VERSION = 2;
+
+// The note editor is still under development. Keep the implementation below
+// intact but hide it until the remaining issues are fixed.
+const NOTE_EDITOR_ENABLED = false;
 
 type StaveMode = "scoreTab" | "tab";
-type RailTab = "score" | "note";
+type RailTab = "score" | "note" | "settings";
+
+type PlaybackPrefs = {
+  timbre: string;
+  volume: number;
+  metronome: boolean;
+  countIn: boolean;
+  looping: boolean;
+  speed: number;
+};
+
+const DEFAULT_PLAYBACK: PlaybackPrefs = {
+  timbre: "33",
+  volume: 1,
+  metronome: false,
+  countIn: false,
+  looping: false,
+  speed: 1,
+};
+
+function loadPlaybackPrefs(): PlaybackPrefs {
+  try {
+    const raw = localStorage.getItem(PLAYBACK_KEY);
+    if (!raw) return { ...DEFAULT_PLAYBACK };
+    const data = JSON.parse(raw) as Partial<PlaybackPrefs> & { version?: number };
+    const volume =
+      typeof data.volume === "number" ? data.volume : DEFAULT_PLAYBACK.volume;
+    const speed = typeof data.speed === "number" ? data.speed : DEFAULT_PLAYBACK.speed;
+    return {
+      timbre: typeof data.timbre === "string" ? data.timbre : DEFAULT_PLAYBACK.timbre,
+      volume: Math.min(1, Math.max(0, volume)),
+      // Migration: older builds could leave the metronome enabled. Reset it
+      // once, then keep respecting the user's explicit toggle.
+      metronome: data.version === PLAYBACK_VERSION && data.metronome === true,
+      countIn: data.countIn === true,
+      looping: data.looping === true,
+      speed: Math.min(1.5, Math.max(0.5, speed)),
+    };
+  } catch {
+    return { ...DEFAULT_PLAYBACK };
+  }
+}
+
+// General MIDI bass programs (0-based) available in the bundled Sonivox soundfont.
+const TIMBRES: { program: number; label: string }[] = [
+  { program: 32, label: "原声贝斯" },
+  { program: 33, label: "指弹电贝斯" },
+  { program: 34, label: "拨片电贝斯" },
+  { program: 35, label: "无品贝斯" },
+  { program: 36, label: "Slap 贝斯 1" },
+  { program: 37, label: "Slap 贝斯 2" },
+  { program: 38, label: "合成贝斯 1" },
+  { program: 39, label: "合成贝斯 2" },
+  { program: 43, label: "低音提琴" },
+];
+
+const NOTE_HIGHLIGHT_COLOR = new alphaTab.model.Color(220, 38, 38);
+const NOTE_HIGHLIGHT_ELEMENTS = [
+  alphaTab.model.NoteSubElement.StandardNotationNoteHead,
+  alphaTab.model.NoteSubElement.StandardNotationAccidentals,
+  alphaTab.model.NoteSubElement.StandardNotationEffects,
+  alphaTab.model.NoteSubElement.GuitarTabFretNumber,
+  alphaTab.model.NoteSubElement.GuitarTabEffects,
+];
+
+function playCountInClick(
+  context: AudioContext,
+  when: number,
+  accent: boolean,
+  volume: number,
+) {
+  const level = Math.max(0, Math.min(0.35, volume * 0.3));
+  if (level <= 0) return;
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  oscillator.type = "triangle";
+  oscillator.frequency.setValueAtTime(accent ? 1320 : 880, when);
+  gain.gain.setValueAtTime(0.0001, when);
+  gain.gain.exponentialRampToValueAtTime(level, when + 0.004);
+  gain.gain.exponentialRampToValueAtTime(0.0001, when + 0.07);
+  oscillator.connect(gain);
+  gain.connect(context.destination);
+  oscillator.start(when);
+  oscillator.stop(when + 0.09);
+}
 
 // The 12 natural-major keys the UI offers. `sig` matches alphaTab's
 // KeySignature enum (circle of fifths, C = 0).
@@ -329,31 +421,34 @@ function stageSub(stage: StageInfo, job: Job | null): string {
   if (stage.status === "failed") return "失败";
   if (stage.status === "aborted") return "中断";
   if (stage.status === "skipped") return "跳过";
-  return "等待";
+  return "";
 }
 
 function PipelineOverview({ stages, job }: { stages: StageInfo[]; job: Job | null }) {
   return (
     <ol className={`pipeline ${job?.status ?? "queued"}`} aria-label="任务流程">
-      {stages.map((stage, index) => (
-        <li key={stage.key} className={`pipe-node ${stage.status}`}>
-          <span className="pipe-dot" aria-hidden="true">
-            {stage.status === "success" ? (
-              <svg viewBox="0 0 24 24">
-                <path d="M5 12.5 10 17l9-9" />
-              </svg>
-            ) : stage.status === "failed" || stage.status === "aborted" ? (
-              <span>!</span>
-            ) : index === stages.findIndex((item) => item.status === "running") ? (
-              <span className="pipe-spinner" />
-            ) : null}
-          </span>
-          <span className="pipe-copy">
-            <span className="pipe-label">{stage.label}</span>
-            <span className="pipe-sub">{stageSub(stage, job)}</span>
-          </span>
-        </li>
-      ))}
+      {stages.map((stage, index) => {
+        const sub = stageSub(stage, job);
+        return (
+          <li key={stage.key} className={`pipe-node ${stage.status}`}>
+            <span className="pipe-dot" aria-hidden="true">
+              {stage.status === "success" ? (
+                <svg viewBox="0 0 24 24">
+                  <path d="M5 12.5 10 17l9-9" />
+                </svg>
+              ) : stage.status === "failed" || stage.status === "aborted" ? (
+                <span>!</span>
+              ) : index === stages.findIndex((item) => item.status === "running") ? (
+                <span className="pipe-spinner" />
+              ) : null}
+            </span>
+            <span className="pipe-copy">
+              <span className="pipe-label">{stage.label}</span>
+              {sub ? <span className="pipe-sub">{sub}</span> : null}
+            </span>
+          </li>
+        );
+      })}
     </ol>
   );
 }
@@ -411,16 +506,25 @@ export default function App() {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const exportRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<any>(null);
   const pollRef = useRef<number | null>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
   const selectedRef = useRef<any>(null);
-  const originalColorRef = useRef<any>(undefined);
+  const highlightRef = useRef<{
+    note: any;
+    hadStyle: boolean;
+    colors: Map<number, any>;
+  } | null>(null);
   const historyRef = useRef<HistoryItem[]>([]);
   const jobRef = useRef<Job | null>(null);
   const jobIdRef = useRef<string | null>(null);
   const currentKeyRef = useRef("C");
   const lastPositionRef = useRef(0);
+  const baseProgramRef = useRef<number | null>(null);
+  const countInTimersRef = useRef<number[]>([]);
+  const countInAudioRef = useRef<AudioContext | null>(null);
+  const countInTokenRef = useRef(0);
 
   const [jobId, setJobId] = useState<string | null>(null);
   const [job, setJob] = useState<Job | null>(null);
@@ -432,7 +536,21 @@ export default function App() {
   const [fret, setFret] = useState(0);
   const [string, setString] = useState(1);
   const [playing, setPlaying] = useState(false);
-  const [speed, setSpeed] = useState(1);
+  const [speed, setSpeed] = useState(() => loadPlaybackPrefs().speed);
+  const [timbre, setTimbre] = useState(() => loadPlaybackPrefs().timbre);
+  const timbreRef = useRef(timbre);
+  const [volume, setVolume] = useState(() => loadPlaybackPrefs().volume);
+  const [metronome, setMetronome] = useState(() => loadPlaybackPrefs().metronome);
+  const [countIn, setCountIn] = useState(() => loadPlaybackPrefs().countIn);
+  const [looping, setLooping] = useState(() => loadPlaybackPrefs().looping);
+  const [countInBeat, setCountInBeat] = useState(0);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => localStorage.getItem(SIDEBAR_KEY) === "1",
+  );
+  const [railCollapsed, setRailCollapsed] = useState(
+    () => localStorage.getItem(RAIL_KEY) === "1",
+  );
+  const [exportOpen, setExportOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [uploadSeconds, setUploadSeconds] = useState<number | null>(null);
@@ -495,15 +613,37 @@ export default function App() {
   }, [jobId]);
 
   const selectNote = useCallback((note: any) => {
+    if (!NOTE_EDITOR_ENABLED) return;
     const api = apiRef.current;
     if (selectedRef.current !== note) {
-      if (selectedRef.current) {
-        selectedRef.current.style.color = originalColorRef.current;
+      const previous = highlightRef.current;
+      if (previous) {
+        const style = previous.note?.style;
+        if (style?.colors) {
+          for (const [element, color] of previous.colors) {
+            if (color == null) style.colors.delete(element);
+            else style.colors.set(element, color);
+          }
+          if (!previous.hadStyle && style.colors.size === 0) {
+            previous.note.style = undefined;
+          }
+        }
+        highlightRef.current = null;
       }
-      originalColorRef.current = note.style?.color;
-      if (note.style) {
-        note.style.color = new alphaTab.model.Color(220, 38, 38);
+
+      // NoteStyle is optional in alphaTab; create it when the imported score
+      // has none so the selected note can be highlighted without throwing.
+      const hadStyle = Boolean(note.style);
+      if (!note.style) note.style = new alphaTab.model.NoteStyle();
+      const colors = new Map<number, any>();
+      for (const element of NOTE_HIGHLIGHT_ELEMENTS) {
+        colors.set(
+          element,
+          note.style.colors.has(element) ? note.style.colors.get(element) : null,
+        );
+        note.style.colors.set(element, NOTE_HIGHLIGHT_COLOR);
       }
+      highlightRef.current = { note, hadStyle, colors };
     }
     selectedRef.current = note;
     setSelected(note);
@@ -512,6 +652,96 @@ export default function App() {
     setString(note.string);
     api?.render();
   }, []);
+
+  const cancelCountIn = useCallback(() => {
+    countInTokenRef.current += 1;
+    for (const timer of countInTimersRef.current) window.clearTimeout(timer);
+    countInTimersRef.current = [];
+    const context = countInAudioRef.current;
+    countInAudioRef.current = null;
+    if (context) void context.close().catch(() => {});
+    setCountInBeat(0);
+  }, []);
+
+  const startCountIn = useCallback(() => {
+    const api = apiRef.current;
+    if (!api?.score) return;
+    cancelCountIn();
+
+    const AudioContextCtor =
+      window.AudioContext ?? (window as any).webkitAudioContext;
+    let context: AudioContext | null = null;
+    try {
+      context = AudioContextCtor ? new AudioContextCtor() : null;
+    } catch {
+      context = null;
+    }
+    if (!context) {
+      api.play();
+      return;
+    }
+
+    countInAudioRef.current = context;
+    void context.resume();
+
+    const tempo = Math.max(20, Number(api.score.tempo) || 120) * speed;
+    const firstBar = api.score.masterBars?.[0];
+    const numerator = firstBar?.timeSignatureNumerator ?? 4;
+    const denominator = firstBar?.timeSignatureDenominator ?? 4;
+    // Half a bar, at least one click. 4/4 -> 2 beats.
+    const beats = Math.max(1, Math.round(numerator / 2));
+    const beatMs = (60000 / tempo) * (4 / denominator);
+    const leadMs = 60;
+    const token = ++countInTokenRef.current;
+    const startAt = context.currentTime + leadMs / 1000;
+
+    setCountInBeat(beats);
+    for (let i = 0; i < beats; i += 1) {
+      playCountInClick(context, startAt + (i * beatMs) / 1000, i === 0, volume);
+      if (i > 0) {
+        const timer = window.setTimeout(() => {
+          if (countInTokenRef.current === token) setCountInBeat(beats - i);
+        }, leadMs + i * beatMs);
+        countInTimersRef.current.push(timer);
+      }
+    }
+
+    const startTimer = window.setTimeout(() => {
+      if (countInTokenRef.current !== token) return;
+      countInTimersRef.current = [];
+      setCountInBeat(0);
+      api.play();
+    }, leadMs + beats * beatMs);
+    countInTimersRef.current.push(startTimer);
+  }, [cancelCountIn, speed, volume]);
+
+  const togglePlay = useCallback(() => {
+    const api = apiRef.current;
+    if (!api?.score) return;
+    if (countInBeat > 0) {
+      cancelCountIn();
+      return;
+    }
+    if (playing) {
+      api.pause();
+      return;
+    }
+    if (countIn && positionMs < 40) {
+      startCountIn();
+      return;
+    }
+    api.playPause();
+  }, [cancelCountIn, countIn, countInBeat, playing, positionMs, startCountIn]);
+
+  useEffect(() => () => cancelCountIn(), [cancelCountIn]);
+
+  useEffect(() => {
+    localStorage.setItem(SIDEBAR_KEY, sidebarCollapsed ? "1" : "0");
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    localStorage.setItem(RAIL_KEY, railCollapsed ? "1" : "0");
+  }, [railCollapsed]);
 
   useEffect(() => {
     if (!hostRef.current) return;
@@ -551,6 +781,20 @@ export default function App() {
     applyScoreColors(api, document.documentElement.dataset.theme === "light" ? "light" : "dark");
 
     api.scoreLoaded.on((s: any) => {
+      // The score is loaded before the player generates its MIDI, so applying
+      // the saved timbre here is enough for playback to pick it up.
+      const tracks: any[] = s.tracks ?? [];
+      if (tracks.length > 0) {
+        baseProgramRef.current = tracks[0].playbackInfo?.program ?? null;
+        if (timbreRef.current !== "auto") {
+          const program = Number(timbreRef.current);
+          if (Number.isFinite(program)) {
+            for (const track of tracks) {
+              if (track.playbackInfo) track.playbackInfo.program = program;
+            }
+          }
+        }
+      }
       // Treat the loaded score as the source of truth for the key so that an
       // already-transposed edited GP is not shifted twice on reload.
       const baseKey = keyFromScore(s);
@@ -606,7 +850,9 @@ export default function App() {
         setPositionMs(args.currentTime ?? 0);
       }
     });
-    api.noteMouseDown.on((note: any) => selectNote(note));
+    if (NOTE_EDITOR_ENABLED) {
+      api.noteMouseDown.on((note: any) => selectNote(note));
+    }
     api.error.on((e: any) => setError(String(e)));
 
     return () => {
@@ -621,10 +867,12 @@ export default function App() {
   useEffect(() => {
     if (import.meta.env.DEV) {
       (window as any).__xbassSelectNote = selectNote;
+      (window as any).__xbassNoteEditorEnabled = NOTE_EDITOR_ENABLED;
     }
     return () => {
       if (import.meta.env.DEV) {
         delete (window as any).__xbassSelectNote;
+        delete (window as any).__xbassNoteEditorEnabled;
       }
     };
   }, [selectNote]);
@@ -634,6 +882,52 @@ export default function App() {
       apiRef.current.playbackSpeed = speed;
     }
   }, [speed]);
+
+  useEffect(() => {
+    timbreRef.current = timbre;
+  }, [timbre]);
+
+  useEffect(() => {
+    localStorage.setItem(
+      PLAYBACK_KEY,
+      JSON.stringify({
+        version: PLAYBACK_VERSION,
+        timbre,
+        volume,
+        metronome,
+        countIn,
+        looping,
+        speed,
+      }),
+    );
+  }, [timbre, volume, metronome, countIn, looping, speed]);
+
+  useEffect(() => {
+    const api = apiRef.current;
+    if (!api) return;
+    api.masterVolume = volume;
+    api.metronomeVolume = metronome ? 0.5 : 0;
+    // The built-in count-in is always one full bar; the custom count-in above
+    // implements the requested half-bar instead.
+    api.countInVolume = 0;
+    api.isLooping = looping;
+  }, [volume, metronome, looping, score]);
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!exportRef.current?.contains(event.target as Node)) setExportOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setExportOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [exportOpen]);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current !== null) {
@@ -741,6 +1035,7 @@ export default function App() {
   const restoreJob = useCallback(
     async (id: string, known?: Job) => {
       stopPolling();
+      cancelCountIn();
       if (xhrRef.current) {
         xhrRef.current.abort();
         xhrRef.current = null;
@@ -759,6 +1054,7 @@ export default function App() {
       setRailTab("score");
       setSelected(null);
       selectedRef.current = null;
+      highlightRef.current = null;
       historyRef.current = [];
       setHistoryLen(0);
 
@@ -787,13 +1083,14 @@ export default function App() {
         pollJob(id);
       }
     },
-    [loadProject, pollJob, stopPolling],
+    [cancelCountIn, loadProject, pollJob, stopPolling],
   );
 
   const prepareFile = useCallback(
     (file: File) => {
       if (busy) return;
       stopPolling();
+      cancelCountIn();
       apiRef.current?.stop();
       if (xhrRef.current) {
         xhrRef.current.abort();
@@ -813,6 +1110,7 @@ export default function App() {
       setRailTab("score");
       setSelected(null);
       selectedRef.current = null;
+      highlightRef.current = null;
       historyRef.current = [];
       setHistoryLen(0);
       setBusy(false);
@@ -821,7 +1119,7 @@ export default function App() {
       setLogOpen(false);
       setLogText("");
     },
-    [busy, stopPolling],
+    [busy, cancelCountIn, stopPolling],
   );
 
   const startJob = useCallback(() => {
@@ -840,6 +1138,7 @@ export default function App() {
     setRailTab("score");
     setSelected(null);
     selectedRef.current = null;
+    highlightRef.current = null;
     historyRef.current = [];
     setHistoryLen(0);
     setLogOpen(false);
@@ -1024,6 +1323,7 @@ export default function App() {
     (id: string) => {
       if (jobIdRef.current !== id) return;
       stopPolling();
+      cancelCountIn();
       apiRef.current?.stop();
       jobIdRef.current = null;
       setJobId(null);
@@ -1035,6 +1335,7 @@ export default function App() {
       setRailTab("score");
       setSelected(null);
       selectedRef.current = null;
+      highlightRef.current = null;
       historyRef.current = [];
       setHistoryLen(0);
       setCurrentKey("C");
@@ -1043,7 +1344,7 @@ export default function App() {
       setArtistDraft("");
       localStorage.removeItem(LAST_JOB_KEY);
     },
-    [stopPolling],
+    [cancelCountIn, stopPolling],
   );
 
   const requestTrash = useCallback(
@@ -1161,6 +1462,32 @@ export default function App() {
     [],
   );
 
+  const changeTimbre = useCallback((value: string) => {
+    setTimbre(value);
+    timbreRef.current = value;
+    const api = apiRef.current;
+    if (!api?.score) return;
+    const program = value === "auto" ? baseProgramRef.current : Number(value);
+    if (program == null || !Number.isFinite(program)) return;
+    for (const track of api.score.tracks ?? []) {
+      if (track.playbackInfo) track.playbackInfo.program = program;
+    }
+    try {
+      api.loadMidiForScore();
+    } catch {
+      // The player may still be starting up; the next load applies the program.
+    }
+  }, []);
+
+  const resetPlayback = useCallback(() => {
+    changeTimbre("auto");
+    setVolume(1);
+    setMetronome(false);
+    setCountIn(false);
+    setLooping(false);
+    setSpeed(1);
+  }, [changeTimbre]);
+
   const downloadGp = async () => {
     const api = apiRef.current;
     if (!api?.score) return;
@@ -1189,6 +1516,17 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const exportPdf = useCallback(() => {
+    const api = apiRef.current;
+    if (!api?.score) return;
+    try {
+      // alphaTab opens an A4-optimised print view; choose "Save as PDF" there.
+      api.print();
+    } catch (e) {
+      setError(`打开 PDF 打印失败：${String(e)}`);
+    }
+  }, []);
+
   const maxString = selected?.beat?.voice?.bar?.staff?.tuning?.length ?? 4;
   const barNumber = selected ? selected.beat.voice.bar.index + 1 : null;
 
@@ -1202,9 +1540,11 @@ export default function App() {
         ? job.stageLabel
         : (job?.message ?? (job ? STATUS_LABEL[job.status] : ""));
   const statusSub =
-    job?.status === "error" || job?.status === "interrupted"
+    job?.status === "done" || job?.status === "error" || job?.status === "interrupted"
       ? ""
       : (job?.detail ?? (job?.message && job.message !== statusMain ? job.message : ""));
+  const playbackProgress =
+    durationMs > 0 ? Math.min(100, Math.max(0, (positionMs / durationMs) * 100)) : 0;
 
   return (
     <div className="app">
@@ -1220,10 +1560,23 @@ export default function App() {
           </div>
         </div>
         <div className="transport" aria-label="播放控制">
-          <span className="transport-time" aria-live="off">
-            {fmtDuration(positionMs / 1000)}
-            <i>/</i>
-            {fmtDuration(durationMs / 1000)}
+          <span
+            className={`transport-time ${countInBeat > 0 ? "is-counting" : ""}`}
+            style={{ "--progress": `${playbackProgress}%` } as CSSProperties}
+            aria-live={countInBeat > 0 ? "polite" : "off"}
+          >
+            {countInBeat > 0 ? (
+              <>
+                预备 <b>{countInBeat}</b>
+                <i>拍</i>
+              </>
+            ) : (
+              <>
+                {fmtDuration(positionMs / 1000)}
+                <i>/</i>
+                {fmtDuration(durationMs / 1000)}
+              </>
+            )}
           </span>
           <button
             type="button"
@@ -1234,6 +1587,7 @@ export default function App() {
             onClick={() => {
               const api = apiRef.current;
               if (!api) return;
+              cancelCountIn();
               api.stop();
               api.tickPosition = 0;
               setPositionMs(0);
@@ -1245,11 +1599,13 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={`transport-btn play ${playing ? "is-playing" : ""}`}
-            title={playing ? "暂停" : "播放"}
-            aria-label={playing ? "暂停" : "播放"}
+            className={`transport-btn play ${playing ? "is-playing" : ""} ${
+              countInBeat > 0 ? "is-counting" : ""
+            }`}
+            title={countInBeat > 0 ? "取消预备拍" : playing ? "暂停" : "播放"}
+            aria-label={countInBeat > 0 ? "取消预备拍" : playing ? "暂停" : "播放"}
             disabled={!score}
-            onClick={() => apiRef.current?.playPause()}
+            onClick={togglePlay}
           >
             {playing ? (
               <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -1268,6 +1624,7 @@ export default function App() {
             aria-label="停止"
             disabled={!score}
             onClick={() => {
+              cancelCountIn();
               apiRef.current?.stop();
               setPositionMs(0);
             }}
@@ -1275,6 +1632,34 @@ export default function App() {
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <rect x="6" y="6" width="12" height="12" rx="1.5" />
             </svg>
+          </button>
+          <span className="transport-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className={`transport-option ${metronome ? "active" : ""}`}
+            aria-pressed={metronome}
+            title={metronome ? "关闭节拍器" : "开启节拍器"}
+            onClick={() => setMetronome((value) => !value)}
+          >
+            节拍器
+          </button>
+          <button
+            type="button"
+            className={`transport-option ${countIn ? "active" : ""}`}
+            aria-pressed={countIn}
+            title={countIn ? "关闭预备拍" : "开启预备拍"}
+            onClick={() => setCountIn((value) => !value)}
+          >
+            预备拍
+          </button>
+          <button
+            type="button"
+            className={`transport-option ${looping ? "active" : ""}`}
+            aria-pressed={looping}
+            title={looping ? "关闭循环播放" : "开启循环播放"}
+            onClick={() => setLooping((value) => !value)}
+          >
+            循环
           </button>
         </div>
         <div className="top-actions">
@@ -1296,14 +1681,61 @@ export default function App() {
               </svg>
             )}
           </button>
-          <button className="primary" onClick={downloadGp} disabled={!score}>
-            导出 GP7
-          </button>
+          <div className={`export-menu ${exportOpen ? "open" : ""}`} ref={exportRef}>
+            <button
+              type="button"
+              className="primary export-trigger"
+              onClick={() => setExportOpen((open) => !open)}
+              disabled={!score}
+              aria-haspopup="menu"
+              aria-expanded={exportOpen}
+            >
+              导出
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            {exportOpen && (
+              <div className="export-popover" role="menu" aria-label="导出格式">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setExportOpen(false);
+                    void downloadGp();
+                  }}
+                >
+                  <span className="export-format">Guitar Pro 7</span>
+                  <span className="export-ext">.gp</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setExportOpen(false);
+                    exportPdf();
+                  }}
+                >
+                  <span className="export-format">PDF 乐谱</span>
+                  <span className="export-ext">.pdf</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
-      <div className="layout">
-        <aside className="sidebar">
+      <div className={`layout ${sidebarCollapsed ? "is-sidebar-collapsed" : ""}`}>
+        <aside className={`sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`}>
+          <button
+            type="button"
+            className="sidebar-restore"
+            title="展开侧栏"
+            aria-label="展开侧栏"
+            onClick={() => setSidebarCollapsed(false)}
+          >
+            »
+          </button>
           <section className="panel">
             <input
               ref={fileInputRef}
@@ -1315,7 +1747,18 @@ export default function App() {
             />
             <div className="panel-head">
               <h2>项目</h2>
-              <span className="panel-hint">本机处理</span>
+              <div className="panel-head-side">
+                <span className="panel-hint">本机处理</span>
+                <button
+                  type="button"
+                  className="panel-collapse"
+                  title="收起侧栏"
+                  aria-label="收起侧栏"
+                  onClick={() => setSidebarCollapsed(true)}
+                >
+                  «
+                </button>
+              </div>
             </div>
             <div
               className={`dropzone ${busy ? "disabled" : ""}`}
@@ -1467,74 +1910,130 @@ export default function App() {
         </aside>
 
         <main className="workbench">
-          <div className="overview-grid">
+          <div className={`overview-grid ${railCollapsed ? "is-collapsed" : ""}`}>
+            <button
+              type="button"
+              className="overview-restore"
+              title="展开流程与乐谱详情"
+              aria-label="展开流程与乐谱详情"
+              onClick={() => setRailCollapsed(false)}
+            >
+              <span className="overview-restore-main">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M6 10l6 6 6-6" />
+                </svg>
+                <strong>流程与乐谱详情</strong>
+                {(busy || job) && (
+                  <span className="overview-restore-status">
+                    {busy
+                      ? statusMain || "处理中"
+                      : job?.status === "done"
+                        ? "已完成"
+                        : statusMain || ""}
+                  </span>
+                )}
+              </span>
+              <span className="overview-restore-hint">展开</span>
+            </button>
             <section className="flow-card" aria-live="polite">
-              <div className="flow-head">
-                <div className="pipeline-actions">
-                  {job?.bpm != null && (
-                    <span className="chip bpm">♪ {Number(job.bpm).toFixed(1)} BPM</span>
-                  )}
-                  {job?.status === "running" && eta != null && (
-                    <span className="chip">
-                      {eta <= 10 ? "即将完成" : `预计 ${fmtDuration(eta)}`}
-                    </span>
-                  )}
-                  {job?.audioSeconds != null && (
-                    <span className="chip">音频 {fmtDuration(job.audioSeconds)}</span>
-                  )}
-                  {job?.peakMemoryMB != null && (
-                    <span className="chip">内存 {fmtMemory(job.peakMemoryMB)}</span>
-                  )}
-                  {jobId && (
-                    <button className="log-toggle" type="button" onClick={toggleLog}>
-                      任务日志
-                    </button>
-                  )}
+              <button
+                className="primary start-button"
+                type="button"
+                onClick={startJob}
+                disabled={!canStart}
+              >
+                {busy ? "处理中…" : "开始转谱"}
+              </button>
+
+              <div className="flow-body">
+                <div className="flow-head">
+                  <div className="pipeline-actions">
+                    {job?.bpm != null && (
+                      <span className="chip bpm">♪ {Number(job.bpm).toFixed(1)} BPM</span>
+                    )}
+                    {job?.status === "running" && eta != null && (
+                      <span className="chip">
+                        {eta <= 10 ? "即将完成" : `预计 ${fmtDuration(eta)}`}
+                      </span>
+                    )}
+                    {job?.audioSeconds != null && (
+                      <span className="chip">音频 {fmtDuration(job.audioSeconds)}</span>
+                    )}
+                    {job?.peakMemoryMB != null && (
+                      <span className="chip">内存 {fmtMemory(job.peakMemoryMB)}</span>
+                    )}
+                    {job?.elapsed != null && (
+                      <span className="chip">用时 {fmtStageDuration(job.elapsed)}</span>
+                    )}
+                    {jobId && (
+                      <button className="log-toggle" type="button" onClick={toggleLog}>
+                        任务日志
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
 
-              <div className="flow-track">
-                <button
-                  className="primary start-button"
-                  type="button"
-                  onClick={startJob}
-                  disabled={!canStart}
-                >
-                  {busy ? "处理中…" : "开始转谱"}
-                </button>
-                <PipelineOverview stages={stages} job={job} />
-              </div>
+                <div className="flow-track">
+                  <PipelineOverview stages={stages} job={job} />
+                </div>
 
-              <div className="flow-status">
-                <span className="now-status">
-                  {statusMain || (busy ? "处理中" : pendingFile ? "待开始" : "等待任务")}
-                </span>
-                <span className="now-detail">{statusSub}</span>
+                {job?.status !== "done" && (
+                  <div className="flow-status">
+                    <span className="now-status">
+                      {statusMain || (busy ? "处理中" : pendingFile ? "待开始" : "等待任务")}
+                    </span>
+                    <span className="now-detail">{statusSub}</span>
+                  </div>
+                )}
+                {job?.error && <pre className="error pipeline-error">{job.error}</pre>}
               </div>
-              {job?.error && <pre className="error pipeline-error">{job.error}</pre>}
             </section>
 
             <section className="score-card">
-              <div className="rail-tabs" role="tablist" aria-label="乐谱详情">
+              <div className="rail-head">
+                <div className="rail-tabs" role="tablist" aria-label="乐谱详情">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={railTab === "score"}
+                    className={railTab === "score" ? "active" : ""}
+                    onClick={() => setRailTab("score")}
+                  >
+                    乐谱信息
+                  </button>
+                  {NOTE_EDITOR_ENABLED && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={railTab === "note"}
+                      className={railTab === "note" ? "active" : ""}
+                      onClick={() => setRailTab("note")}
+                      disabled={!score}
+                    >
+                      选中音符
+                      {selected && <i className="tab-dot" aria-hidden="true" />}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={railTab === "settings"}
+                    className={railTab === "settings" ? "active" : ""}
+                    onClick={() => setRailTab("settings")}
+                  >
+                    设置
+                  </button>
+                </div>
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={railTab === "score"}
-                  className={railTab === "score" ? "active" : ""}
-                  onClick={() => setRailTab("score")}
+                  className="rail-collapse"
+                  title="收起上方信息"
+                  aria-label="收起上方信息"
+                  onClick={() => setRailCollapsed(true)}
                 >
-                  乐谱信息
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={railTab === "note"}
-                  className={railTab === "note" ? "active" : ""}
-                  onClick={() => setRailTab("note")}
-                  disabled={!score}
-                >
-                  选中音符
-                  {selected && <i className="tab-dot" aria-hidden="true" />}
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M6 14l6-6 6 6" />
+                  </svg>
                 </button>
               </div>
 
@@ -1543,45 +2042,56 @@ export default function App() {
                   {score ? (
                     <>
                       <div className="song-fields">
-                        <input
-                          value={titleDraft}
-                          placeholder="歌曲名"
-                          aria-label="歌曲名"
-                          onChange={(e) => setTitleDraft(e.target.value)}
-                          onBlur={() => void commitSongInfo()}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") e.currentTarget.blur();
-                          }}
-                        />
-                        <input
-                          value={artistDraft}
-                          placeholder="作者"
-                          aria-label="作者"
-                          onChange={(e) => setArtistDraft(e.target.value)}
-                          onBlur={() => void commitSongInfo()}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") e.currentTarget.blur();
-                          }}
-                        />
+                        <label className="song-field">
+                          <span>歌曲名</span>
+                          <input
+                            value={titleDraft}
+                            placeholder="未命名"
+                            aria-label="歌曲名"
+                            onChange={(e) => setTitleDraft(e.target.value)}
+                            onBlur={() => void commitSongInfo()}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") e.currentTarget.blur();
+                            }}
+                          />
+                        </label>
+                        <label className="song-field">
+                          <span>作者</span>
+                          <input
+                            value={artistDraft}
+                            placeholder="未知艺术家"
+                            aria-label="作者"
+                            onChange={(e) => setArtistDraft(e.target.value)}
+                            onBlur={() => void commitSongInfo()}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") e.currentTarget.blur();
+                            }}
+                          />
+                        </label>
                       </div>
                       <div className="score-line">
-                        <span>
-                          <b>{Math.round(score.tempo)}</b> BPM
+                        <span className="score-stat">
+                          <i>BPM</i>
+                          <b>{Math.round(score.tempo)}</b>
                         </span>
-                        <span>
-                          <b>{score.masterBars.length}</b> 小节
+                        <span className="score-stat">
+                          <i>小节</i>
+                          <b>{score.masterBars.length}</b>
                         </span>
-                        <select
-                          value={currentKey}
-                          aria-label="调式"
-                          onChange={(e) => changeKey(e.target.value)}
-                        >
-                          {MAJOR_KEYS.map((item) => (
-                            <option key={item.name} value={item.name}>
-                              {item.name} 大调
-                            </option>
-                          ))}
-                        </select>
+                        <label className="score-key">
+                          <i>调式</i>
+                          <select
+                            value={currentKey}
+                            aria-label="调式"
+                            onChange={(e) => changeKey(e.target.value)}
+                          >
+                            {MAJOR_KEYS.map((item) => (
+                              <option key={item.name} value={item.name}>
+                                {item.name} 大调
+                              </option>
+                            ))}
+                          </select>
+                        </label>
                       </div>
                     </>
                   ) : pendingFile ? (
@@ -1606,25 +2116,8 @@ export default function App() {
                   ) : (
                     <p className="muted rail-empty">生成后显示乐谱信息</p>
                   )}
-
-                  <div className={`rail-speed ${score ? "" : "disabled"}`}>
-                    <div className="rail-speed-head">
-                      <span>播放速度</span>
-                      <b>{speed.toFixed(1)}x</b>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.5}
-                      max={1.5}
-                      step={0.1}
-                      value={speed}
-                      disabled={!score}
-                      aria-label="播放速度"
-                      onChange={(e) => setSpeed(Number(e.target.value))}
-                    />
-                  </div>
                 </div>
-              ) : (
+              ) : railTab === "note" ? (
                 <div className="rail-section">
                   {selected ? (
                     <div className="inspector">
@@ -1688,6 +2181,93 @@ export default function App() {
                     </p>
                   )}
                 </div>
+              ) : (
+                <div className="rail-section settings-panel">
+                  <div className="settings-top">
+                    <label className="setting-field">
+                      <span>音色</span>
+                      <select
+                        value={timbre}
+                        aria-label="贝斯音色"
+                        onChange={(e) => changeTimbre(e.target.value)}
+                      >
+                        <option value="auto">跟随乐谱</option>
+                        {TIMBRES.map((item) => (
+                          <option key={item.program} value={String(item.program)}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="setting-field">
+                      <span>谱面显示</span>
+                      <div className="segmented setting-segmented">
+                        <button
+                          type="button"
+                          className={staveMode === "scoreTab" ? "active" : ""}
+                          onClick={() => setStaveMode("scoreTab")}
+                        >
+                          谱+四线
+                        </button>
+                        <button
+                          type="button"
+                          className={staveMode === "tab" ? "active" : ""}
+                          onClick={() => setStaveMode("tab")}
+                        >
+                          仅四线谱
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="settings-sliders">
+                    <div className="rail-speed">
+                      <div className="rail-speed-head">
+                        <span>主音量</span>
+                        <b>{Math.round(volume * 100)}%</b>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={volume}
+                        aria-label="主音量"
+                        onChange={(e) => setVolume(Number(e.target.value))}
+                      />
+                    </div>
+
+                    <div className="rail-speed">
+                      <div className="rail-speed-head">
+                        <span>播放速度</span>
+                        <b>{speed.toFixed(1)}x</b>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={1.5}
+                        step={0.1}
+                        value={speed}
+                        aria-label="播放速度"
+                        onChange={(e) => setSpeed(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="settings-foot">
+                    <span className="muted settings-hint">
+                      切换音色会重建播放音源，自动保存。
+                    </span>
+                    <button
+                      type="button"
+                      className="settings-reset"
+                      onClick={resetPlayback}
+                    >
+                      恢复默认
+                    </button>
+                  </div>
+                </div>
               )}
             </section>
           </div>
@@ -1696,26 +2276,6 @@ export default function App() {
             ref={viewerRef}
             className={`viewer ${score ? "has-score" : "is-empty"}`}
           >
-            {score && (
-              <div className="viewer-toolbar">
-                <div className="segmented">
-                  <button
-                    type="button"
-                    className={staveMode === "scoreTab" ? "active" : ""}
-                    onClick={() => setStaveMode("scoreTab")}
-                  >
-                    谱 + 四线
-                  </button>
-                  <button
-                    type="button"
-                    className={staveMode === "tab" ? "active" : ""}
-                    onClick={() => setStaveMode("tab")}
-                  >
-                    仅四线谱
-                  </button>
-                </div>
-              </div>
-            )}
             <div ref={hostRef} className="alphaTab" />
             {!score && (
               <div className="empty">

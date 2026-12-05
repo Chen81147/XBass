@@ -144,7 +144,9 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
   - `DELETE /api/trash`：清空垃圾桶，物理删除所有逻辑删除任务。
   - `DELETE /api/projects/{id}`：物理删除单个项目，UI 不再直接使用。
 - 运行中/排队中的任务不能删除。
-- 前端持久化键：`xbass:lastJobId`、`xbass:theme`、`xbass:staveProfile`、`xbass:key:<jobId>`。
+- 前端持久化键：`xbass:lastJobId`、`xbass:theme`、`xbass:staveProfile`、`xbass:key:<jobId>`、
+  `xbass:playback`（音色/音量/节拍器/预备拍/循环/速度）、`xbass:sidebarCollapsed`、
+  `xbass:railCollapsed`（左侧栏/上方流程与乐谱详情折叠状态）。
 - alphaTab 资源由 `@coderline/alphatab-vite` 复制到
   `app/web/public/font|soundfont`，这些目录被 gitignore，不要手写或提交。
 
@@ -157,6 +159,8 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
   `updateSettings()` / `render()`；浅色主题必须重新应用，否则新谱可能保留白音符。
 - `ScrollMode.OffScreen` 用于避免加载后自动滚到谱面中段；播放时仍会在光标离开视口后滚动。
 - 仅四线谱/标准谱切换用 `StaveProfile.Tab` / `StaveProfile.ScoreTab`。
+- alphaTex 的贝斯音色 token 必须用 `electricbassfinger` / `electricbasspick` 等有效名；
+  写成 `electricbass` 会被解析成 program 0（钢琴），播放音色会完全不对。
 
 ## 已知限制
 

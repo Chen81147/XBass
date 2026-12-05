@@ -357,7 +357,7 @@ def to_alphatex(notes: list[Note], frets: list[tuple[int, int]], tuning: list[in
         # The score is transposed so the accidentals match the sounding notes.
         f"\\ks {key_token}",
         f"\\tuning ({' '.join(midi_name(p) for p in high_to_low)})",
-        '\\track ("Bass" "Bass") { instrument electricbass }',
+        '\\track ("Bass" "Bass") { instrument electricbassfinger }',
         # Bass parts belong on the bass (F) clef. alphaTab inherits the clef
         # for all following bars, so one directive is enough.
         "\\clef bass",
