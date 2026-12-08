@@ -33,10 +33,12 @@ page.on("console", (m) => {
 page.on("pageerror", (e) => errors.push(`pageerror: ${String(e)}`));
 
 await page.goto(URL, { waitUntil: "domcontentloaded" });
-await page.waitForSelector(".alphaTab", { timeout: 15000 });
+await page.waitForSelector(".alphaTab", { state: "attached", timeout: 15000 });
 console.log("title:", await page.title());
 
 await page.locator('input[type="file"]').setInputFiles(AUDIO);
+console.log("file selected, starting job...");
+await page.getByRole("button", { name: "开始转谱" }).click();
 console.log("uploaded, waiting for job...");
 
 await page.waitForSelector(".viewer.has-score", { timeout: 300000 });

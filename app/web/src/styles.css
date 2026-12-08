@@ -462,6 +462,96 @@ button.primary:hover:not(:disabled) {
   color: #93c5fd;
 }
 
+.speed-menu {
+  position: relative;
+}
+
+.speed-trigger {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: #8d9ab0;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.speed-trigger:hover:not(:disabled) {
+  background: #1b2431;
+  color: #e8ebf2;
+}
+
+.speed-trigger.is-modified,
+.speed-trigger.is-open {
+  border-color: #2f6ff0;
+  background: rgba(37, 99, 235, 0.2);
+  color: #93c5fd;
+}
+
+.speed-trigger:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.speed-trigger svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.16s ease;
+}
+
+.speed-menu.open .speed-trigger svg {
+  transform: rotate(180deg);
+}
+
+.speed-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 40;
+  display: grid;
+  gap: 2px;
+  width: 118px;
+  padding: 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: #0b1017;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
+}
+
+.speed-popover button {
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+
+.speed-popover button:hover {
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.speed-popover button.active {
+  background: rgba(37, 99, 235, 0.18);
+  color: #bfdbfe;
+}
+
+
 .file-input {
   display: none;
 }
@@ -646,6 +736,62 @@ button.primary:hover:not(:disabled) {
 
 .dropzone .hint {
   margin-top: 1px;
+}
+
+.input-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.input-mode-label {
+  font-size: 10px;
+  color: var(--muted-2);
+  white-space: nowrap;
+}
+
+.input-mode-switch {
+  flex: 1;
+  padding: 2px;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+.input-mode-switch button {
+  flex: 1;
+  padding: 5px 6px;
+  font-size: 11px;
+}
+
+.bass-mode {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #0c1118;
+}
+
+.bass-mode-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.bass-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.bass-pick select {
+  flex: 1;
+  min-width: 0;
 }
 
 /* ------------------------------------------------------------------ status */
@@ -898,7 +1044,9 @@ button.primary:hover:not(:disabled) {
 .log-modal {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  /* alphaTab writes an inline z-index: 1000 on its .at-cursors overlay, so the
+     modal has to sit above it or the playback highlight leaks through. */
+  z-index: 2000;
   display: grid;
   place-items: center;
   padding: 30px;
@@ -1546,7 +1694,6 @@ button.danger:hover:not(:disabled) {
 }
 
 .flow-card {
-  /* The start CTA occupies the full left edge of the card. */
   display: grid;
   grid-template-columns: clamp(170px, 24%, 210px) minmax(0, 1fr);
   grid-template-rows: 1fr;
@@ -1796,61 +1943,27 @@ button.danger:hover:not(:disabled) {
   box-shadow: 0 0 0 3px var(--blue-ring);
 }
 
-.rail-section .rail-speed {
-  margin-top: auto;
-}
-
 .rail-empty {
   margin: 2px 0;
   font-size: 11px;
   line-height: 1.5;
 }
 
-.rail-speed {
-  display: grid;
-  gap: 4px;
-  margin-top: 4px;
-  padding-top: 9px;
-  border-top: 1px solid var(--line);
-}
-
-.rail-speed.disabled {
-  opacity: 0.45;
-}
-
-.rail-speed-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  color: var(--muted);
-  font-size: 10px;
-}
-
-.rail-speed-head b {
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-
-.rail-speed input[type="range"] {
-  width: 100%;
-  margin: 0;
-  accent-color: var(--blue);
-  cursor: pointer;
-}
-
-.rail-speed.disabled input[type="range"] {
-  cursor: not-allowed;
-}
-
 .settings-panel {
-  gap: 6px;
+  gap: 8px;
 }
 
-.settings-top {
+.settings-divider {
+  height: 1px;
+  margin: 1px 0;
+  background: var(--line);
+}
+
+.settings-pair {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 10px;
-  align-items: end;
+  gap: 8px;
+  align-items: start;
 }
 
 .setting-field {
@@ -1892,23 +2005,6 @@ button.danger:hover:not(:disabled) {
   box-shadow: 0 0 0 3px var(--blue-ring);
 }
 
-.settings-sliders {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-
-.settings-sliders .rail-speed {
-  margin: 0;
-  padding: 0;
-  border-top: 0;
-  gap: 2px;
-}
-
-.settings-sliders .rail-speed input[type="range"] {
-  height: 14px;
-}
-
 .segmented.setting-segmented {
   width: 100%;
   height: 23px;
@@ -1928,12 +2024,189 @@ button.danger:hover:not(:disabled) {
   white-space: nowrap;
 }
 
-.settings-foot {
+.stem-menu {
+  position: relative;
+  min-width: 0;
+}
+
+.stem-select {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
+  gap: 5px;
+  width: 100%;
+  height: 23px;
+  padding: 0 5px 0 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: #0b1118;
+  color: var(--text);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.stem-select:hover {
+  border-color: rgba(59, 130, 246, 0.45);
+}
+
+.stem-select.is-open {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--blue-ring);
+}
+
+.stem-select > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stem-select svg {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: var(--muted-2);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.16s ease;
+}
+
+.stem-select.is-open svg {
+  transform: rotate(180deg);
+}
+
+.stem-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  display: grid;
+  gap: 1px;
+  width: 148px;
+  padding: 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: #0b1017;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
+}
+
+.stem-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 10.5px;
+  text-align: left;
+}
+
+.stem-popover-item:hover {
+  background: rgba(148, 163, 184, 0.1);
+}
+
+.stem-popover-item.is-off {
+  color: var(--muted-2);
+  text-decoration: line-through;
+}
+
+.stem-check {
+  display: grid;
+  place-items: center;
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: #0b1118;
+  color: #fff;
+  font-size: 9px;
+  line-height: 1;
+}
+
+.stem-check.is-on {
+  border-color: #2563eb;
+  background: #2563eb;
+}
+
+.stem-popover-item .stem-dot {
+  width: 7px;
+  height: 7px;
+  box-shadow: none;
+}
+
+.stem-show-all {
+  margin-top: 3px;
+  padding: 6px 6px 2px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: transparent;
+  color: var(--blue);
+  font-size: 10px;
+  font-weight: 600;
+  text-align: right;
+}
+
+.stem-show-all:hover {
+  color: #93c5fd;
+}
+
+.setting-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  width: 100%;
+  height: 23px;
+  padding: 0 4px 0 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: #0b1118;
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.setting-switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.setting-switch i {
+  position: relative;
+  width: 24px;
+  height: 14px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: #3a4658;
+  transition: background 0.16s ease;
+}
+
+.setting-switch i::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #eef4ff;
+  transition: transform 0.16s ease;
+}
+
+.setting-switch.is-on {
+  color: var(--text);
+}
+
+.setting-switch.is-on i {
+  background: #2563eb;
+}
+
+.setting-switch.is-on i::after {
+  transform: translateX(10px);
 }
 
 .settings-hint {
@@ -1945,12 +2218,6 @@ button.danger:hover:not(:disabled) {
   white-space: nowrap;
   font-size: 9px;
   line-height: 1.3;
-}
-
-.settings-reset {
-  flex: 0 0 auto;
-  padding: 3px 8px;
-  font-size: 9.5px;
 }
 
 .inspector-grid {
@@ -2038,7 +2305,7 @@ button.danger:hover:not(:disabled) {
 
 .pipeline {
   display: grid;
-  grid-template-columns: repeat(6, minmax(76px, 1fr));
+  grid-template-columns: repeat(5, minmax(76px, 1fr));
   gap: 0;
   margin: 0;
   padding: 0;
@@ -2070,19 +2337,12 @@ button.danger:hover:not(:disabled) {
   display: none;
 }
 
-.pipe-node.success::before {
-  background: var(--green);
-  opacity: 0.55;
-}
-
-.pipe-node.running::before {
-  background: linear-gradient(90deg, var(--green), var(--blue));
-}
-
+.pipe-node.success::before,
+.pipe-node.running::before,
 .pipe-node.failed::before,
-.pipe-node.aborted::before {
-  background: var(--red);
-  opacity: 0.5;
+.pipe-node.aborted::before,
+.pipe-node.warn::before {
+  background: var(--line-strong);
 }
 
 .pipe-dot {
@@ -2150,6 +2410,19 @@ button.danger:hover:not(:disabled) {
   border-color: var(--muted-2);
 }
 
+.pipe-node.warn .pipe-dot {
+  background: var(--amber);
+  border-color: var(--amber);
+}
+
+.pipe-node.warn .pipe-label {
+  color: var(--text);
+}
+
+.pipe-node.warn .pipe-sub {
+  color: var(--amber);
+}
+
 .pipe-copy {
   display: grid;
   gap: 1px;
@@ -2211,6 +2484,7 @@ button.danger:hover:not(:disabled) {
 /* Start button fills the left edge of the card, edge to edge. */
 .start-button {
   width: 100%;
+  min-width: 0;
   height: 100%;
   min-height: 0;
   padding: 0 20px;
@@ -2247,12 +2521,6 @@ button.danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--panel) 60%, transparent);
 }
 
-.pending-hint {
-  margin-top: 8px;
-  text-align: center;
-  color: var(--muted);
-}
-
 /* Playback cursor — alphaTab only positions the elements; these give them a
    Guitar Pro-style highlight that is readable on both paper colors. */
 .alphaTab .at-cursor-bar {
@@ -2266,40 +2534,6 @@ button.danger:hover:not(:disabled) {
 
 .alphaTab .at-selection {
   background: color-mix(in srgb, var(--blue) 16%, transparent);
-}
-
-.mini-pipe {
-  display: flex;
-  gap: 2px;
-  margin-top: 2px;
-}
-
-.mini-pipe i {
-  flex: 1 1 0;
-  height: 3px;
-  border-radius: 999px;
-  background: var(--line-strong);
-}
-
-.mini-pipe i.success {
-  background: var(--green);
-}
-
-.mini-pipe i.running {
-  background: var(--blue);
-  animation: progress-pulse 1.6s ease-in-out infinite;
-}
-
-.mini-pipe i.failed {
-  background: var(--red);
-}
-
-.mini-pipe i.aborted {
-  background: var(--amber);
-}
-
-.mini-pipe i.skipped {
-  background: var(--muted-2);
 }
 
 .theme-toggle {
@@ -2318,6 +2552,656 @@ button.danger:hover:not(:disabled) {
   stroke-width: 1.7;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+
+/* ------------------------------------------------------------------ stems */
+
+.stem-bar {
+  position: relative;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 22px;
+  border-bottom: 1px solid var(--line);
+  background: var(--pipeline-bg);
+}
+
+.stem-player {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 58px;
+  padding: 0 5px 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(7, 10, 14, 0.55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.stem-play {
+  flex: 0 0 36px;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid rgba(59, 130, 246, 0.42);
+  border-radius: 50%;
+  background: rgba(59, 130, 246, 0.14);
+  color: #bfdbfe;
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.stem-play:hover:not(:disabled) {
+  border-color: #60a5fa;
+  background: rgba(59, 130, 246, 0.28);
+  color: #ffffff;
+}
+
+.stem-play.is-playing {
+  border-color: #3b82f6;
+  background: #3b82f6;
+  color: #ffffff;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.16);
+}
+
+.stem-play:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.55);
+}
+
+.stem-play svg {
+  width: 15px;
+  height: 15px;
+  fill: currentColor;
+}
+
+.stem-channels {
+  display: grid;
+  grid-template-columns: repeat(var(--stem-count, 5), minmax(0, 1fr));
+  /* The basis follows the number of visible stems, so hiding a track gives
+     its width back to the waveform instead of leaving an empty gap. */
+  flex: 0 1 calc(var(--stem-count, 5) * 100px);
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  max-width: 560px;
+}
+
+.stem-channel {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  height: 58px;
+  padding: 5px 6px 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(10, 15, 22, 0.55);
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.stem-channel.is-selected {
+  border-color: rgba(59, 130, 246, 0.7);
+  background: rgba(37, 99, 235, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.18);
+}
+
+.stem-channel-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.stem-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.12);
+}
+
+.stem-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stem-name:hover,
+.stem-channel.is-selected .stem-name {
+  color: #bfdbfe;
+}
+
+.stem-channel.is-muted .stem-dot {
+  opacity: 0.35;
+  box-shadow: none;
+}
+
+.stem-channel.is-muted .stem-name {
+  color: var(--muted-2);
+  text-decoration: line-through;
+}
+
+.stem-channel.is-muted .stem-volume {
+  opacity: 0.55;
+}
+
+.stem-volume {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.stem-volume input[type="range"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 14px;
+  margin: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.stem-volume input[type="range"]::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    rgba(59, 130, 246, 0.78) 0 var(--fill, 0%),
+    rgba(148, 163, 184, 0.22) var(--fill, 0%) 100%
+  );
+}
+
+.stem-volume input[type="range"]::-webkit-slider-thumb {
+  width: 10px;
+  height: 10px;
+  margin-top: -3.5px;
+  border: 2px solid #3b82f6;
+  border-radius: 50%;
+  appearance: none;
+  -webkit-appearance: none;
+  background: #eef4ff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+.stem-volume input[type="range"]::-moz-range-track {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+}
+
+.stem-volume input[type="range"]::-moz-range-progress {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.78);
+}
+
+.stem-volume input[type="range"]::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border: 2px solid #3b82f6;
+  border-radius: 50%;
+  background: #eef4ff;
+}
+
+.stem-volume input[type="range"]:focus-visible {
+  outline: none;
+}
+
+.stem-volume input[type="range"]:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.45);
+}
+
+.stem-volume-value {
+  flex: 0 0 20px;
+  color: var(--muted);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  opacity: 0.62;
+  transition: opacity 0.16s ease;
+}
+
+.stem-channel:hover .stem-volume-value,
+.stem-channel:focus-within .stem-volume-value,
+.stem-channel.is-selected .stem-volume-value {
+  opacity: 1;
+}
+
+.stem-mute {
+  position: relative;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: #161d27;
+  color: #738097;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.02em;
+}
+
+/* Muted state is a small lamp in the button's top-left corner. */
+.stem-mute-dot {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #4b5768;
+  transition:
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.stem-mute:hover:not(.is-on) {
+  border-color: #3b4a60;
+  color: var(--text);
+}
+
+.stem-mute:hover:not(.is-on) .stem-mute-dot {
+  background: #7d8ba0;
+}
+
+.stem-mute.is-on {
+  border-color: rgba(59, 130, 246, 0.6);
+  background: #161d27;
+  color: #bfdbfe;
+}
+
+.stem-mute.is-on .stem-mute-dot {
+  background: #3b82f6;
+  box-shadow: 0 0 6px rgba(59, 130, 246, 0.95);
+}
+
+.stem-tip {
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: 50%;
+  z-index: 20;
+  padding: 4px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: #0b1017;
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 2px);
+  transition:
+    opacity 0.14s ease,
+    transform 0.14s ease;
+}
+
+.stem-mute:hover .stem-tip,
+.stem-mute:focus-visible .stem-tip {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.stem-wave {
+  position: relative;
+  flex: 1 1 160px;
+  min-width: 48px;
+  height: 50px;
+  border: 1px solid rgba(148, 163, 184, 0.1);
+  border-radius: 8px;
+  background: rgba(7, 10, 14, 0.35);
+  overflow: hidden;
+  cursor: ew-resize;
+  touch-action: none;
+  outline: none;
+}
+
+/* Fade the top of the waveform so the track name and clock stay legible. */
+.stem-wave::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  z-index: 1;
+  height: 24px;
+  background: linear-gradient(180deg, rgba(7, 10, 14, 0.88), rgba(7, 10, 14, 0));
+  pointer-events: none;
+}
+
+.stem-wave:focus-visible {
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.55);
+}
+
+.stem-wave canvas {
+  position: relative;
+  z-index: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.stem-wave-top {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 0;
+  pointer-events: none;
+}
+
+.stem-wave-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.stem-wave-name .stem-dot {
+  width: 6px;
+  height: 6px;
+  box-shadow: none;
+}
+
+.stem-time {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: baseline;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.stem-time b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.stem-time i {
+  color: var(--muted-2);
+  font-style: normal;
+}
+
+.stem-wave.is-loading::after {
+  content: "波形加载中…";
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted-2);
+  font-size: 10px;
+  pointer-events: none;
+}
+
+.stem-scrub-time {
+  position: absolute;
+  bottom: 3px;
+  z-index: 3;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(7, 10, 14, 0.9);
+  color: #fff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.stem-scrub-time.is-hover {
+  border: 1px solid var(--line);
+  background: rgba(7, 10, 14, 0.72);
+  color: var(--muted);
+}
+
+.stem-player-divider {
+  flex: 0 0 1px;
+  width: 1px;
+  height: 24px;
+  background: var(--line);
+}
+
+.stem-reveal {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  gap: 5px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    color 0.16s ease;
+}
+
+.stem-reveal-label {
+  line-height: 1;
+}
+
+.stem-reveal svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.stem-reveal:hover:not(:disabled) {
+  border-color: #3b82f6;
+  background: rgba(37, 99, 235, 0.16);
+  color: #bfdbfe;
+}
+
+.stem-reveal:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+.stem-reveal:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.55);
+}
+
+.stem-reveal .stem-tip {
+  left: auto;
+  right: 0;
+  transform: translateY(2px);
+}
+
+.stem-reveal:hover .stem-tip,
+.stem-reveal:focus-visible .stem-tip {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.stem-audio-pool {
+  display: none;
+}
+
+/* Give the waveform some room on narrower desktop windows instead of letting
+   the channel strips push the bar past the viewport. */
+@media (max-width: 1200px) {
+  .stem-reveal {
+    width: 30px;
+    padding: 0;
+  }
+
+  .stem-reveal-label {
+    display: none;
+  }
+}
+
+@media (max-width: 1120px) {
+  .stem-bar {
+    gap: 8px;
+    padding: 9px 16px;
+  }
+
+  .stem-channels {
+    flex-basis: calc(var(--stem-count, 5) * 92px);
+    gap: 4px;
+  }
+
+  .stem-channel {
+    padding: 5px 6px 4px;
+  }
+
+  .stem-name {
+    font-size: 13px;
+  }
+
+  .stem-volume-value {
+    font-size: 8px;
+  }
+
+  .stem-player {
+    gap: 6px;
+    padding: 0 4px;
+  }
+
+  .stem-play {
+    flex-basis: 34px;
+    width: 34px;
+    height: 34px;
+  }
+
+  .stem-wave {
+    min-width: 48px;
+  }
+}
+
+@media (max-width: 960px) {
+  .stem-bar {
+    gap: 6px;
+    padding: 8px 12px;
+  }
+
+  .stem-channels {
+    flex-basis: calc(var(--stem-count, 5) * 82px);
+    gap: 4px;
+  }
+
+  .stem-channel {
+    height: 54px;
+    padding: 4px 5px 3px;
+    gap: 4px;
+  }
+
+  .stem-dot {
+    width: 6px;
+    height: 6px;
+  }
+
+  .stem-mute {
+    width: 22px;
+    height: 19px;
+  }
+
+  .stem-channel-head {
+    gap: 4px;
+  }
+
+  .stem-name {
+    font-size: 12px;
+  }
+
+  .stem-volume-value {
+    display: none;
+  }
+
+  .stem-player {
+    height: 54px;
+    gap: 6px;
+    padding: 0 4px;
+  }
+
+  .stem-play {
+    flex-basis: 34px;
+    width: 34px;
+    height: 34px;
+  }
+
+  .stem-wave {
+    height: 46px;
+    min-width: 40px;
+  }
+
+  .stem-wave-top {
+    padding: 3px 6px 0;
+    justify-content: flex-end;
+  }
+
+  .stem-wave-name {
+    display: none;
+  }
+
+  .stem-time {
+    font-size: 9px;
+  }
+
+  .stem-reveal {
+    width: 28px;
+    height: 28px;
+  }
 }
 
 /* ------------------------------------------------------------------ viewer */
@@ -2670,6 +3554,19 @@ button.danger:hover:not(:disabled) {
   background: #1d4ed8;
 }
 
+/* The generic light-theme button rule above is more specific than
+   `button.danger`; keep destructive actions red like the dark theme. */
+:root[data-theme="light"] button.danger {
+  border-color: #dc2626;
+  background: #dc2626;
+  color: #fff;
+}
+
+:root[data-theme="light"] button.danger:hover:not(:disabled) {
+  border-color: #b91c1c;
+  background: #b91c1c;
+}
+
 :root[data-theme="light"] .sidebar {
   border-right-color: var(--line);
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(238, 242, 247, 0.96));
@@ -2832,7 +3729,147 @@ button.danger:hover:not(:disabled) {
   border-color: #d5deea;
   background: #e9eef6;
   color: #94a1b4;
-  box-shadow: none;
+  box-shadow: inset -1px 0 0 rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="light"] .stem-channel {
+  background: #f4f7fb;
+}
+
+:root[data-theme="light"] .stem-player {
+  border-color: #dbe3ee;
+  background: #f7f9fc;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+:root[data-theme="light"] .stem-play {
+  border-color: #bfdbfe;
+  background: #e8f0ff;
+  color: #1d4ed8;
+}
+
+:root[data-theme="light"] .stem-play:hover:not(:disabled) {
+  border-color: #93c5fd;
+  background: #dbeafe;
+  color: #1e40af;
+}
+
+:root[data-theme="light"] .stem-play.is-playing {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+
+:root[data-theme="light"] .stem-player-divider {
+  background: #dbe3ee;
+}
+
+:root[data-theme="light"] .stem-select,
+:root[data-theme="light"] .setting-switch {
+  border-color: #d5deea;
+  background: #f4f7fb;
+}
+
+:root[data-theme="light"] .stem-popover,
+:root[data-theme="light"] .speed-popover {
+  border-color: #d5deea;
+  background: #ffffff;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.16);
+}
+
+:root[data-theme="light"] .stem-popover-item:hover,
+:root[data-theme="light"] .speed-popover button:hover {
+  background: #eef2f8;
+}
+
+:root[data-theme="light"] .stem-check {
+  border-color: #d5deea;
+  background: #ffffff;
+}
+
+:root[data-theme="light"] .stem-check.is-on {
+  border-color: #2563eb;
+  background: #2563eb;
+}
+
+:root[data-theme="light"] .speed-trigger:hover:not(:disabled) {
+  background: #eef2f8;
+  color: #16202e;
+}
+
+:root[data-theme="light"] .settings-divider {
+  background: #e3e9f2;
+}
+
+:root[data-theme="light"] .stem-channel.is-selected {
+  background: #e8f0ff;
+}
+
+:root[data-theme="light"] .stem-name {
+  color: #16202e;
+}
+
+:root[data-theme="light"] .stem-name:hover {
+  color: #1d4ed8;
+}
+
+:root[data-theme="light"] .stem-channel.is-selected .stem-name {
+  color: #1d4ed8;
+}
+
+:root[data-theme="light"] .stem-mute {
+  background: #eef2f7;
+}
+
+:root[data-theme="light"] .stem-mute-dot {
+  background: #9aa7b8;
+}
+
+:root[data-theme="light"] .stem-mute.is-on {
+  color: #1d4ed8;
+}
+
+:root[data-theme="light"] .stem-mute.is-on .stem-mute-dot {
+  background: #2563eb;
+  box-shadow: 0 0 5px rgba(37, 99, 235, 0.75);
+}
+
+:root[data-theme="light"] .stem-reveal {
+  background: #f4f7fb;
+  color: #5f6b7d;
+}
+
+:root[data-theme="light"] .stem-wave {
+  border-color: #e2e8f2;
+  background: #ffffff;
+}
+
+:root[data-theme="light"] .stem-wave::before {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0));
+}
+
+:root[data-theme="light"] .stem-wave-name,
+:root[data-theme="light"] .stem-time {
+  color: #64748b;
+}
+
+:root[data-theme="light"] .stem-time b {
+  color: #16202e;
+}
+
+:root[data-theme="light"] .stem-scrub-time {
+  background: rgba(15, 23, 42, 0.9);
+  color: #ffffff;
+}
+
+:root[data-theme="light"] .stem-scrub-time.is-hover {
+  border-color: #dbe3ee;
+  background: #ffffff;
+  color: #475569;
+}
+
+:root[data-theme="light"] .stem-tip {
+  background: #ffffff;
 }
 
 :root[data-theme="light"] .trash-row {

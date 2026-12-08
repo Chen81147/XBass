@@ -23,13 +23,35 @@ export HF_HOME="${HF_HOME:-$PWD/.cache/huggingface}"
 
 mkdir -p "$OUT_DIR" data/output
 
-echo "==> dettato worker: $INPUT"
-.venv/bin/python scripts/dettato_worker.py "$INPUT" \
-  --out "$OUT_DIR" --max-rss-mb "${XBASS_MAX_WORKER_MB:-8192}"
+BASS_INPUT="$INPUT"
+DETTATO_MODE="auto"
+if [ "${XBASS_SEPARATE:-1}" != "0" ]; then
+  STEM_DIR="data/output/stems/$STEM"
+  echo "==> demucs separation: $INPUT"
+  .venv/bin/python scripts/separate_worker.py "$INPUT" \
+    --out "$STEM_DIR" \
+    --model "${XBASS_SEPARATOR_MODEL:-htdemucs}" \
+    --max-rss-mb "${XBASS_MAX_WORKER_MB:-8192}"
+  BASS_INPUT="$STEM_DIR/bass.wav"
+  DETTATO_MODE="bass"
+fi
+
+echo "==> dettato worker: $BASS_INPUT ($DETTATO_MODE)"
+.venv/bin/python scripts/dettato_worker.py "$BASS_INPUT" \
+  --out "$OUT_DIR" --mode "$DETTATO_MODE" \
+  --max-rss-mb "${XBASS_MAX_WORKER_MB:-8192}"
+
+TEMPO_JSON="data/output/${STEM}.tempo.json"
+if .venv/bin/python scripts/detect_tempo.py "$INPUT" -o "$TEMPO_JSON"; then
+  TEMPO_ARG=(--tempo-json "$TEMPO_JSON")
+else
+  echo "==> tempo detection failed; using the MIDI tempo"
+  TEMPO_ARG=()
+fi
 
 echo "==> midi -> alphaTex"
 .venv/bin/python scripts/midi_to_alphatex.py "$OUT_MID" \
-  -o "$OUT_TEX" --track "electric bass" --title "$STEM"
+  -o "$OUT_TEX" --track "electric bass" --title "$STEM" "${TEMPO_ARG[@]}"
 
 echo "==> alphaTex -> GP7"
 (cd app/web && node scripts/alphatex-to-gp7.mjs "../../$OUT_TEX" "../../$OUT_GP")

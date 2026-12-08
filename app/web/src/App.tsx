@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import * as alphaTab from "@coderline/alphatab";
+import StemMixer, { STEM_COLORS, type StemMixerHandle } from "./StemMixer";
 
 type JobStatus = "queued" | "running" | "done" | "error" | "interrupted";
-type StageStatus = "pending" | "running" | "success" | "failed" | "aborted" | "skipped";
+type StageStatus = "pending" | "running" | "success" | "failed" | "aborted" | "skipped" | "warn";
 
 type StageInfo = {
   key: string;
@@ -39,6 +40,19 @@ type Job = {
   trashed?: boolean;
   trashedAt?: number;
   stages?: StageInfo[];
+  separate?: boolean;
+  inputMode?: "auto" | "stems";
+  bpmInput?: string;
+  separationFailed?: string | null;
+  stems?: StemInfo[] | null;
+  separation?: {
+    source?: string;
+    model?: string;
+    device?: string;
+    elapsed?: number;
+    peakMemoryMB?: number;
+    seconds?: number;
+  } | null;
   result?: {
     title: string;
     gp: string;
@@ -51,6 +65,14 @@ type Job = {
 
 type HistoryItem = { note: any; fret: number; string: number };
 
+type StemInfo = {
+  name: string;
+  label: string;
+  ext: string;
+  bytes: number;
+  lossless?: boolean;
+};
+
 const LAST_JOB_KEY = "xbass:lastJobId";
 const THEME_KEY = "xbass:theme";
 const KEY_PREFIX = "xbass:key:";
@@ -58,7 +80,40 @@ const STAVE_KEY = "xbass:staveProfile";
 const PLAYBACK_KEY = "xbass:playback";
 const SIDEBAR_KEY = "xbass:sidebarCollapsed";
 const RAIL_KEY = "xbass:railCollapsed";
+const STEM_HIDDEN_KEY = "xbass:stemHidden";
+const STEM_BAR_KEY = "xbass:stemBarHidden";
 const PLAYBACK_VERSION = 2;
+
+// The top-bar speed control offers these fixed steps; anything else loaded from
+// storage snaps to the nearest one so the dropdown never shows a blank value.
+const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+
+function snapSpeed(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  const clamped = Math.min(2, Math.max(0.5, value));
+  return SPEED_OPTIONS.reduce((best, option) =>
+    Math.abs(option - clamped) < Math.abs(best - clamped) ? option : best,
+  );
+}
+
+function speedLabel(value: number): string {
+  return `${value}x`;
+}
+
+// Demucs/UVR/Moises all put "bass" somewhere in the stem filename; Chinese
+// exports use 贝斯/低音. Only the bass stem is needed to skip separation.
+const BASS_STEM_RE = /(^|[^a-z])(bass|bassline)([^a-z]|$)|贝斯|低音/i;
+
+function fileStem(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(0, dot) : name;
+}
+
+function pickBassIndex(files: File[]): number {
+  if (files.length <= 1) return 0;
+  const named = files.findIndex((file) => BASS_STEM_RE.test(fileStem(file.name)));
+  return named >= 0 ? named : 0;
+}
 
 // The note editor is still under development. Keep the implementation below
 // intact but hide it until the remaining issues are fixed.
@@ -69,16 +124,27 @@ type RailTab = "score" | "note" | "settings";
 
 type PlaybackPrefs = {
   timbre: string;
-  volume: number;
   metronome: boolean;
   countIn: boolean;
   looping: boolean;
   speed: number;
 };
 
+// General MIDI bass programs (0-based) with clearly different sounds in the
+// bundled Sonivox soundfont. Similar variants (picked/slap 2/synth 2) were
+// dropped so the menu only keeps tones the user can actually tell apart.
+const TIMBRES: { program: number; label: string }[] = [
+  { program: 33, label: "指弹电贝斯" },
+  { program: 32, label: "原声贝斯" },
+  { program: 35, label: "无品贝斯" },
+  { program: 36, label: "Slap 贝斯" },
+  { program: 38, label: "合成贝斯" },
+];
+
+const TIMBRE_IDS = new Set(["auto", ...TIMBRES.map((item) => String(item.program))]);
+
 const DEFAULT_PLAYBACK: PlaybackPrefs = {
   timbre: "33",
-  volume: 1,
   metronome: false,
   countIn: false,
   looping: false,
@@ -90,36 +156,24 @@ function loadPlaybackPrefs(): PlaybackPrefs {
     const raw = localStorage.getItem(PLAYBACK_KEY);
     if (!raw) return { ...DEFAULT_PLAYBACK };
     const data = JSON.parse(raw) as Partial<PlaybackPrefs> & { version?: number };
-    const volume =
-      typeof data.volume === "number" ? data.volume : DEFAULT_PLAYBACK.volume;
-    const speed = typeof data.speed === "number" ? data.speed : DEFAULT_PLAYBACK.speed;
+    const savedTimbre = typeof data.timbre === "string" ? data.timbre : "";
     return {
-      timbre: typeof data.timbre === "string" ? data.timbre : DEFAULT_PLAYBACK.timbre,
-      volume: Math.min(1, Math.max(0, volume)),
+      // Older builds exposed timbres that no longer exist; fall back to the
+      // default instead of leaving the select with an unknown value.
+      timbre: TIMBRE_IDS.has(savedTimbre) ? savedTimbre : DEFAULT_PLAYBACK.timbre,
       // Migration: older builds could leave the metronome enabled. Reset it
       // once, then keep respecting the user's explicit toggle.
       metronome: data.version === PLAYBACK_VERSION && data.metronome === true,
       countIn: data.countIn === true,
       looping: data.looping === true,
-      speed: Math.min(1.5, Math.max(0.5, speed)),
+      speed: snapSpeed(
+        typeof data.speed === "number" ? data.speed : DEFAULT_PLAYBACK.speed,
+      ),
     };
   } catch {
     return { ...DEFAULT_PLAYBACK };
   }
 }
-
-// General MIDI bass programs (0-based) available in the bundled Sonivox soundfont.
-const TIMBRES: { program: number; label: string }[] = [
-  { program: 32, label: "原声贝斯" },
-  { program: 33, label: "指弹电贝斯" },
-  { program: 34, label: "拨片电贝斯" },
-  { program: 35, label: "无品贝斯" },
-  { program: 36, label: "Slap 贝斯 1" },
-  { program: 37, label: "Slap 贝斯 2" },
-  { program: 38, label: "合成贝斯 1" },
-  { program: 39, label: "合成贝斯 2" },
-  { program: 43, label: "低音提琴" },
-];
 
 const NOTE_HIGHLIGHT_COLOR = new alphaTab.model.Color(220, 38, 38);
 const NOTE_HIGHLIGHT_ELEMENTS = [
@@ -134,9 +188,8 @@ function playCountInClick(
   context: AudioContext,
   when: number,
   accent: boolean,
-  volume: number,
 ) {
-  const level = Math.max(0, Math.min(0.35, volume * 0.3));
+  const level = 0.3;
   if (level <= 0) return;
   const oscillator = context.createOscillator();
   const gain = context.createGain();
@@ -151,25 +204,47 @@ function playCountInClick(
   oscillator.stop(when + 0.09);
 }
 
-// The 12 natural-major keys the UI offers. `sig` matches alphaTab's
-// KeySignature enum (circle of fifths, C = 0).
-const MAJOR_KEYS: { name: string; pc: number; sig: number }[] = [
-  { name: "C", pc: 0, sig: 0 },
-  { name: "G", pc: 7, sig: 1 },
-  { name: "D", pc: 2, sig: 2 },
-  { name: "A", pc: 9, sig: 3 },
-  { name: "E", pc: 4, sig: 4 },
-  { name: "B", pc: 11, sig: 5 },
-  { name: "F#", pc: 6, sig: 6 },
-  { name: "C#", pc: 1, sig: 7 },
-  { name: "F", pc: 5, sig: -1 },
-  { name: "Bb", pc: 10, sig: -2 },
-  { name: "Eb", pc: 3, sig: -3 },
-  { name: "Ab", pc: 8, sig: -4 },
+// Natural major and minor keys the UI offers. `sig` matches alphaTab's
+// KeySignature enum (number of sharps/flats, not the tonic) and `mode` maps to
+// KeySignatureType.Major/Minor.
+type KeyMode = "major" | "minor";
+type KeyOption = { id: string; root: string; mode: KeyMode; pc: number; sig: number };
+
+const MAJOR_KEYS: KeyOption[] = [
+  { id: "C", root: "C", mode: "major", pc: 0, sig: 0 },
+  { id: "G", root: "G", mode: "major", pc: 7, sig: 1 },
+  { id: "D", root: "D", mode: "major", pc: 2, sig: 2 },
+  { id: "A", root: "A", mode: "major", pc: 9, sig: 3 },
+  { id: "E", root: "E", mode: "major", pc: 4, sig: 4 },
+  { id: "B", root: "B", mode: "major", pc: 11, sig: 5 },
+  { id: "F#", root: "F#", mode: "major", pc: 6, sig: 6 },
+  { id: "C#", root: "C#", mode: "major", pc: 1, sig: 7 },
+  { id: "F", root: "F", mode: "major", pc: 5, sig: -1 },
+  { id: "Bb", root: "Bb", mode: "major", pc: 10, sig: -2 },
+  { id: "Eb", root: "Eb", mode: "major", pc: 3, sig: -3 },
+  { id: "Ab", root: "Ab", mode: "major", pc: 8, sig: -4 },
 ];
 
-const KEY_BY_NAME = new Map(MAJOR_KEYS.map((item) => [item.name, item]));
-const KEY_BY_SIG = new Map(MAJOR_KEYS.map((item) => [item.sig, item]));
+const MINOR_KEYS: KeyOption[] = [
+  { id: "Am", root: "A", mode: "minor", pc: 9, sig: 0 },
+  { id: "Em", root: "E", mode: "minor", pc: 4, sig: 1 },
+  { id: "Bm", root: "B", mode: "minor", pc: 11, sig: 2 },
+  { id: "F#m", root: "F#", mode: "minor", pc: 6, sig: 3 },
+  { id: "C#m", root: "C#", mode: "minor", pc: 1, sig: 4 },
+  { id: "G#m", root: "G#", mode: "minor", pc: 8, sig: 5 },
+  { id: "Ebm", root: "Eb", mode: "minor", pc: 3, sig: -6 },
+  { id: "Bbm", root: "Bb", mode: "minor", pc: 10, sig: -5 },
+  { id: "Dm", root: "D", mode: "minor", pc: 2, sig: -1 },
+  { id: "Gm", root: "G", mode: "minor", pc: 7, sig: -2 },
+  { id: "Cm", root: "C", mode: "minor", pc: 0, sig: -3 },
+  { id: "Fm", root: "F", mode: "minor", pc: 5, sig: -4 },
+];
+
+const KEY_OPTIONS: KeyOption[] = [...MAJOR_KEYS, ...MINOR_KEYS];
+const KEY_BY_NAME = new Map(KEY_OPTIONS.map((item) => [item.id, item]));
+const KEY_BY_SIG_TYPE = new Map(
+  KEY_OPTIONS.map((item) => [`${item.sig}:${item.mode === "minor" ? 1 : 0}`, item]),
+);
 
 function keyDelta(from: string, to: string): number {
   const a = KEY_BY_NAME.get(from);
@@ -182,8 +257,31 @@ function keyDelta(from: string, to: string): number {
 }
 
 function keyFromScore(score: any): string {
-  const sig = score?.tracks?.[0]?.staves?.[0]?.bars?.[0]?.keySignature;
-  return KEY_BY_SIG.get(sig)?.name ?? "C";
+  const bar = score?.tracks?.[0]?.staves?.[0]?.bars?.[0];
+  const sig = bar?.keySignature ?? 0;
+  const type = bar?.keySignatureType === 1 ? 1 : 0;
+  return KEY_BY_SIG_TYPE.get(`${sig}:${type}`)?.id ?? (type === 1 ? "Am" : "C");
+}
+
+function KeyOptions() {
+  return (
+    <>
+      <optgroup label="大调">
+        {MAJOR_KEYS.map((item) => (
+          <option key={item.id} value={item.id}>
+            {item.root} 大调
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="小调">
+        {MINOR_KEYS.map((item) => (
+          <option key={item.id} value={item.id}>
+            {item.root} 小调
+          </option>
+        ))}
+      </optgroup>
+    </>
+  );
 }
 
 function keyStorage(jobId: string): string {
@@ -227,6 +325,21 @@ const SCORE_COLORS = {
     scoreInfo: "#1e293b",
   },
 } as const;
+
+function savedStaveMode(): StaveMode {
+  return localStorage.getItem(STAVE_KEY) === "tab" ? "tab" : "scoreTab";
+}
+
+function applyStaveMode(api: any, mode: StaveMode) {
+  api.settings.display.staveProfile =
+    mode === "tab" ? alphaTab.StaveProfile.Tab : alphaTab.StaveProfile.ScoreTab;
+  // StaveProfile only filters renderers: staff.showStandardNotation stays true,
+  // so TabRhythmMode.Automatic would wrongly hide tab rhythm in tab-only view.
+  api.settings.notation.rhythmMode =
+    mode === "tab"
+      ? alphaTab.TabRhythmMode.ShowWithBars
+      : alphaTab.TabRhythmMode.Automatic;
+}
 
 function applyScoreColors(api: any, mode: "dark" | "light") {
   const resources = api?.settings?.display?.resources;
@@ -286,6 +399,63 @@ function transposeScore(score: any, semitones: number) {
   }
 }
 
+type TimbreBase = {
+  tracks: Array<{ playbackInfo: any; program: number }>;
+  automations: Array<{ automation: any; value: number }>;
+};
+
+function forEachInstrumentAutomation(score: any, callback: (automation: any) => void) {
+  for (const track of score?.tracks ?? []) {
+    for (const staff of track.staves ?? []) {
+      for (const bar of staff.bars ?? []) {
+        for (const voice of bar.voices ?? []) {
+          for (const beat of voice.beats ?? []) {
+            for (const automation of beat.automations ?? []) {
+              if (automation.type === alphaTab.model.AutomationType.Instrument) {
+                callback(automation);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+function captureTimbreBase(score: any): TimbreBase {
+  const base: TimbreBase = { tracks: [], automations: [] };
+  for (const track of score?.tracks ?? []) {
+    if (track.playbackInfo) {
+      base.tracks.push({
+        playbackInfo: track.playbackInfo,
+        program: track.playbackInfo.program,
+      });
+    }
+  }
+  forEachInstrumentAutomation(score, (automation) => {
+    base.automations.push({ automation, value: automation.value });
+  });
+  return base;
+}
+
+// alphaTab writes the first beat's instrument into a beat automation and the
+// MIDI generator prefers that over track.playbackInfo.program. Updating both
+// is the only way to make the timbre selector actually change the sound.
+function applyTimbreToScore(score: any, program: number) {
+  for (const track of score?.tracks ?? []) {
+    if (track.playbackInfo) track.playbackInfo.program = program;
+  }
+  forEachInstrumentAutomation(score, (automation) => {
+    automation.value = program;
+  });
+}
+
+function restoreTimbreBase(base: TimbreBase | null) {
+  if (!base) return;
+  for (const entry of base.tracks) entry.playbackInfo.program = entry.program;
+  for (const entry of base.automations) entry.automation.value = entry.value;
+}
+
 function applyKeySignature(score: any, keyName: string) {
   const meta = KEY_BY_NAME.get(keyName);
   if (!meta) return;
@@ -293,7 +463,7 @@ function applyKeySignature(score: any, keyName: string) {
     for (const staff of track.staves ?? []) {
       for (const bar of staff.bars ?? []) {
         bar.keySignature = meta.sig;
-        bar.keySignatureType = 0;
+        bar.keySignatureType = meta.mode === "minor" ? 1 : 0;
       }
     }
   }
@@ -310,19 +480,19 @@ const STATUS_LABEL: Record<JobStatus, string> = {
 const TERMINAL = new Set<JobStatus>(["done", "error", "interrupted"]);
 
 const PIPELINE: { key: string; label: string }[] = [
-  { key: "upload", label: "上传" },
-  { key: "prepare", label: "准备" },
-  { key: "transcribe", label: "转录 / 分轨" },
+  { key: "separate", label: "分轨" },
+  { key: "transcribe", label: "转录" },
   { key: "beat", label: "检测 BPM" },
   { key: "midi", label: "指法转谱" },
-  { key: "export", label: "导出 GP7" },
+  { key: "export", label: "生成 GP 文件" },
 ];
 
 const STAGE_GROUP: Record<string, string> = {
-  queued: "upload",
-  upload: "upload",
-  load: "prepare",
-  audio: "prepare",
+  queued: "separate",
+  upload: "separate",
+  separate: "separate",
+  load: "transcribe",
+  audio: "transcribe",
   transcribe: "transcribe",
   save: "transcribe",
   beat: "beat",
@@ -332,12 +502,11 @@ const STAGE_GROUP: Record<string, string> = {
 };
 
 const GROUP_RANGES: Record<string, [number, number]> = {
-  upload: [0, 3],
-  prepare: [3, 10],
-  transcribe: [10, 90],
-  beat: [90, 93],
-  midi: [93, 96],
-  export: [96, 100],
+  separate: [0, 37],
+  transcribe: [37, 88],
+  beat: [88, 91],
+  midi: [91, 95],
+  export: [95, 100],
 };
 
 function clampProgress(value?: number): number {
@@ -345,22 +514,9 @@ function clampProgress(value?: number): number {
   return Math.max(0, Math.min(100, value));
 }
 
-function deriveStages(
-  job: Job | null,
-  uploadPct = 0,
-  uploadSeconds: number | null = null,
-): StageInfo[] {
+function deriveStages(job: Job | null): StageInfo[] {
   if (job?.stages?.length) {
-    return job.stages.map((stage) => {
-      let next = stage;
-      if (stage.key === "upload" && job.stage === "upload") {
-        next = { ...next, status: "running", fraction: uploadPct };
-      }
-      if (stage.key === "upload" && uploadSeconds != null) {
-        next = { ...next, duration: uploadSeconds };
-      }
-      return next;
-    });
+    return job.stages.map((stage) => stage);
   }
   if (!job) {
     return PIPELINE.map(({ key, label }) => ({ key, label, status: "pending" }));
@@ -375,7 +531,7 @@ function deriveStages(
     let stageStatus: StageStatus = "pending";
     if (status === "done") {
       stageStatus = "success";
-    } else if (key === current) {
+    } else if (status !== "queued" && key === current) {
       stageStatus =
         status === "error" ? "failed" : status === "interrupted" ? "aborted" : "running";
     } else if (progress >= hi) {
@@ -384,10 +540,7 @@ function deriveStages(
 
     const node: StageInfo = { key, label, status: stageStatus };
     if (stageStatus === "running") {
-      node.fraction =
-        key === "upload" && job.stage === "upload"
-          ? uploadPct
-          : Math.max(0, Math.min(100, ((progress - lo) / Math.max(0.1, hi - lo)) * 100));
+      node.fraction = Math.max(0, Math.min(100, ((progress - lo) / Math.max(0.1, hi - lo)) * 100));
     }
     return node;
   });
@@ -411,16 +564,20 @@ function stageSub(stage: StageInfo, job: Job | null): string {
   if (stage.status === "running") {
     return stage.fraction != null ? `${Math.round(stage.fraction)}%` : "进行中";
   }
+  if (stage.status === "warn") return stage.detail || "已回退";
+  if (stage.status === "skipped") return stage.detail || "跳过";
   if (stage.status === "success") {
     const elapsed = fmtStageDuration(stage.duration);
     if (stage.key === "beat" && job?.bpm != null) {
       return elapsed ? `${Math.round(job.bpm)} BPM · ${elapsed}` : `${Math.round(job.bpm)} BPM`;
     }
+    if (stage.key === "separate" && stage.detail) {
+      return stage.detail.replace(/^分轨完成 · /, "");
+    }
     return elapsed || "完成";
   }
   if (stage.status === "failed") return "失败";
   if (stage.status === "aborted") return "中断";
-  if (stage.status === "skipped") return "跳过";
   return "";
 }
 
@@ -453,17 +610,6 @@ function PipelineOverview({ stages, job }: { stages: StageInfo[]; job: Job | nul
   );
 }
 
-function MiniPipeline({ job }: { job: Job }) {
-  const stages = deriveStages(job);
-  return (
-    <span className="mini-pipe" aria-hidden="true">
-      {stages.map((stage) => (
-        <i key={stage.key} className={stage.status} title={stage.label} />
-      ))}
-    </span>
-  );
-}
-
 function fmtDuration(value?: number | null): string {
   if (value == null || !Number.isFinite(value)) return "—";
   const total = Math.max(0, Math.round(value));
@@ -487,6 +633,163 @@ function fmtMemory(value?: number | null): string {
   return value >= 1024 ? `${(value / 1024).toFixed(1)} GB` : `${Math.round(value)} MB`;
 }
 
+// alphaTab only opens the browser print dialog. To hand the user a real file we
+// render the score off-screen in A4 page layout, rasterise each page and wrap
+// the images in a PDF. Rasterising keeps CJK titles intact: embedding text
+// would require shipping a CJK font.
+const PDF_PAGE_W = 793.7; // 210 mm at 96 dpi
+const PDF_PAGE_H = 1122.5; // 297 mm at 96 dpi
+const PDF_MARGIN_X = 45.4; // 12 mm
+const PDF_MARGIN_Y = 52.9; // 14 mm
+const PDF_RASTER_SCALE = 2;
+
+async function renderScorePdf(api: any): Promise<Blob> {
+  const host = document.createElement("div");
+  host.style.cssText =
+    "position:fixed;left:-20000px;top:0;width:210mm;background:#fff;color:#000;pointer-events:none;";
+  document.body.appendChild(host);
+
+  const printApi = new alphaTab.AlphaTabApi(host, {
+    core: {
+      fontDirectory: `${import.meta.env.BASE_URL}font/`,
+      includeNoteBounds: false,
+      enableLazyLoading: false,
+      useWorkers: true,
+    },
+    display: {
+      layoutMode: alphaTab.LayoutMode.Page,
+      scale: 0.8,
+      stretchForce: 0.8,
+      barNumberDisplay: 0,
+      staveProfile: api.settings.display.staveProfile,
+      resources: {
+        mainGlyphColor: "#000000",
+        secondaryGlyphColor: "#333333",
+        staffLineColor: "#000000",
+        barSeparatorColor: "#000000",
+        barNumberColor: "#000000",
+        scoreInfoColor: "#000000",
+      },
+    },
+    notation: {
+      rhythmMode: api.settings.notation.rhythmMode,
+      rhythmHeight: api.settings.notation.rhythmHeight,
+    },
+    player: { enablePlayer: false },
+  } as any);
+
+  try {
+    const bytes: Uint8Array = new alphaTab.exporter.Gp7Exporter().export(
+      api.score,
+      api.settings,
+    );
+    const rendered = new Promise<void>((resolve, reject) => {
+      printApi.renderer.postRenderFinished.on(() => resolve());
+      window.setTimeout(() => reject(new Error("渲染超时")), 30000);
+    });
+    printApi.load(bytes);
+    await rendered;
+    // Let alphaTab append the rendered chunks to the surface. requestAnimationFrame
+    // can be throttled in background tabs, so fall back to a timer.
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      requestAnimationFrame(() => requestAnimationFrame(finish));
+      window.setTimeout(finish, 300);
+    });
+
+    const surface = host.querySelector(".at-surface") as HTMLElement | null;
+    const chunks = surface
+      ? Array.from(surface.children).map((node) => {
+          const div = node as HTMLElement;
+          const svg = div.querySelector("svg");
+          return {
+            top: Number.parseFloat(div.style.top) || 0,
+            height: Number.parseFloat(div.style.height) || 0,
+            width: svg ? Number.parseFloat(svg.getAttribute("width") || "") : 0,
+            inner: svg?.innerHTML ?? "",
+          };
+        })
+      : [];
+    const visible = chunks.filter((chunk) => chunk.inner && chunk.width > 0 && chunk.height > 0);
+    if (visible.length === 0) throw new Error("没有渲染出乐谱");
+
+    const contentW = PDF_PAGE_W - PDF_MARGIN_X * 2;
+    const scale = contentW / PDF_PAGE_W;
+    const availableH = PDF_PAGE_H - PDF_MARGIN_Y * 2;
+
+    // Group chunks into pages, never splitting a system row in half.
+    const pages: { chunk: (typeof visible)[number]; y: number }[][] = [];
+    let page: { chunk: (typeof visible)[number]; y: number }[] = [];
+    let pageStart = visible[0].top;
+    for (const chunk of visible) {
+      let y = (chunk.top - pageStart) * scale;
+      if (page.length > 0 && y + chunk.height * scale > availableH) {
+        pages.push(page);
+        page = [];
+        pageStart = chunk.top;
+        y = 0;
+      }
+      page.push({ chunk, y });
+    }
+    if (page.length > 0) pages.push(page);
+
+    const loadImage = (url: string) =>
+      new Promise<HTMLImageElement>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error("页面渲染失败"));
+        image.src = url;
+      });
+
+    const pageImages: string[] = [];
+    for (const items of pages) {
+      const body = items
+        .map(
+          ({ chunk, y }) =>
+            `<g transform="translate(0,${y.toFixed(2)})"><svg x="0" y="0" width="${chunk.width}" height="${chunk.height}" viewBox="0 0 ${chunk.width} ${chunk.height}" overflow="visible">${chunk.inner}</svg></g>`,
+        )
+        .join("");
+      const svg =
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${PDF_PAGE_W}" height="${PDF_PAGE_H}" viewBox="0 0 ${PDF_PAGE_W} ${PDF_PAGE_H}">` +
+        `<rect width="${PDF_PAGE_W}" height="${PDF_PAGE_H}" fill="#ffffff"/>` +
+        `<g transform="translate(${PDF_MARGIN_X},${PDF_MARGIN_Y}) scale(${scale})">${body}</g>` +
+        `</svg>`;
+
+      const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+      try {
+        const image = await loadImage(url);
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(PDF_PAGE_W * PDF_RASTER_SCALE);
+        canvas.height = Math.round(PDF_PAGE_H * PDF_RASTER_SCALE);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("无法创建画布");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+        pageImages.push(canvas.toDataURL("image/jpeg", 0.92));
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    const { jsPDF } = await import("jspdf");
+    const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+    pageImages.forEach((image, index) => {
+      if (index > 0) pdf.addPage();
+      pdf.addImage(image, "JPEG", 0, 0, 210, 297);
+    });
+    return pdf.output("blob");
+  } finally {
+    printApi.destroy();
+    host.remove();
+  }
+}
+
 // alphaTab uses 960 ticks per quarter note. Sum each bar's tick duration at its
 // own tempo so the transport can show the total length before playback starts.
 function scoreDurationMs(score: any): number {
@@ -507,6 +810,8 @@ export default function App() {
   const viewerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const exportRef = useRef<HTMLDivElement>(null);
+  const speedRef = useRef<HTMLDivElement>(null);
+  const stemMenuRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<any>(null);
   const pollRef = useRef<number | null>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
@@ -521,7 +826,7 @@ export default function App() {
   const jobIdRef = useRef<string | null>(null);
   const currentKeyRef = useRef("C");
   const lastPositionRef = useRef(0);
-  const baseProgramRef = useRef<number | null>(null);
+  const timbreBaseRef = useRef<TimbreBase | null>(null);
   const countInTimersRef = useRef<number[]>([]);
   const countInAudioRef = useRef<AudioContext | null>(null);
   const countInTokenRef = useRef(0);
@@ -539,7 +844,6 @@ export default function App() {
   const [speed, setSpeed] = useState(() => loadPlaybackPrefs().speed);
   const [timbre, setTimbre] = useState(() => loadPlaybackPrefs().timbre);
   const timbreRef = useRef(timbre);
-  const [volume, setVolume] = useState(() => loadPlaybackPrefs().volume);
   const [metronome, setMetronome] = useState(() => loadPlaybackPrefs().metronome);
   const [countIn, setCountIn] = useState(() => loadPlaybackPrefs().countIn);
   const [looping, setLooping] = useState(() => loadPlaybackPrefs().looping);
@@ -553,9 +857,30 @@ export default function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
-  const [uploadSeconds, setUploadSeconds] = useState<number | null>(null);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [pendingKey, setPendingKey] = useState("auto");
+  const [inputMode, setInputMode] = useState<"auto" | "bass">("auto");
+  const [stemFiles, setStemFiles] = useState<File[]>([]);
+  const [bassIndex, setBassIndex] = useState(0);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [stems, setStems] = useState<StemInfo[]>([]);
+  const [hiddenStems, setHiddenStems] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(STEM_HIDDEN_KEY);
+      const list = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(list)
+        ? list.filter((name): name is string => typeof name === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [stemBarHidden, setStemBarHidden] = useState(
+    () => localStorage.getItem(STEM_BAR_KEY) === "1",
+  );
+  const [speedOpen, setSpeedOpen] = useState(false);
+  const [stemMenuOpen, setStemMenuOpen] = useState(false);
+  const stemMixerRef = useRef<StemMixerHandle | null>(null);
   const [currentKey, setCurrentKey] = useState("C");
   const [logOpen, setLogOpen] = useState(false);
   const [logText, setLogText] = useState("");
@@ -570,9 +895,7 @@ export default function App() {
   const [railTab, setRailTab] = useState<RailTab>("score");
   const [titleDraft, setTitleDraft] = useState("");
   const [artistDraft, setArtistDraft] = useState("");
-  const [staveMode, setStaveMode] = useState<StaveMode>(() =>
-    localStorage.getItem(STAVE_KEY) === "tab" ? "tab" : "scoreTab",
-  );
+  const [staveMode, setStaveMode] = useState<StaveMode>(savedStaveMode);
   const [theme, setTheme] = useState<"dark" | "light">(() =>
     document.documentElement.dataset.theme === "light" ? "light" : "dark",
   );
@@ -594,8 +917,7 @@ export default function App() {
     localStorage.setItem(STAVE_KEY, staveMode);
     const api = apiRef.current;
     if (!api) return;
-    api.settings.display.staveProfile =
-      staveMode === "tab" ? alphaTab.StaveProfile.Tab : alphaTab.StaveProfile.ScoreTab;
+    applyStaveMode(api, staveMode);
     try {
       api.updateSettings();
       if (api.score) api.render();
@@ -667,6 +989,8 @@ export default function App() {
     const api = apiRef.current;
     if (!api?.score) return;
     cancelCountIn();
+    // The stem preview and the score player share the speakers.
+    stemMixerRef.current?.pause();
 
     const AudioContextCtor =
       window.AudioContext ?? (window as any).webkitAudioContext;
@@ -697,7 +1021,7 @@ export default function App() {
 
     setCountInBeat(beats);
     for (let i = 0; i < beats; i += 1) {
-      playCountInClick(context, startAt + (i * beatMs) / 1000, i === 0, volume);
+      playCountInClick(context, startAt + (i * beatMs) / 1000, i === 0);
       if (i > 0) {
         const timer = window.setTimeout(() => {
           if (countInTokenRef.current === token) setCountInBeat(beats - i);
@@ -713,7 +1037,7 @@ export default function App() {
       api.play();
     }, leadMs + beats * beatMs);
     countInTimersRef.current.push(startTimer);
-  }, [cancelCountIn, speed, volume]);
+  }, [cancelCountIn, speed]);
 
   const togglePlay = useCallback(() => {
     const api = apiRef.current;
@@ -730,8 +1054,41 @@ export default function App() {
       startCountIn();
       return;
     }
+    // The stem preview and the score player share the speakers; never both.
+    stemMixerRef.current?.pause();
     api.playPause();
   }, [cancelCountIn, countIn, countInBeat, playing, positionMs, startCountIn]);
+
+  // Space anywhere on the page mirrors the transport play/pause button. Text
+  // fields and widgets that already consume Space keep their native behavior.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== "Space" || event.repeat || event.isComposing) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      // Another capture-stage handler may already have dealt with the event.
+      if (event.defaultPrevented) return;
+      const dialog = document.querySelector('[role="dialog"]');
+      if (dialog) return;
+      if (!apiRef.current?.score) return;
+      event.preventDefault();
+      // Capture phase: stop a focused task card / button from also acting on
+      // Space, so the shortcut always means play/pause.
+      event.stopPropagation();
+      togglePlay();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [togglePlay]);
 
   useEffect(() => () => cancelCountIn(), [cancelCountIn]);
 
@@ -744,8 +1101,46 @@ export default function App() {
   }, [railCollapsed]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(STEM_HIDDEN_KEY, JSON.stringify(hiddenStems));
+    } catch {
+      // Storage is best-effort.
+    }
+  }, [hiddenStems]);
+
+  useEffect(() => {
+    localStorage.setItem(STEM_BAR_KEY, stemBarHidden ? "1" : "0");
+  }, [stemBarHidden]);
+
+  // Stems live in the project directory, not in job.json: fetch them once the
+  // job is done so old projects (no stems) simply show nothing.
+  useEffect(() => {
+    if (!jobId || job?.status !== "done") {
+      setStems([]);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/projects/${jobId}/stems`);
+        if (!res.ok) return;
+        const data = (await res.json()) as { stems?: StemInfo[] };
+        if (cancelled) return;
+        const list = Array.isArray(data.stems) ? data.stems : [];
+        setStems(list);
+      } catch {
+        // Preview is optional; the score stays usable when it fails.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [jobId, job?.status]);
+
+  useEffect(() => {
     if (!hostRef.current) return;
 
+    const savedStave = savedStaveMode();
     const api = new alphaTab.AlphaTabApi(hostRef.current, {
       core: {
         fontDirectory: `${import.meta.env.BASE_URL}font/`,
@@ -768,9 +1163,15 @@ export default function App() {
         // alphaTab.BarNumberDisplay.AllBars (the enum is not exported).
         barNumberDisplay: 0,
         staveProfile:
-          localStorage.getItem(STAVE_KEY) === "tab"
+          savedStave === "tab"
             ? alphaTab.StaveProfile.Tab
             : alphaTab.StaveProfile.ScoreTab,
+      },
+      notation: {
+        rhythmMode:
+          savedStave === "tab"
+            ? alphaTab.TabRhythmMode.ShowWithBars
+            : alphaTab.TabRhythmMode.Automatic,
       },
     } as any);
 
@@ -785,14 +1186,11 @@ export default function App() {
       // the saved timbre here is enough for playback to pick it up.
       const tracks: any[] = s.tracks ?? [];
       if (tracks.length > 0) {
-        baseProgramRef.current = tracks[0].playbackInfo?.program ?? null;
+        // Remember the score's own timbre so "跟随乐谱" can restore it.
+        timbreBaseRef.current = captureTimbreBase(s);
         if (timbreRef.current !== "auto") {
           const program = Number(timbreRef.current);
-          if (Number.isFinite(program)) {
-            for (const track of tracks) {
-              if (track.playbackInfo) track.playbackInfo.program = program;
-            }
-          }
+          if (Number.isFinite(program)) applyTimbreToScore(s, program);
         }
       }
       // Treat the loaded score as the source of truth for the key so that an
@@ -893,25 +1291,24 @@ export default function App() {
       JSON.stringify({
         version: PLAYBACK_VERSION,
         timbre,
-        volume,
         metronome,
         countIn,
         looping,
         speed,
       }),
     );
-  }, [timbre, volume, metronome, countIn, looping, speed]);
+  }, [timbre, metronome, countIn, looping, speed]);
 
   useEffect(() => {
     const api = apiRef.current;
     if (!api) return;
-    api.masterVolume = volume;
+    api.masterVolume = 1;
     api.metronomeVolume = metronome ? 0.5 : 0;
     // The built-in count-in is always one full bar; the custom count-in above
     // implements the requested half-bar instead.
     api.countInVolume = 0;
     api.isLooping = looping;
-  }, [volume, metronome, looping, score]);
+  }, [metronome, looping, score]);
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -928,6 +1325,38 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [exportOpen]);
+
+  useEffect(() => {
+    if (!speedOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!speedRef.current?.contains(event.target as Node)) setSpeedOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSpeedOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [speedOpen]);
+
+  useEffect(() => {
+    if (!stemMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!stemMenuRef.current?.contains(event.target as Node)) setStemMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setStemMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [stemMenuOpen]);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current !== null) {
@@ -1047,7 +1476,8 @@ export default function App() {
       setLogText("");
       localStorage.setItem(LAST_JOB_KEY, id);
       setPendingFile(null);
-      setUploadSeconds(null);
+      setStemFiles([]);
+      setBassIndex(0);
       setScore(null);
       setPositionMs(0);
       setDurationMs(0);
@@ -1099,6 +1529,8 @@ export default function App() {
       setError(null);
       setPendingFile(file);
       setPendingKey("auto");
+      setStemFiles([]);
+      setBassIndex(0);
       setJob(null);
       setJobId(null);
       jobRef.current = null;
@@ -1115,26 +1547,63 @@ export default function App() {
       setHistoryLen(0);
       setBusy(false);
       setUploadPct(0);
-      setUploadSeconds(null);
       setLogOpen(false);
       setLogText("");
     },
     [busy, cancelCountIn, stopPolling],
   );
 
+  const prepareBassFiles = useCallback(
+    (files: File[]) => {
+      if (busy || files.length === 0) return;
+      const index = pickBassIndex(files);
+      prepareFile(files[index]);
+      setStemFiles(files);
+      setBassIndex(index);
+    },
+    [busy, prepareFile],
+  );
+
+  const chooseBassFile = useCallback(
+    (index: number) => {
+      const file = stemFiles[index];
+      if (!file || busy) return;
+      prepareFile(file);
+      // prepareFile clears the candidate list; restore it so the selector can
+      // still switch between the other files the user dropped.
+      setStemFiles(stemFiles);
+      setBassIndex(index);
+    },
+    [busy, prepareFile, stemFiles],
+  );
+
+  const changeInputMode = useCallback(
+    (mode: "auto" | "bass") => {
+      if (busy || mode === inputMode) return;
+      setInputMode(mode);
+      setPendingFile(null);
+      setStemFiles([]);
+      setBassIndex(0);
+      setError(null);
+    },
+    [busy, inputMode],
+  );
+
   const startJob = useCallback(() => {
     if (!pendingFile || busy) return;
     const file = pendingFile;
     const key = pendingKey;
-    const startedAt = performance.now();
 
     setError(null);
     setBusy(true);
     setUploadPct(0);
-    setUploadSeconds(null);
+    setPendingFile(null);
+    setStemFiles([]);
     setScore(null);
     setPositionMs(0);
     setDurationMs(0);
+    setStems([]);
+    stemMixerRef.current?.pause();
     setRailTab("score");
     setSelected(null);
     selectedRef.current = null;
@@ -1156,10 +1625,11 @@ export default function App() {
     const fd = new FormData();
     fd.append("file", file);
     if (key !== "auto") fd.append("key", key);
+    if (inputMode !== "bass") fd.append("separate", "1");
 
     const xhr = new XMLHttpRequest();
     xhrRef.current = xhr;
-    xhr.open("POST", "/api/transcribe");
+    xhr.open("POST", inputMode === "bass" ? "/api/transcribe/bass" : "/api/transcribe");
     xhr.upload.onprogress = (event) => {
       if (!event.lengthComputable) return;
       const pct = Math.round((event.loaded / event.total) * 100);
@@ -1174,7 +1644,6 @@ export default function App() {
     };
     xhr.onload = () => {
       xhrRef.current = null;
-      setUploadSeconds(Math.max(0, (performance.now() - startedAt) / 1000));
       if (xhr.status < 200 || xhr.status >= 300) {
         setError(xhr.responseText || `上传失败：${xhr.status}`);
         setBusy(false);
@@ -1203,7 +1672,7 @@ export default function App() {
       xhrRef.current = null;
     };
     xhr.send(fd);
-  }, [busy, pendingFile, pendingKey, pollJob, refreshRecent]);
+  }, [busy, inputMode, pendingFile, pendingKey, pollJob, refreshRecent]);
 
   useEffect(() => {
     const saved = localStorage.getItem(LAST_JOB_KEY);
@@ -1232,16 +1701,24 @@ export default function App() {
   }, [logOpen]);
 
   const onFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) prepareFile(file);
+    const files = Array.from(e.target.files ?? []);
+    if (inputMode === "bass") {
+      prepareBassFiles(files);
+    } else if (files[0]) {
+      prepareFile(files[0]);
+    }
     e.target.value = "";
   };
 
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     if (busy) return;
-    const file = e.dataTransfer.files?.[0];
-    if (file) prepareFile(file);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (inputMode === "bass") {
+      prepareBassFiles(files);
+    } else if (files[0]) {
+      prepareFile(files[0]);
+    }
   };
 
   const toggleLog = () => {
@@ -1313,6 +1790,7 @@ export default function App() {
     if (!api?.score || !note) return;
     const tick = note.beat?.absolutePlaybackStart;
     api.stop();
+    stemMixerRef.current?.pause();
     if (Number.isFinite(tick)) {
       api.tickPosition = tick;
     }
@@ -1467,10 +1945,12 @@ export default function App() {
     timbreRef.current = value;
     const api = apiRef.current;
     if (!api?.score) return;
-    const program = value === "auto" ? baseProgramRef.current : Number(value);
-    if (program == null || !Number.isFinite(program)) return;
-    for (const track of api.score.tracks ?? []) {
-      if (track.playbackInfo) track.playbackInfo.program = program;
+    if (value === "auto") {
+      restoreTimbreBase(timbreBaseRef.current);
+    } else {
+      const program = Number(value);
+      if (!Number.isFinite(program)) return;
+      applyTimbreToScore(api.score, program);
     }
     try {
       api.loadMidiForScore();
@@ -1479,14 +1959,32 @@ export default function App() {
     }
   }, []);
 
-  const resetPlayback = useCallback(() => {
-    changeTimbre("auto");
-    setVolume(1);
-    setMetronome(false);
-    setCountIn(false);
-    setLooping(false);
-    setSpeed(1);
-  }, [changeTimbre]);
+  const toggleStemVisibility = useCallback((name: string) => {
+    setHiddenStems((current) =>
+      current.includes(name)
+        ? current.filter((item) => item !== name)
+        : [...current, name],
+    );
+  }, []);
+
+  const showAllStems = useCallback(() => {
+    setHiddenStems([]);
+    setStemBarHidden(false);
+  }, []);
+
+  const setStemMixerVisible = useCallback(
+    (visible: boolean) => {
+      if (!visible) {
+        setStemBarHidden(true);
+        return;
+      }
+      setStemBarHidden(false);
+      // Turning the master switch back on must reveal something even when the
+      // user unchecked every track earlier.
+      setHiddenStems([]);
+    },
+    [],
+  );
 
   const downloadGp = async () => {
     const api = apiRef.current;
@@ -1516,29 +2014,54 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const exportPdf = useCallback(() => {
+  const exportPdf = useCallback(async () => {
     const api = apiRef.current;
-    if (!api?.score) return;
+    if (!api?.score || pdfBusy) return;
+    setPdfBusy(true);
+    setError(null);
     try {
-      // alphaTab opens an A4-optimised print view; choose "Save as PDF" there.
-      api.print();
+      const blob = await renderScorePdf(api);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `xbass-${jobId ?? "score"}.pdf`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
-      setError(`打开 PDF 打印失败：${String(e)}`);
+      setError(`生成 PDF 失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setPdfBusy(false);
     }
-  }, []);
+  }, [jobId, pdfBusy]);
 
   const maxString = selected?.beat?.voice?.bar?.staff?.tuning?.length ?? 4;
   const barNumber = selected ? selected.beat.voice.bar.index + 1 : null;
 
-  const stages = deriveStages(job, uploadPct, uploadSeconds);
+  const stages = deriveStages(job);
   const eta = job?.eta;
   const canStart = Boolean(pendingFile) && !busy;
+  const uploading = job?.stage === "upload" && job.status === "running";
+  const stemHiddenCount = stems.filter((stem) =>
+    hiddenStems.includes(stem.name),
+  ).length;
+  const allStemsHidden = stems.length > 0 && stemHiddenCount === stems.length;
+  const stemMixerVisible = stems.length > 0 && !stemBarHidden && !allStemsHidden;
+  const stemMenuSummary =
+    stems.length === 0
+      ? "无分轨"
+      : allStemsHidden
+        ? "全部隐藏"
+        : stemHiddenCount > 0
+          ? `已隐藏 ${stemHiddenCount} 轨`
+          : "全部显示";
   const statusMain =
-    job?.status === "done"
-      ? "处理完成"
-      : job?.stageLabel && job.stageLabel !== STATUS_LABEL[job.status]
-        ? job.stageLabel
-        : (job?.message ?? (job ? STATUS_LABEL[job.status] : ""));
+    uploading && uploadPct > 0
+      ? `上传中 ${uploadPct}%`
+      : job?.status === "done"
+        ? "处理完成"
+        : job?.stageLabel && job.stageLabel !== STATUS_LABEL[job.status]
+          ? job.stageLabel
+          : (job?.message ?? (job ? STATUS_LABEL[job.status] : ""));
   const statusSub =
     job?.status === "done" || job?.status === "error" || job?.status === "interrupted"
       ? ""
@@ -1661,6 +2184,48 @@ export default function App() {
           >
             循环
           </button>
+          <span className="transport-divider" aria-hidden="true" />
+          <div
+            className={`speed-menu ${speedOpen ? "open" : ""}`}
+            ref={speedRef}
+          >
+            <button
+              type="button"
+              className={`speed-trigger ${speed !== 1 ? "is-modified" : ""} ${
+                speedOpen ? "is-open" : ""
+              }`}
+              onClick={() => setSpeedOpen((open) => !open)}
+              disabled={!score}
+              aria-haspopup="listbox"
+              aria-expanded={speedOpen}
+              aria-label={`播放速度 ${speedLabel(speed)}`}
+              title="播放速度"
+            >
+              {speedLabel(speed)}
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            {speedOpen && (
+              <div className="speed-popover" role="listbox" aria-label="播放速度">
+                {SPEED_OPTIONS.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    role="option"
+                    aria-selected={option === speed}
+                    className={option === speed ? "active" : ""}
+                    onClick={() => {
+                      setSpeed(option);
+                      setSpeedOpen(false);
+                    }}
+                  >
+                    {speedLabel(option)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
         <div className="top-actions">
           <button
@@ -1711,12 +2276,14 @@ export default function App() {
                 <button
                   type="button"
                   role="menuitem"
+                  disabled={pdfBusy}
                   onClick={() => {
-                    setExportOpen(false);
-                    exportPdf();
+                    void exportPdf().then(() => setExportOpen(false));
                   }}
                 >
-                  <span className="export-format">PDF 乐谱</span>
+                  <span className="export-format">
+                    {pdfBusy ? "正在生成 PDF…" : "PDF 乐谱"}
+                  </span>
                   <span className="export-ext">.pdf</span>
                 </button>
               </div>
@@ -1742,6 +2309,7 @@ export default function App() {
               className="file-input"
               type="file"
               accept="audio/*"
+              multiple={inputMode === "bass"}
               onChange={onFile}
               disabled={busy}
             />
@@ -1760,11 +2328,36 @@ export default function App() {
                 </button>
               </div>
             </div>
+            <div className="input-mode">
+              <span className="input-mode-label">输入</span>
+              <div
+                className="segmented input-mode-switch"
+                role="group"
+                aria-label="输入方式"
+              >
+                <button
+                  type="button"
+                  className={inputMode === "auto" ? "active" : ""}
+                  disabled={busy}
+                  onClick={() => changeInputMode("auto")}
+                >
+                  自动分轨
+                </button>
+                <button
+                  type="button"
+                  className={inputMode === "bass" ? "active" : ""}
+                  disabled={busy}
+                  onClick={() => changeInputMode("bass")}
+                >
+                  已有贝斯轨
+                </button>
+              </div>
+            </div>
             <div
               className={`dropzone ${busy ? "disabled" : ""}`}
               role="button"
               tabIndex={0}
-              aria-label="选择音频文件"
+              aria-label={inputMode === "bass" ? "选择贝斯轨文件" : "选择音频文件"}
               onClick={() => !busy && fileInputRef.current?.click()}
               onKeyDown={(e) => {
                 if (!busy && (e.key === "Enter" || e.key === " ")) {
@@ -1779,18 +2372,44 @@ export default function App() {
                 <path d="M12 15V3m0 0L8 7m4-4 4 4M5 20h14" />
               </svg>
               <p className="dropzone-title">
-                {pendingFile ? pendingFile.name : "拖入音频"}
+                {pendingFile
+                  ? pendingFile.name
+                  : inputMode === "bass"
+                    ? "拖入贝斯轨"
+                    : "拖入音频"}
               </p>
               <p className="hint">
                 {pendingFile
-                  ? `${fmtBytes(pendingFile.size)} · 点击更换文件`
-                  : "mp3 / wav / flac · 点击也可以选择"}
+                  ? inputMode === "bass" && stemFiles.length > 1
+                    ? `${fmtBytes(pendingFile.size)} · 已选 ${stemFiles.length} 个，使用第 ${bassIndex + 1} 个 · 点击更换`
+                    : `${fmtBytes(pendingFile.size)} · 点击更换文件`
+                  : inputMode === "bass"
+                    ? "只使用贝斯轨，跳过分轨 · 可多选自动识别"
+                    : "mp3 / wav / flac · 点击也可以选择"}
               </p>
             </div>
-            {pendingFile && !busy && (
-              <p className="hint pending-hint">
-                选好调式后，点流程栏左侧的“开始转谱”。
-              </p>
+            {inputMode === "bass" && (
+              <div className="bass-mode">
+                <p className="bass-mode-hint">
+                  跳过分轨，BPM 用贝斯轨检测，结果可能偏快或偏慢。
+                </p>
+                {stemFiles.length > 1 && (
+                  <label className="bass-pick">
+                    <span>贝斯轨</span>
+                    <select
+                      value={bassIndex}
+                      disabled={busy}
+                      onChange={(event) => chooseBassFile(Number(event.target.value))}
+                    >
+                      {stemFiles.map((file, index) => (
+                        <option key={`${file.name}-${index}`} value={index}>
+                          {file.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
             )}
             {error && <pre className="error">{error}</pre>}
           </section>
@@ -1831,7 +2450,6 @@ export default function App() {
                             ? ` · ${new Date(item.createdAt * 1000).toLocaleString()}`
                             : ""}
                         </span>
-                        <MiniPipeline job={item} />
                       </span>
                       <span className="recent-actions">
                         <span className="recent-arrow" aria-hidden="true">
@@ -1951,6 +2569,11 @@ export default function App() {
                     {job?.bpm != null && (
                       <span className="chip bpm">♪ {Number(job.bpm).toFixed(1)} BPM</span>
                     )}
+                    {job?.bpmInput === "bass" && (
+                      <span className="chip" title="没有用原曲/鼓轨测速，BPM 可能偏快或偏慢">
+                        BPM 来自贝斯轨
+                      </span>
+                    )}
                     {job?.status === "running" && eta != null && (
                       <span className="chip">
                         {eta <= 10 ? "即将完成" : `预计 ${fmtDuration(eta)}`}
@@ -1977,11 +2600,9 @@ export default function App() {
                   <PipelineOverview stages={stages} job={job} />
                 </div>
 
-                {job?.status !== "done" && (
+                {job?.status !== "done" && (statusMain || statusSub) && (
                   <div className="flow-status">
-                    <span className="now-status">
-                      {statusMain || (busy ? "处理中" : pendingFile ? "待开始" : "等待任务")}
-                    </span>
+                    <span className="now-status">{statusMain || "处理中"}</span>
                     <span className="now-detail">{statusSub}</span>
                   </div>
                 )}
@@ -2085,11 +2706,7 @@ export default function App() {
                             aria-label="调式"
                             onChange={(e) => changeKey(e.target.value)}
                           >
-                            {MAJOR_KEYS.map((item) => (
-                              <option key={item.name} value={item.name}>
-                                {item.name} 大调
-                              </option>
-                            ))}
+                            <KeyOptions />
                           </select>
                         </label>
                       </div>
@@ -2105,11 +2722,7 @@ export default function App() {
                           disabled={busy}
                         >
                           <option value="auto">原调（自动检测）</option>
-                          {MAJOR_KEYS.map((item) => (
-                            <option key={item.name} value={item.name}>
-                              {item.name} 大调
-                            </option>
-                          ))}
+                          <KeyOptions />
                         </select>
                       </div>
                     </>
@@ -2183,7 +2796,7 @@ export default function App() {
                 </div>
               ) : (
                 <div className="rail-section settings-panel">
-                  <div className="settings-top">
+                  <div className="settings-pair">
                     <label className="setting-field">
                       <span>音色</span>
                       <select
@@ -2221,56 +2834,119 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="settings-sliders">
-                    <div className="rail-speed">
-                      <div className="rail-speed-head">
-                        <span>主音量</span>
-                        <b>{Math.round(volume * 100)}%</b>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.05}
-                        value={volume}
-                        aria-label="主音量"
-                        onChange={(e) => setVolume(Number(e.target.value))}
-                      />
+                  <div className="settings-divider" aria-hidden="true" />
+
+                  <div className="settings-pair">
+                    <div className="setting-field">
+                      <span>分轨显示</span>
+                      {stems.length > 0 ? (
+                        <div className="stem-menu" ref={stemMenuRef}>
+                          <button
+                            type="button"
+                            className={`stem-select ${stemMenuOpen ? "is-open" : ""}`}
+                            onClick={() => setStemMenuOpen((open) => !open)}
+                            aria-haspopup="listbox"
+                            aria-expanded={stemMenuOpen}
+                            title="选择要显示的分轨"
+                          >
+                            <span>{stemMenuSummary}</span>
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                              <path d="m6 9 6 6 6-6" />
+                            </svg>
+                          </button>
+                          {stemMenuOpen && (
+                            <div
+                              className="stem-popover"
+                              role="listbox"
+                              aria-label="分轨显示"
+                              aria-multiselectable="true"
+                            >
+                              {stems.map((stem) => {
+                                const visible = !hiddenStems.includes(stem.name);
+                                return (
+                                  <button
+                                    key={stem.name}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={visible}
+                                    className={`stem-popover-item ${visible ? "" : "is-off"}`}
+                                    onClick={() => toggleStemVisibility(stem.name)}
+                                  >
+                                    <span
+                                      className={`stem-check ${visible ? "is-on" : ""}`}
+                                      aria-hidden="true"
+                                    >
+                                      {visible ? "✓" : ""}
+                                    </span>
+                                    <span
+                                      className="stem-dot"
+                                      style={{
+                                        background:
+                                          STEM_COLORS[stem.name] ?? "var(--blue)",
+                                      }}
+                                      aria-hidden="true"
+                                    />
+                                    <span>{stem.label}</span>
+                                  </button>
+                                );
+                              })}
+                              <button
+                                type="button"
+                                className="stem-show-all"
+                                onClick={showAllStems}
+                              >
+                                全部显示
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="muted settings-hint">生成分轨后可配置。</p>
+                      )}
                     </div>
 
-                    <div className="rail-speed">
-                      <div className="rail-speed-head">
-                        <span>播放速度</span>
-                        <b>{speed.toFixed(1)}x</b>
-                      </div>
-                      <input
-                        type="range"
-                        min={0.5}
-                        max={1.5}
-                        step={0.1}
-                        value={speed}
-                        aria-label="播放速度"
-                        onChange={(e) => setSpeed(Number(e.target.value))}
-                      />
+                    <div className="setting-field">
+                      <span>分轨试听</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={stemMixerVisible}
+                        className={`setting-switch ${stemMixerVisible ? "is-on" : ""}`}
+                        disabled={stems.length === 0}
+                        title={stemMixerVisible ? "隐藏分轨试听栏" : "显示分轨试听栏"}
+                        onClick={() => setStemMixerVisible(!stemMixerVisible)}
+                      >
+                        <span>
+                          {stems.length === 0
+                            ? "无分轨"
+                            : stemMixerVisible
+                              ? "显示中"
+                              : "已隐藏"}
+                        </span>
+                        <i aria-hidden="true" />
+                      </button>
                     </div>
-                  </div>
-
-                  <div className="settings-foot">
-                    <span className="muted settings-hint">
-                      切换音色会重建播放音源，自动保存。
-                    </span>
-                    <button
-                      type="button"
-                      className="settings-reset"
-                      onClick={resetPlayback}
-                    >
-                      恢复默认
-                    </button>
                   </div>
                 </div>
               )}
             </section>
           </div>
+
+          {stemMixerVisible && jobId && (
+            <StemMixer
+              key={jobId}
+              ref={stemMixerRef}
+              jobId={jobId}
+              stems={stems}
+              hidden={hiddenStems}
+              onError={setError}
+              onPlay={() => {
+                // Stem preview and score playback must not run together.
+                apiRef.current?.pause();
+                cancelCountIn();
+              }}
+            />
+          )}
 
           <div
             ref={viewerRef}
@@ -2281,7 +2957,9 @@ export default function App() {
               <div className="empty">
                 {pendingFile ? (
                   <p className="pending-note">
-                    已选择 “{pendingFile.name}”，点上方流程栏左侧的“开始转谱”后开始处理。
+                    {inputMode === "bass" ? "已选择贝斯轨" : "已选择"} “
+                    {pendingFile.name}”，点上方「开始转谱」后开始处理。
+                    {inputMode === "bass" ? "（跳过分轨，BPM 用贝斯轨检测）" : ""}
                   </p>
                 ) : busy ? (
                   <p className="pending-note">流程进行中，完成后自动显示乐谱。</p>
@@ -2293,18 +2971,27 @@ export default function App() {
                       ))}
                     </div>
                     <p className="eyebrow">LOCAL TRANSCRIPTION</p>
-                    <h2>导入一首歌，先出贝斯草稿</h2>
+                    <h2>
+                      {inputMode === "bass"
+                        ? "导入贝斯轨，直接生成谱面"
+                        : "导入一首歌，先出贝斯草稿"}
+                    </h2>
                     <p className="hero-detail">
-                      mp3 / wav / flac · 本机处理 · 长音频自动分段
+                      {inputMode === "bass"
+                        ? "已有贝斯轨 · 跳过分轨 · BPM 用贝斯轨检测"
+                        : "mp3 / wav / flac · 本机处理 · 长音频自动分段"}
                     </p>
                     <button
                       className="primary hero-button"
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
                     >
-                      选择音频
+                      {inputMode === "bass" ? "选择贝斯轨" : "选择音频"}
                     </button>
-                    <p className="hero-hint">或把文件拖到左侧“拖入音频”区域</p>
+                    <p className="hero-hint">
+                      或把文件拖到左侧
+                      {inputMode === "bass" ? "“拖入贝斯轨”" : "“拖入音频”"}区域
+                    </p>
                   </div>
                 )}
               </div>

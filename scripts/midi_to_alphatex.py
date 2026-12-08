@@ -12,6 +12,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import bisect
+import json
 import math
 import sys
 from dataclasses import dataclass
@@ -28,45 +30,76 @@ TUNINGS: dict[str, list[int]] = {
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
-# The 12 major keys the UI offers, ordered around the circle of fifths.
-# (display name, pitch class, alphaTex key-signature token)
-MAJOR_KEYS: list[tuple[str, int, str]] = [
-    ("C", 0, "c"),
-    ("G", 7, "g"),
-    ("D", 2, "d"),
-    ("A", 9, "a"),
-    ("E", 4, "e"),
-    ("B", 11, "b"),
-    ("F#", 6, "f#"),
-    ("C#", 1, "c#"),
-    ("F", 5, "f"),
-    ("Bb", 10, "bb"),
-    ("Eb", 3, "eb"),
-    ("Ab", 8, "ab"),
+# Natural major and minor keys the UI offers.
+# (display root, pitch class, alphaTex key-signature token, mode)
+MAJOR_KEYS: list[tuple[str, int, str, str]] = [
+    ("C", 0, "cmajor", "major"),
+    ("G", 7, "gmajor", "major"),
+    ("D", 2, "dmajor", "major"),
+    ("A", 9, "amajor", "major"),
+    ("E", 4, "emajor", "major"),
+    ("B", 11, "bmajor", "major"),
+    ("F#", 6, "f#major", "major"),
+    ("C#", 1, "c#major", "major"),
+    ("F", 5, "fmajor", "major"),
+    ("Bb", 10, "bbmajor", "major"),
+    ("Eb", 3, "ebmajor", "major"),
+    ("Ab", 8, "abmajor", "major"),
 ]
 
-# Krumhansl-Schmuckler major-key profile. Used to find the *source* key of the
-# transcription so that changing the key in the UI is a real transposition
-# rather than an arbitrary shift from C.
+MINOR_KEYS: list[tuple[str, int, str, str]] = [
+    ("A", 9, "aminor", "minor"),
+    ("E", 4, "eminor", "minor"),
+    ("B", 11, "bminor", "minor"),
+    ("F#", 6, "f#minor", "minor"),
+    ("C#", 1, "c#minor", "minor"),
+    ("G#", 8, "g#minor", "minor"),
+    ("Eb", 3, "ebminor", "minor"),
+    ("Bb", 10, "bbminor", "minor"),
+    ("D", 2, "dminor", "minor"),
+    ("G", 7, "gminor", "minor"),
+    ("C", 0, "cminor", "minor"),
+    ("F", 5, "fminor", "minor"),
+]
+
+KEY_OPTIONS = MAJOR_KEYS + MINOR_KEYS
+
+# Krumhansl-Schmuckler key profiles. The same note histogram is correlated with
+# all 24 rotations so the detected key can be major or minor.
 _MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+_MINOR_PROFILE = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
 
 
 def midi_name(pitch: int) -> str:
     return f"{NOTE_NAMES[pitch % 12]}{pitch // 12 - 1}"
 
 
-def _key_by_name(name: str) -> tuple[str, int, str] | None:
-    wanted = name.strip().lower().replace("♯", "#").replace("♭", "b")
-    aliases = {
-        "db": "c#", "c#": "c#",
-        "gb": "f#", "f#": "f#",
-        "a#": "bb", "bb": "bb",
-        "d#": "eb", "eb": "eb",
-        "g#": "ab", "ab": "ab",
-    }
-    wanted = aliases.get(wanted, wanted)
-    for key in MAJOR_KEYS:
-        if key[0].lower() == wanted or key[2] == wanted:
+def _key_by_name(name: str) -> tuple[str, int, str, str] | None:
+    raw = name.strip().replace("♯", "#").replace("♭", "b")
+    low = raw.lower().replace(" ", "")
+    minor = False
+    if low.endswith("小调"):
+        minor = True
+        low = low[:-2]
+    elif low.endswith("minor"):
+        minor = True
+        low = low[:-5]
+    elif low.endswith("major"):
+        low = low[:-5]
+    elif low.endswith("m") and len(low) > 1:
+        # Bare "am" / "f#m" means minor; no major root ends with "m".
+        minor = True
+        low = low[:-1]
+
+    aliases = (
+        {"db": "c#", "gb": "f#", "a#": "bb", "d#": "eb", "ab": "g#"}
+        if minor
+        else {"db": "c#", "gb": "f#", "a#": "bb", "d#": "eb", "g#": "ab"}
+    )
+    low = aliases.get(low, low)
+    suffix = "minor" if minor else "major"
+    for key in MINOR_KEYS if minor else MAJOR_KEYS:
+        if key[0].lower() == low or key[2] == low + suffix:
             return key
     return None
 
@@ -80,8 +113,8 @@ def _correlation(a: list[float], b: list[float]) -> float:
     return num / (den_a * den_b) if den_a and den_b else 0.0
 
 
-def detect_key(notes: list[Note]) -> tuple[str, int, str]:
-    """Estimate the major key of the bass line (best-effort)."""
+def detect_key(notes: list[Note]) -> tuple[str, int, str, str]:
+    """Estimate the major or minor key of the bass line (best-effort)."""
     if not notes:
         return MAJOR_KEYS[0]
     histogram = [0.0] * 12
@@ -89,9 +122,10 @@ def detect_key(notes: list[Note]) -> tuple[str, int, str]:
         histogram[note.pitch % 12] += max(0.05, note.end - note.start)
     best_key = MAJOR_KEYS[0]
     best_score = -2.0
-    for key in MAJOR_KEYS:
+    for key in KEY_OPTIONS:
         tonic = key[1]
-        profile = [_MAJOR_PROFILE[(pc - tonic) % 12] for pc in range(12)]
+        source = _MINOR_PROFILE if key[3] == "minor" else _MAJOR_PROFILE
+        profile = [source[(pc - tonic) % 12] for pc in range(12)]
         score = _correlation(histogram, profile)
         if score > best_score:
             best_score = score
@@ -261,8 +295,34 @@ def parse_notes(path: Path, track_filter: str | None) -> tuple[list[Note], float
     return merged, first_bpm(tempos)
 
 
+def drop_out_of_range(
+    notes: list[Note], tuning: list[int], max_fret: int = 24
+) -> list[Note]:
+    """Discard notes that no string can play.
+
+    Bleed from guitars/keys often survives transcription as very high or very
+    low notes. Clamping them to fret 0/24 writes a pitch the bass cannot make,
+    which is worse than dropping them: the surrounding bar still keeps its
+    timing and the wrong note simply disappears.
+    """
+    low = tuning[0]
+    high = tuning[-1] + max_fret
+    kept = [note for note in notes if low <= note.pitch <= high]
+    dropped = len(notes) - len(kept)
+    if dropped:
+        sample = ", ".join(midi_name(note.pitch) for note in notes if not low <= note.pitch <= high)
+        print(
+            f"dropped {dropped} out-of-range note(s) outside "
+            f"{midi_name(low)}..{midi_name(high)}: {sample[:120]}",
+            file=sys.stderr,
+        )
+    return kept
+
+
 def assign_fret(notes: list[Note], tuning: list[int], max_fret: int = 24) -> list[tuple[int, int]]:
-    """Simple DP: choose (string, fret) with low fret and little hand movement."""
+    """DP: choose (string, fret) with low frets, open strings and small hand moves."""
+    if not notes:
+        return []
     candidates: list[list[tuple[int, int, int]]] = []
     for n in notes:
         opts = []
@@ -272,30 +332,46 @@ def assign_fret(notes: list[Note], tuning: list[int], max_fret: int = 24) -> lis
                 string = len(tuning) - idx  # alphaTex string 1 = highest
                 opts.append((string, fret, idx))
         if not opts:
-            # Out of range: put it on the closest string, clamped.
+            # Defensive fallback only: callers should have removed notes outside
+            # the instrument range before asking for a fingering.
             idx = min(range(len(tuning)), key=lambda i: abs(n.pitch - tuning[i]))
             string = len(tuning) - idx
             opts = [(string, max(0, min(max_fret, n.pitch - tuning[idx])), idx)]
         candidates.append(opts)
+
+    def static_cost(fret: int) -> float:
+        cost = fret * 0.06
+        if fret == 0:
+            cost -= 0.6          # an open string is easy and rings clearly
+        elif fret <= 4:
+            cost -= 0.1
+        elif fret >= 12:
+            cost += (fret - 11) * 0.12
+        return cost
 
     # dp[i][c] = (cost, previous candidate index)
     dp: list[list[tuple[float, int]]] = []
     for i, opts in enumerate(candidates):
         row: list[tuple[float, int]] = []
         for si, (string, fret, idx) in enumerate(opts):
-            base = fret * 0.08 + (0.05 if fret == 0 else 0.0)
+            base = static_cost(fret)
             if i == 0:
                 row.append((base, -1))
                 continue
             best_cost = math.inf
             best_prev = 0
             for pi, (pstring, pfret, pidx) in enumerate(candidates[i - 1]):
+                shift = abs(fret - pfret)
                 cost = dp[i - 1][pi][0] + base
-                cost += abs(fret - pfret) * 0.5
+                # Small position moves are cheap; leaps and big cross-string
+                # jumps are what make a bass line hard to play.
+                cost += shift * (0.3 if shift <= 4 else 0.55)
                 if string != pstring:
-                    cost += 0.25
+                    cost += 0.18
+                    if shift > 7:
+                        cost += 0.25
                 if idx != pidx:
-                    cost += 0.05
+                    cost += 0.06
                 if cost < best_cost:
                     best_cost, best_prev = cost, pi
             row.append((best_cost, best_prev))
@@ -327,11 +403,12 @@ def split_powers(n16: int) -> list[int]:
     return out
 
 
-def emit_note(fret: int, string: int, n16: int) -> list[str]:
+def emit_note(fret: int, string: int, n16: int, *, tied: bool = False) -> list[str]:
     chunks = split_powers(n16)
     if not chunks:
         return []
-    parts = [f"{fret}.{string}.{tex_duration(chunks[0])}"]
+    first = f"-.{string}.{tex_duration(chunks[0])}" if tied else f"{fret}.{string}.{tex_duration(chunks[0])}"
+    parts = [first]
     for c in chunks[1:]:
         # alphaTex ties: "-.<string>.<duration>" (the fret is implied by the
         # previous note on the same string). "-.<fret>.<string>..." is parsed
@@ -344,17 +421,128 @@ def emit_rest(n16: int) -> list[str]:
     return [f"r.{tex_duration(c)}" for c in split_powers(n16)]
 
 
-def to_alphatex(notes: list[Note], frets: list[tuple[int, int]], tuning: list[int],
-                bpm: float, title: str, artist: str, key_token: str) -> str:
+class BeatGrid:
+    """Map seconds to beat positions on a regularised beat grid.
+
+    Beat This! timestamps follow the performance, but they can contain extra
+    half-beat entries (e.g. a detected eighth note between two quarter notes).
+    Interpolating through every timestamp treats those extras as full beats,
+    so a handful of them can push the whole tab several bars late. We therefore
+    fold detected beats onto integer beat slots first: duplicates collapse,
+    missing slots are interpolated, and only then do we map seconds to beats.
+    The first downbeat keeps bar lines aligned with the recording.
+
+    ``position`` can be slightly negative for pickup notes; the emitter adds
+    whole lead bars so those notes still land before the first downbeat.
+    """
+
+    def __init__(self, tempo: dict | None, notes: list[Note], bpm: float):
+        tempo = tempo or {}
+        self.period = float(
+            tempo.get("beatPeriod") or (60.0 / bpm if bpm else 0.5)
+        )
+        raw_beats = [float(x) for x in (tempo.get("beats") or [])]
+        raw_downbeats = [float(x) for x in (tempo.get("downbeats") or [])]
+        earliest = min((note.start for note in notes), default=0.0)
+
+        anchor = raw_downbeats[0] if raw_downbeats else (
+            raw_beats[0] if raw_beats else earliest
+        )
+        # Bass-only files can open with a long silence, and Beat This! then
+        # starts its beat list only when the bass enters. Keeping that literal
+        # anchor would make bar 1 begin at the entrance and silently delete the
+        # intro. Extend the detected bar grid backwards instead (same phase,
+        # whole bars), so those empty measures stay in the score.
+        if (raw_beats or raw_downbeats) and self.period > 0 and anchor > 0:
+            bar_span = self.period * 4.0
+            anchor -= math.floor(anchor / bar_span) * bar_span
+        self.anchor = anchor
+
+        self.beat_times: list[float] = []
+        self.beat_indices: list[int] = []
+        self.folded = 0
+        self.filled = 0
+        if len(raw_beats) < 2 or self.period <= 0:
+            return
+
+        # Snap each detected beat to the nearest integer beat slot. Extra
+        # eighth-note beats land in a slot already taken by a real beat; keep
+        # the entry closest to the ideal slot time.
+        slots: dict[int, float] = {}
+        for t in raw_beats:
+            slot = round((t - anchor) / self.period)
+            expected = anchor + slot * self.period
+            current = slots.get(slot)
+            if current is None or abs(t - expected) < abs(current - expected):
+                slots[slot] = t
+        keys = sorted(slots)
+        self.folded = len(raw_beats) - len(keys)
+        self.filled = (keys[-1] - keys[0] + 1) - len(keys)
+        if len(keys) < 2:
+            return
+
+        times: list[float] = []
+        indices: list[int] = []
+        for left, right in zip(keys, keys[1:]):
+            start, end = slots[left], slots[right]
+            span = right - left
+            for slot in range(left, right):
+                times.append(start + (end - start) * (slot - left) / span)
+                indices.append(slot)
+        times.append(slots[keys[-1]])
+        indices.append(keys[-1])
+
+        # Deduplication can occasionally leave a slot slightly out of order
+        # when the detection drifts; drop those so interpolation stays valid.
+        clean_times: list[float] = []
+        clean_indices: list[int] = []
+        for slot, t in zip(indices, times):
+            if clean_times and t <= clean_times[-1]:
+                continue
+            clean_times.append(t)
+            clean_indices.append(slot)
+        if len(clean_times) >= 2:
+            self.beat_times = clean_times
+            self.beat_indices = clean_indices
+
+    def position(self, t: float) -> float:
+        if not self.beat_times:
+            return (t - self.anchor) / self.period
+
+        i = bisect.bisect_right(self.beat_times, t) - 1
+        if i < 0:
+            return self.beat_indices[0] + (t - self.beat_times[0]) / self.period
+        if i >= len(self.beat_times) - 1:
+            return self.beat_indices[-1] + (t - self.beat_times[-1]) / self.period
+        start = self.beat_times[i]
+        span = self.beat_times[i + 1] - start
+        if span <= 0:
+            return float(self.beat_indices[i])
+        return self.beat_indices[i] + (t - start) / span
+
+
+def _tex_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def to_alphatex(
+    notes: list[Note],
+    frets: list[tuple[int, int]],
+    tuning: list[int],
+    bpm: float,
+    title: str,
+    artist: str,
+    key_token: str,
+    grid: BeatGrid,
+) -> str:
     high_to_low = list(reversed(tuning))
     lines = [
-        f'\\title "{title}"',
-        f'\\artist "{artist}"',
+        f'\\title "{_tex_string(title)}"',
+        f'\\artist "{_tex_string(artist)}"',
         f"\\tempo {bpm:.0f}",
         "\\ts (4 4)",
-        # Natural-major key signature. alphaTex's \ks takes a single token that
-        # encodes both the tonic and the mode ("d" == D major, "bb" == Bb major).
-        # The score is transposed so the accidentals match the sounding notes.
+        # alphaTex's \ks token encodes both tonic and mode, e.g. "dmajor" or
+        # "aminor". The score is transposed so accidentals match the notes.
         f"\\ks {key_token}",
         f"\\tuning ({' '.join(midi_name(p) for p in high_to_low)})",
         '\\track ("Bass" "Bass") { instrument electricbassfinger }',
@@ -363,52 +551,77 @@ def to_alphatex(notes: list[Note], frets: list[tuple[int, int]], tuning: list[in
         "\\clef bass",
     ]
 
-    # Quantize to a 16th grid. 1 beat = 4 sixteenths.
-    qnotes = []
-    for n, (string, fret) in zip(notes, frets):
-        start = round(n.start * bpm / 60 * 4) / 4
-        end = round(n.end * bpm / 60 * 4) / 4
+    # Quantize to the song's own beat grid and snap to a 16th note.
+    qnotes: list[list[float | int | bool]] = []
+    for note, (string, fret) in zip(notes, frets):
+        start = round(grid.position(note.start) * 4) / 4
+        end = round(grid.position(note.end) * 4) / 4
         if end <= start:
             end = start + 0.25
-        qnotes.append((start, end, string, fret))
+        qnotes.append([start, end, string, fret, False])
 
     if not qnotes:
         return "\n".join(lines) + "\n"
 
-    last_beat = max(e for _, e, _, _ in qnotes)
+    # Pickup notes can sit before the first downbeat. Add whole lead bars so
+    # every bar starts on a downbeat instead of dropping those notes.
+    min_start = min(float(item[0]) for item in qnotes)
+    lead = max(0, math.ceil(-min_start / 4)) * 4
+    if lead:
+        for item in qnotes:
+            item[0] = float(item[0]) + lead
+            item[1] = float(item[1]) + lead
+
+    qnotes.sort(key=lambda item: (float(item[0]), int(item[3])))
+
+    last_beat = max(float(item[1]) for item in qnotes)
     total_bars = max(1, math.ceil(last_beat / 4))
     bar = 0
     i = 0
     while bar < total_bars:
         bar_start = bar * 4
         bar_end = bar_start + 4
-        cursor = bar_start
+        cursor = float(bar_start)
         tokens: list[str] = []
 
         while i < len(qnotes):
-            start, end, string, fret = qnotes[i]
-            if start >= bar_end:
+            start, end, string, fret, tied = qnotes[i]  # type: ignore[misc]
+            start = float(start)
+            end = float(end)
+            if start >= bar_end - 1e-6:
                 break
-            if end <= bar_start:
+            if end <= bar_start + 1e-6:
                 i += 1
                 continue
-            s = max(start, bar_start)
-            e = min(end, bar_end)
-            if s > cursor:
-                tokens += emit_rest(round((s - cursor) * 4))
-                cursor = s
-            length = max(1, round((e - cursor) * 4))
-            tokens += emit_note(fret, string, length)
-            cursor = e
-            if end <= bar_end:
+            s = max(start, cursor)
+            e = min(end, float(bar_end))
+            if s > cursor + 1e-6:
+                gap = int(round((s - cursor) * 4))
+                if gap > 0:
+                    tokens += emit_rest(gap)
+                    cursor += gap / 4
+            length = int(round((e - cursor) * 4))
+            if length <= 0:
+                # Too short after snapping: borrow the next 16th if possible.
+                if cursor + 0.25 <= bar_end + 1e-6:
+                    length = 1
+                else:
+                    if end <= bar_end + 1e-6:
+                        i += 1
+                    break
+            tokens += emit_note(int(fret), int(string), length, tied=bool(tied))
+            cursor += length / 4
+            if end <= bar_end + 1e-6:
                 i += 1
             else:
-                # Continue the same note in the next bar as a fresh attack.
-                qnotes[i] = (bar_end, end, string, fret)
+                # Carry the note into the next bar as a tie, not a new attack.
+                qnotes[i] = [float(bar_end), end, string, fret, True]
                 break
 
-        if cursor < bar_end:
-            tokens += emit_rest(round((bar_end - cursor) * 4))
+        if cursor < bar_end - 1e-6:
+            gap = int(round((bar_end - cursor) * 4))
+            if gap > 0:
+                tokens += emit_rest(gap)
         lines.append(" ".join(tokens) + " |")
         bar += 1
 
@@ -425,36 +638,58 @@ def main() -> None:
     ap.add_argument("--track", default="bass", help="track name filter, empty = all")
     ap.add_argument("--bpm", type=float, default=None, help="override detected tempo")
     ap.add_argument(
+        "--tempo-json",
+        type=Path,
+        default=None,
+        help="Beat This! tempo.json with beat/downbeat timestamps for bar alignment",
+    )
+    ap.add_argument(
         "--key",
         default=None,
-        help="target major key (C, G, D, A, E, B, F#, C#, F, Bb, Eb, Ab); "
+        help="target key id such as C, F#, Bb (major) or Am, F#m, Bbm (minor); "
         "omit to keep the detected original key",
     )
     args = ap.parse_args()
 
-    notes, bpm = parse_notes(args.midi, args.track or None)
-    if args.bpm:
-        bpm = args.bpm
+    notes, midi_bpm = parse_notes(args.midi, args.track or None)
+    tempo: dict | None = None
+    if args.tempo_json:
+        try:
+            tempo = json.loads(args.tempo_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"tempo-json ignored: {exc}", file=sys.stderr)
+    bpm = args.bpm or (float(tempo["bpm"]) if tempo and tempo.get("bpm") else midi_bpm)
 
     source_key = detect_key(notes)
     target_key = _key_by_name(args.key) if args.key else source_key
     if target_key is None:
-        raise SystemExit(f"unknown major key: {args.key!r}")
+        raise SystemExit(f"unknown key: {args.key!r}")
 
     delta = (target_key[1] - source_key[1]) % 12
     if delta > 6:
         delta -= 12
     notes = transpose_notes(notes, delta)
     print(
-        f"key: {source_key[0]} major -> {target_key[0]} major "
-        f"({delta:+d} semitones)",
+        f"key: {source_key[0]} {source_key[3]} -> "
+        f"{target_key[0]} {target_key[3]} ({delta:+d} semitones)",
         file=sys.stderr,
     )
 
     tuning = TUNINGS[args.tuning]
+    # Transposition may push a note past the highest fret, and the source MIDI
+    # already contains bleed above the bass register. Drop both before the DP
+    # so a wrong octave never turns into a fake 24th-fret note.
+    notes = drop_out_of_range(notes, tuning)
     frets = assign_fret(notes, tuning)
+    grid = BeatGrid(tempo, notes, bpm)
+    if grid.folded or grid.filled:
+        print(
+            f"beat grid: folded {grid.folded} duplicate beat(s), "
+            f"filled {grid.filled} gap slot(s)",
+            file=sys.stderr,
+        )
     tex = to_alphatex(
-        notes, frets, tuning, bpm, args.title, args.artist, target_key[2]
+        notes, frets, tuning, bpm, args.title, args.artist, target_key[2], grid
     )
 
     if args.output:
@@ -462,7 +697,7 @@ def main() -> None:
         args.output.write_text(tex, encoding="utf-8")
         print(
             f"wrote {args.output} ({len(notes)} notes, {bpm:.1f} BPM, "
-            f"{target_key[0]} major)"
+            f"{target_key[0]} {target_key[3]})"
         )
     else:
         print(tex)

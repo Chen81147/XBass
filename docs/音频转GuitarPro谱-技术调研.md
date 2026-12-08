@@ -40,7 +40,7 @@
 | 阶段 | 干什么 | 自用首选 | 商用/备选 | 难度 | 工时占比 |
 |---|---|---|---|---|---|
 | 0 API 旁路 | 不自己做转录，直接买 | — | Klangio API | 低 | — |
-| 1 分轨 | 从混音里抠出贝斯 | htdemucs_ft | Dettato 内置分组 / Klangio | 低 | 5% |
+| 1 分轨 | 从混音里抠出贝斯 | htdemucs | Dettato 内置分组 / Klangio | 低 | 5% |
 | 2 转录 | 音频 → 音符事件 | **MuScriptor**（small/medium） | Dettato（Apache-2.0） | 中 | 15% |
 | 3 节拍/量化 | BPM/拍号/小节线/网格 | MuScriptor 内置 | **Beat This!** + 网格择优 | 中 | 20% |
 | 4 指法映射 | 音高 → 弦号 + 品位 | TabSampler / Fretting-Transformer | 自写 DP + TabSampler | 中 | 15% |
@@ -205,7 +205,7 @@ Python 转录 → MIDI / MusicXML / alphaTex
 | 层 | 选择 |
 |---|---|
 | 形态 | 本地 FastAPI + React（localhost，不上传） |
-| 分轨 | htdemucs_ft（贝斯） |
+| 分轨 | htdemucs（贝斯） |
 | 转录 | MuScriptor small/medium |
 | 节拍/量化 | MuScriptor 内置；fallback Beat This! |
 | 指法 | MuScriptor tab 优先；否则 TabSampler |

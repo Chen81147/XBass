@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@coderline/alphatab": "^1.9.0",
+    "jspdf": "^4.2.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

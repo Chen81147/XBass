@@ -38,6 +38,11 @@ fi
 # small (~77 MB checkpoint, fetched on first use) and does not upload audio.
 uv pip install --python .venv/bin/python "beat-this>=1.1,<2"
 
+# Demucs separates the uploaded mix into drums/bass/vocals/other before
+# transcription, so Dettato only hears the bass. The htdemucs weights (~80 MB)
+# are fetched from HuggingFace on first use (HF_ENDPOINT/HF_HOME apply).
+uv pip install --python .venv/bin/python "demucs==4.1.0"
+
 echo "==> backend venv"
 (cd app/backend && uv venv --python 3.11 && uv pip install -e .)
 

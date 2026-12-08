@@ -76,9 +76,30 @@ VENV = ROOT / ".venv"
 DETTATO = VENV / "bin" / "dettato"
 PYTHON = VENV / "bin" / "python"
 WORKER = ROOT / "scripts" / "dettato_worker.py"
+SEPARATOR = ROOT / "scripts" / "separate_worker.py"
 NODE = shutil.which("node") or "node"
 DEVICE = os.environ.get("XBASS_DEVICE") or ("mps" if platform.system() == "Darwin" else "cpu")
 PROGRESS_PREFIX = "@@XBASS@@"
+# Local Demucs checkpoint. The old fine-tuned bag (htdemucs_ft) was removed:
+# it is roughly 11x slower on M2 and was not a clear quality win for bass
+# tablature. Any "precision" selector in old clients is mapped back to this.
+SEPARATOR_MODEL = "htdemucs"
+SEPARATOR_MODELS = (SEPARATOR_MODEL,)
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+SEPARATE_DEFAULT = _env_flag("XBASS_SEPARATE", True)
+SEPARATE_FALLBACK = _env_flag("XBASS_SEPARATE_FALLBACK", True)
+SEPARATE_MODEL_DEFAULT = (os.environ.get("XBASS_SEPARATOR_MODEL") or SEPARATOR_MODEL).strip()
+if SEPARATE_MODEL_DEFAULT not in SEPARATOR_MODELS:
+    SEPARATE_MODEL_DEFAULT = SEPARATOR_MODEL
+SEPARATE_DEVICE = (os.environ.get("XBASS_SEPARATOR_DEVICE") or DEVICE).strip() or DEVICE
 
 
 def _total_ram_gb() -> float:
@@ -172,12 +193,13 @@ STAGE_LABELS = {
     "upload": "上传中",
     "audio": "读取音频",
     "load": "加载模型",
+    "separate": "分离音轨",
     "transcribe": "转录中",
     "save": "写出 MIDI",
     "beat": "检测 BPM",
     "midi": "MIDI → alphaTex",
     "alphatex": "alphaTex → Guitar Pro",
-    "gp7": "导出 GP7",
+    "gp7": "生成 GP 文件",
     "done": "完成",
     "error": "失败",
     "interrupted": "已中断",
@@ -186,19 +208,19 @@ STAGE_LABELS = {
 # The stable pipeline shown in the UI. Internal worker stages are folded into
 # these groups so the map does not flicker through load/audio/save transitions.
 PIPELINE: list[tuple[str, str]] = [
-    ("upload", "上传"),
-    ("prepare", "准备"),
-    ("transcribe", "转录 / 分轨"),
+    ("separate", "分轨"),
+    ("transcribe", "转录"),
     ("beat", "检测 BPM"),
     ("midi", "指法转谱"),
-    ("export", "导出 GP7"),
+    ("export", "生成 GP 文件"),
 ]
 
 STAGE_GROUPS: dict[str, str] = {
-    "queued": "upload",
-    "upload": "upload",
-    "load": "prepare",
-    "audio": "prepare",
+    "queued": "separate",
+    "upload": "separate",
+    "separate": "separate",
+    "load": "transcribe",
+    "audio": "transcribe",
     "transcribe": "transcribe",
     "save": "transcribe",
     "beat": "beat",
@@ -210,18 +232,21 @@ STAGE_GROUPS: dict[str, str] = {
 TERMINAL_STAGES = {"done", "error", "interrupted"}
 
 # Overall progress range for each worker stage. "transcribe" covers the whole
-# Dettato pass, including repair/group/drums, and may contain multiple chunks.
+# stem separation plus the Dettato pass, including repair/group/drums, and may
+# contain multiple chunks. Splitting the 8..88 band roughly by expected cost:
+# Demucs is a single fast pass, Dettato is the long one.
 STAGE_RANGES: dict[str, tuple[float, float]] = {
     "queued": (0.0, 0.0),
     "upload": (0.0, 3.0),
-    "load": (3.0, 8.0),
-    "audio": (8.0, 10.0),
-    "transcribe": (10.0, 88.0),
-    "save": (88.0, 90.0),
-    "beat": (90.0, 93.0),
-    "midi": (93.0, 96.0),
-    "alphatex": (96.0, 98.0),
-    "gp7": (98.0, 100.0),
+    "load": (0.0, 4.0),
+    "audio": (4.0, 7.0),
+    "separate": (7.0, 37.0),
+    "transcribe": (37.0, 86.0),
+    "save": (86.0, 88.0),
+    "beat": (88.0, 91.0),
+    "midi": (91.0, 95.0),
+    "alphatex": (95.0, 97.0),
+    "gp7": (97.0, 100.0),
     "done": (100.0, 100.0),
     "error": (100.0, 100.0),
     "interrupted": (100.0, 100.0),
@@ -345,7 +370,24 @@ def _abort_running_history(job: dict[str, Any]) -> None:
         entry["duration"] = round(max(0.0, now - float(entry.get("startedAt") or now)), 1)
 
 
-def _overall_progress(stage: str, fraction: float) -> float:
+def _overall_progress(stage: str, fraction: float, *, after_separate: bool = False) -> float:
+    """Map a worker stage fraction to the 0..100 pipeline bar.
+
+    Dettato always starts with load/audio events. When Demucs already ran, those
+    must not jump the bar back to 3%: they are folded into the tail of the
+    "转录 / 分轨" group instead.
+    """
+    if after_separate:
+        ranges = {
+            "load": (37.0, 39.0),
+            "audio": (39.0, 40.0),
+            "transcribe": (40.0, 86.0),
+            "save": (86.0, 88.0),
+        }
+        if stage in ranges:
+            lo, hi = ranges[stage]
+            fraction = max(0.0, min(1.0, fraction))
+            return round(lo + (hi - lo) * fraction, 1)
     lo, hi = STAGE_RANGES.get(stage, (0.0, 0.0))
     fraction = max(0.0, min(1.0, fraction))
     return round(lo + (hi - lo) * fraction, 1)
@@ -366,15 +408,17 @@ def _estimate_eta(job: dict[str, Any], now: float) -> float | None:
     stage_elapsed = max(0.0, now - stage_started)
     audio_seconds = float(job.get("audioSeconds") or 0.0)
 
-    if stage == "transcribe":
+    if stage in ("transcribe", "separate"):
         fraction = float(job.get("stageFraction") or 0.0)
         if fraction > 0.02:
             remaining = stage_elapsed * (1.0 - fraction) / fraction
             return max(1.0, remaining + 5.0)
         if audio_seconds > 0:
             # First estimate before the first progress event. Host buffers and
-            # chunking are slower than the original 30 s benchmark.
-            return max(10.0, audio_seconds * 0.95 + 12.0)
+            # chunking are slower than the original 30 s benchmark, and Demucs
+            # is a single pass (roughly a third of the transcription cost).
+            speed = 0.95 if stage == "transcribe" else 0.35
+            return max(10.0, audio_seconds * speed + 12.0)
     if progress >= 96.0:
         return 3.0
 
@@ -384,12 +428,11 @@ def _estimate_eta(job: dict[str, Any], now: float) -> float | None:
 
 
 GROUP_RANGES: dict[str, tuple[float, float]] = {
-    "upload": (0.0, 3.0),
-    "prepare": (3.0, 10.0),
-    "transcribe": (10.0, 90.0),
-    "beat": (90.0, 93.0),
-    "midi": (93.0, 96.0),
-    "export": (96.0, 100.0),
+    "separate": (0.0, 37.0),
+    "transcribe": (37.0, 88.0),
+    "beat": (88.0, 91.0),
+    "midi": (91.0, 95.0),
+    "export": (95.0, 100.0),
 }
 
 
@@ -399,6 +442,8 @@ def _derive_stage_status(key: str, job: dict[str, Any]) -> str:
     current = STAGE_GROUPS.get(str(job.get("stage") or ""))
     progress = float(job.get("progress") or 0.0)
     lo, hi = GROUP_RANGES[key]
+    if status == "queued":
+        return "pending"
     if status == "done":
         return "success"
     if key == current:
@@ -439,18 +484,39 @@ def _public_stages(job: dict[str, Any]) -> list[dict[str, Any]]:
                 # honest instead of pretending they were measured.
                 node["status"] = "skipped"
                 node["detail"] = "旧任务未检测 BPM"
+            if key == "separate":
+                if job.get("separationFailed"):
+                    node["status"] = "warn"
+                    node["detail"] = "已回退整首混音"
+                elif job.get("inputMode") == "stems":
+                    # The user supplied a bass stem, so Demucs never ran.
+                    node["status"] = "skipped"
+                    node["detail"] = "使用上传贝斯轨"
+                elif job.get("separate") is False or (
+                    str(job.get("status") or "") == "done" and not job.get("separation")
+                ):
+                    # Projects transcribed before stem separation was added, or
+                    # API callers that explicitly disabled separation.
+                    node["status"] = "skipped"
+                    node["detail"] = "未分轨"
             if node["status"] == "running":
+                # Fraction of the whole group, not of the current worker stage:
+                # the "分轨" and "转录" groups each run several worker stages
+                # back to back, and a per-stage fraction would jump back to 0
+                # when the next stage starts.
                 lo, hi = GROUP_RANGES[key]
                 fraction = (progress - lo) / max(0.1, hi - lo)
                 node["fraction"] = round(max(0.0, min(1.0, fraction)) * 100, 1)
-        if node["status"] == "running" and key == current and "fraction" not in node:
-            fraction = max(0.0, min(1.0, float(job.get("stageFraction") or 0.0)))
-            node["fraction"] = round(fraction * 100, 1)
-        if str(job.get("status") or "") == "queued" and key == "upload":
-            # The HTTP upload has already completed; the job is only waiting
-            # for the single worker slot.
-            node["status"] = "success"
-            node.pop("fraction", None)
+        if isinstance(entry, dict) and key == "separate":
+            if job.get("separationFailed"):
+                node["status"] = "warn"
+                node["detail"] = "已回退整首混音"
+            elif job.get("inputMode") == "stems":
+                node["status"] = "skipped"
+                node["detail"] = "使用上传贝斯轨"
+            elif job.get("separate") is False:
+                node["status"] = "skipped"
+                node["detail"] = "未分轨"
         nodes.append(node)
     return nodes
 
@@ -626,7 +692,23 @@ class JobLog:
 # --------------------------------------------------------------------------- subprocess
 
 
-def _worker_env() -> dict[str, str]:
+def _demucs_cached(hub: Path, model: str) -> bool:
+    """True when the requested Demucs bag and all its weights are on disk."""
+    repo = hub / "models--adefossez--HTDemucs"
+    for snapshot in repo.glob("snapshots/*"):
+        spec = snapshot / f"{model}.yaml"
+        if not spec.is_file():
+            continue
+        try:
+            specs = re.findall(r"[0-9a-f]{8}", spec.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        if specs and all((snapshot / f"{sig}.safetensors").is_file() for sig in specs):
+            return True
+    return False
+
+
+def _worker_env(demucs_model: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     env.setdefault("HF_HOME", str(ROOT / ".cache" / "huggingface"))
@@ -646,7 +728,11 @@ def _worker_env() -> dict[str, str]:
     # machine still goes online and downloads them.
     hub = hf_home / "hub"
     names = ("dettato", "dettato-evidence", "dettato-grouper", "dettato-drums")
-    if all((hub / f"models--kobimusic--{name}").is_dir() for name in names):
+    dettato_cached = all((hub / f"models--kobimusic--{name}").is_dir() for name in names)
+    # Only skip the Hub when the requested Demucs weights are cached too.
+    # The bag can have several checkpoints, so a partial cache must stay online
+    # until all of them are present, otherwise separation falls back to the mix.
+    if dettato_cached and (demucs_model is None or _demucs_cached(hub, demucs_model)):
         env.setdefault("HF_HUB_OFFLINE", "1")
     return env
 
@@ -677,9 +763,16 @@ def _handle_progress(job_id: str, event: dict[str, Any], jlog: JobLog) -> None:
         stage = str(event.get("stage") or "transcribe")
         fraction = float(event.get("fraction") or 0.0)
         detail = str(event.get("detail") or "")[:400]
-        progress = _overall_progress(stage, fraction)
         mem = event.get("mem_mb") or event.get("rss_mb")
         mps = event.get("mps_mb")
+        with LOCK:
+            job_now = JOBS.get(job_id, {})
+            # A failed separation still consumed the 0-37% band; keep the
+            # transcribe stages in their own band instead of jumping back.
+            after_separate = bool(
+                job_now.get("separation") or job_now.get("separationFailed")
+            )
+        progress = _overall_progress(stage, fraction, after_separate=after_separate)
         with LOCK:
             job = JOBS.get(job_id, {})
             bucket = int(progress // 10)
@@ -771,7 +864,7 @@ def _run_stream(
             if rss > MAX_WORKER_MB:
                 msg = (
                     f"内存占用过高（{rss:.0f} MB，上限 {MAX_WORKER_MB} MB），已中止任务。"
-                    "可以设置更小的 XBASS_CHUNK_SECONDS 后重试。"
+                    "可以关闭其他应用、换小一点的模型，或调小 XBASS_CHUNK_SECONDS 后重试。"
                 )
                 jlog.write(msg, "ERROR")
                 with LOCK:
@@ -824,16 +917,150 @@ def _run_stream(
         raise RuntimeError(f"命令失败（exit {returncode}）：{' '.join(cmd)}")
 
 
+# --------------------------------------------------------------------------- stems
+
+
+STEM_LABELS: dict[str, str] = {
+    "original": "原曲",
+    "bass": "贝斯",
+    "drums": "鼓",
+    "vocals": "人声",
+    "other": "其他",
+}
+STEM_ORDER = ("original", "bass", "drums", "vocals", "other")
+AUDIO_MEDIA_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".aiff": "audio/aiff",
+    ".aif": "audio/aiff",
+}
+
+
+def _stem_path(stems_dir: Path, name: str) -> Path | None:
+    if name not in STEM_LABELS:
+        return None
+    for path in sorted(stems_dir.glob(f"{name}.*")):
+        if path.is_file() and path.suffix.lower() != ".json":
+            return path
+    return None
+
+
+def _stems_list(stems_dir: Path) -> list[dict[str, Any]]:
+    stems: list[dict[str, Any]] = []
+    for name in STEM_ORDER:
+        path = _stem_path(stems_dir, name)
+        if path is None:
+            continue
+        stems.append(
+            {
+                "name": name,
+                "label": STEM_LABELS[name],
+                "ext": path.suffix.lstrip(".").lower(),
+                "bytes": path.stat().st_size,
+                "lossless": path.suffix.lower() in {".wav", ".flac", ".aiff", ".aif"},
+            }
+        )
+    return stems
+
+
+def _key_id_from_token(token: str) -> str:
+    """alphaTex ``\ks`` token -> frontend key id (``C`` / ``Am`` / ``Bbm``)."""
+    low = token.strip().lower()
+    if low.endswith("minor"):
+        root, minor = low[:-5], True
+    elif low.endswith("major"):
+        root, minor = low[:-5], False
+    else:
+        root, minor = low, False
+    display = root[:1].upper() + root[1:]
+    return f"{display}m" if minor else display
+
+
+def _key_label(key_id: str | None) -> str:
+    if not key_id:
+        return ""
+    if key_id.endswith("m") and len(key_id) > 1:
+        return f"{key_id[:-1]} 小调"
+    return f"{key_id} 大调"
+
+
+def _link_named_audio(audio: Path, dest: Path) -> Path:
+    """Hard-link (or copy) an upload to a fixed stem name such as bass.wav."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        dest.unlink()
+    try:
+        os.link(audio, dest)
+    except OSError:
+        shutil.copyfile(audio, dest)
+    return dest
+
+
+def _link_source_audio(audio: Path, stems_dir: Path) -> None:
+    """Expose the uploaded mix next to its stems for A/B listening.
+
+    A hard link costs no extra disk space (uploads live under data/input, same
+    volume) and keeps working if the input file is ever cleaned up.
+    """
+    dest = stems_dir / f"original{audio.suffix.lower()}"
+    if dest.exists():
+        return
+    try:
+        os.link(audio, dest)
+    except OSError:
+        shutil.copyfile(audio, dest)
+
+
+def _reveal_in_file_manager(path: Path) -> None:
+    """Open the local file manager at path, selecting files where supported."""
+    system = platform.system()
+    if system == "Darwin":
+        args = ["open", str(path)]
+        if path.is_file():
+            args = ["open", "-R", str(path)]
+    elif system == "Windows":
+        args = ["explorer", str(path)]
+        if path.is_file():
+            args = ["explorer", f"/select,{path}"]
+    else:
+        target = path if path.is_dir() else path.parent
+        args = ["xdg-open", str(target)]
+    subprocess.Popen(
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
 # --------------------------------------------------------------------------- job runner
 
 
-def run_job(job_id: str, audio: Path, title: str, key: str | None = None) -> None:
+def run_job(
+    job_id: str,
+    audio: Path,
+    title: str,
+    key: str | None = None,
+    separate: bool | None = None,
+    input_mode: str = "auto",
+) -> None:
     project = _project_dir(job_id)
     project.mkdir(parents=True, exist_ok=True)
     jlog = JobLog(job_id)
     started = _now()
+    uploaded_bass = input_mode == "bass"
+    separate = False if uploaded_bass else (
+        SEPARATE_DEFAULT if separate is None else bool(separate)
+    )
+    model = "uploaded" if uploaded_bass else SEPARATE_MODEL_DEFAULT
     try:
         jlog.write(f"queued: {audio.name} ({audio.stat().st_size} bytes)")
+        if uploaded_bass:
+            jlog.write("input: uploaded bass stem; Demucs will be skipped")
         _set(
             job_id,
             status="queued",
@@ -842,6 +1069,7 @@ def run_job(job_id: str, audio: Path, title: str, key: str | None = None) -> Non
             progress=0,
             message="排队中（同一时间只处理一个任务）",
             startedAt=started,
+            inputMode="stems" if uploaded_bass else "auto",
         )
 
         with JOB_SEMAPHORE:
@@ -861,29 +1089,160 @@ def run_job(job_id: str, audio: Path, title: str, key: str | None = None) -> Non
             _set(
                 job_id,
                 status="running",
-                stage="audio",
-                stageLabel="读取音频",
-                progress=3,
+                stage="transcribe" if uploaded_bass else "separate",
+                stageLabel=(
+                    STAGE_LABELS["transcribe"] if uploaded_bass else STAGE_LABELS["separate"]
+                ),
+                progress=40 if uploaded_bass else 4,
                 message="开始处理",
                 startedAt=_now(),
             )
             jlog.write("worker slot acquired")
-            jlog.write("stage: 转录（Dettato，长音频自动分段）")
+            _set(
+                job_id,
+                separate=separate,
+                separateModel=model,
+                inputMode="stems" if uploaded_bass else "auto",
+            )
+
+            # Separation runs before transcription: Dettato only hears the bass
+            # stem, which removes drums/guitar bleed from the note decisions.
+            # BPM detection normally uses the original mix; with an uploaded
+            # bass stem that file is the only thing we have, so use it and
+            # warn in the UI that the BPM may be less reliable.
+            bass_audio = audio
+            bpm_audio = audio
+            bpm_input = "bass" if uploaded_bass else "original"
+            bass_only = uploaded_bass
+            if uploaded_bass:
+                stems_dir = project / "stems"
+                bass_stem = _link_named_audio(
+                    audio, stems_dir / f"bass{audio.suffix.lower()}"
+                )
+                bass_audio = bass_stem
+                bpm_audio = bass_stem
+                _mark_stage(job_id, "separate", "skipped", detail="使用上传贝斯轨")
+                _set(
+                    job_id,
+                    separate=False,
+                    inputMode="stems",
+                    bpmInput="bass",
+                    separation={
+                        "source": "uploaded",
+                        "model": "uploaded",
+                        "files": {
+                            "bass": {
+                                "name": "bass",
+                                "file": bass_stem.name,
+                                "bytes": bass_stem.stat().st_size,
+                            }
+                        },
+                        "stems": ["bass"],
+                    },
+                    stems=_stems_list(stems_dir),
+                    separationFailed=None,
+                    detail="使用上传贝斯轨",
+                )
+                jlog.write("stage: 跳过分轨（使用上传贝斯轨）")
+            elif separate:
+                stems_dir = project / "stems"
+                _set(
+                    job_id,
+                    stage="separate",
+                    stageLabel=STAGE_LABELS["separate"],
+                    progress=7,
+                    detail=f"分离音轨（Demucs · {model}）",
+                )
+                jlog.write(f"stage: 分轨（Demucs {model}，{SEPARATE_DEVICE}）")
+                try:
+                    _run_stream(
+                        job_id,
+                        [
+                            str(PYTHON),
+                            str(SEPARATOR),
+                            str(audio),
+                            "--out",
+                            str(stems_dir),
+                            "--model",
+                            model,
+                            "--device",
+                            SEPARATE_DEVICE,
+                            "--max-rss-mb",
+                            str(MAX_WORKER_MB),
+                        ],
+                        cwd=ROOT,
+                        jlog=jlog,
+                        timeout=int(os.environ.get("XBASS_SEPARATE_TIMEOUT", "1800")),
+                        env=_worker_env(model),
+                    )
+                    summary = json.loads(
+                        (stems_dir / "separation.json").read_text(encoding="utf-8")
+                    )
+                    stem_bass = stems_dir / "bass.wav"
+                    if not stem_bass.is_file():
+                        raise RuntimeError("分轨没有产出 bass.wav")
+                    _link_source_audio(audio, stems_dir)
+                    bass_audio = stem_bass
+                    bass_only = True
+                    stems = _stems_list(stems_dir)
+                    _set(
+                        job_id,
+                        separation=summary,
+                        stems=stems,
+                        separationFailed=None,
+                        detail=(
+                            f"分轨完成 · {summary.get('device')} · "
+                            f"{summary.get('elapsed')}s"
+                        ),
+                    )
+                    jlog.write(
+                        "stems: "
+                        + ", ".join(f"{s['name']}={s['bytes'] // 1024}KB" for s in stems)
+                    )
+                except Exception as exc:  # noqa: BLE001 - fallback is intentional
+                    message = f"{type(exc).__name__}: {exc}"
+                    if not SEPARATE_FALLBACK:
+                        raise
+                    jlog.write(
+                        f"separation failed ({message}); transcribing the full mix", "WARNING"
+                    )
+                    shutil.rmtree(stems_dir, ignore_errors=True)
+                    _set(
+                        job_id,
+                        separationFailed=message[-1000:],
+                        stems=None,
+                        detail="分轨失败，已回退整首混音转录",
+                    )
+                    _mark_stage(
+                        job_id,
+                        "separate",
+                        "warn",
+                        detail="已回退整首混音",
+                    )
+
+            jlog.write(
+                "stage: 转录（Dettato，长音频自动分段，"
+                + ("仅贝斯轨" if bass_only else "整首混音")
+                + "）"
+            )
 
             out_dir = project / "dettato"
+            worker_cmd = [
+                str(PYTHON),
+                str(WORKER),
+                str(bass_audio),
+                "--out",
+                str(out_dir),
+                "--device",
+                DEVICE,
+                "--max-rss-mb",
+                str(MAX_WORKER_MB),
+                "--mode",
+                "bass" if bass_only else "auto",
+            ]
             _run_stream(
                 job_id,
-                [
-                    str(PYTHON),
-                    str(WORKER),
-                    str(audio),
-                    "--out",
-                    str(out_dir),
-                    "--device",
-                    DEVICE,
-                    "--max-rss-mb",
-                    str(MAX_WORKER_MB),
-                ],
+                worker_cmd,
                 cwd=ROOT,
                 jlog=jlog,
                 timeout=int(os.environ.get("XBASS_JOB_TIMEOUT", "7200")),
@@ -899,14 +1258,16 @@ def run_job(job_id: str, audio: Path, title: str, key: str | None = None) -> Non
             # Detect the real tempo from the original recording. This is local
             # (Beat This!) and must not fail the whole transcription: a failed
             # detection falls back to the tempo stored in the MIDI file.
+            bpm_source_label = "贝斯轨" if bpm_input == "bass" else "原曲"
             _set(
                 job_id,
                 stage="beat",
                 stageLabel=STAGE_LABELS["beat"],
                 progress=90,
-                detail="分析原曲节拍（Beat This!）",
+                detail=f"分析{bpm_source_label}节拍（Beat This!）",
+                bpmInput=bpm_input,
             )
-            jlog.write("stage: 检测 BPM（Beat This!）")
+            jlog.write(f"stage: 检测 BPM（Beat This!，{bpm_source_label}）")
             tempo_file = project / "tempo.json"
             bpm: float | None = None
             try:
@@ -915,7 +1276,7 @@ def run_job(job_id: str, audio: Path, title: str, key: str | None = None) -> Non
                     [
                         str(PYTHON),
                         str(ROOT / "scripts" / "detect_tempo.py"),
-                        str(audio),
+                        str(bpm_audio),
                         "-o",
                         str(tempo_file),
                         "--device",
@@ -970,6 +1331,10 @@ def run_job(job_id: str, audio: Path, title: str, key: str | None = None) -> Non
             ]
             if bpm:
                 tex_cmd += ["--bpm", f"{bpm:.4f}"]
+            if tempo_file.is_file():
+                # Beat/downbeat timestamps let the converter put bar lines on
+                # the recording's downbeats instead of an arbitrary t=0 grid.
+                tex_cmd += ["--tempo-json", str(tempo_file)]
             if key:
                 tex_cmd += ["--key", key]
             _run_stream(job_id, tex_cmd, cwd=ROOT, jlog=jlog)
@@ -980,12 +1345,13 @@ def run_job(job_id: str, audio: Path, title: str, key: str | None = None) -> Non
             score_key: str | None = None
             try:
                 tex_text = tex.read_text(encoding="utf-8")
-                match = re.search(r"\\ks\s+([A-Ga-g](?:#|b)?)", tex_text)
+                match = re.search(
+                    r"\\ks\s+([A-Ga-g](?:#|b)?(?:major|minor)?)", tex_text
+                )
                 if match:
-                    token = match.group(1)
-                    score_key = token[0].upper() + token[1:]
+                    score_key = _key_id_from_token(match.group(1))
                     _set(job_id, key=score_key)
-                    jlog.write(f"key: {score_key} major")
+                    jlog.write(f"key: {score_key} ({_key_label(score_key)})")
             except OSError:
                 pass
 
@@ -1028,7 +1394,7 @@ def run_job(job_id: str, audio: Path, title: str, key: str | None = None) -> Non
                 detail=(
                     f"用时 {elapsed}s"
                     + (f" · {bpm:.1f} BPM" if bpm else "")
-                    + (f" · {score_key} 大调" if score_key else "")
+                    + (f" · {_key_label(score_key)}" if score_key else "")
                 ),
                 elapsed=elapsed,
                 eta=0,
@@ -1130,49 +1496,89 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.post("/api/transcribe")
-async def transcribe(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
-    key: str | None = Form(None),
-) -> dict[str, str]:
-    name = Path(file.filename or "audio.wav").name
-    requested_key = (key or "").strip() or None
-    if requested_key:
-        valid_keys = {
-            "C", "G", "D", "A", "E", "B", "F#", "C#", "F", "Bb", "Eb", "Ab",
-        }
-        if requested_key not in valid_keys:
-            raise HTTPException(400, f"unsupported key: {requested_key}")
+def _normalize_upload_name(filename: str | None) -> str:
+    name = Path(filename or "audio.wav").name
     # Re-uploading a file that an older job copied into data/input/ carries an
     # 8-hex job prefix; keep the visible title clean.
     name = re.sub(r"^[0-9a-f]{8}_", "", name) or name
     suffix = Path(name).suffix.lower()
-    if suffix not in {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".aiff", ".aif"}:
+    if suffix not in AUDIO_MEDIA_TYPES:
         raise HTTPException(400, f"unsupported audio type: {suffix}")
+    return name
 
+
+def _validated_key(key: str | None) -> str | None:
+    requested = (key or "").strip() or None
+    if requested:
+        # 12 major + 12 minor ids (C, F#, Bb, Am, F#m, Bbm ...). The converter
+        # also accepts long forms like "A minor" for CLI use.
+        key_norm = requested.lower().replace(" ", "")
+        if not re.fullmatch(r"[a-g](?:#|b)?m?(?:major|minor)?", key_norm):
+            raise HTTPException(400, f"unsupported key: {requested}")
+    return requested
+
+
+def _clean_bass_title(name: str) -> str:
+    """Strip a stem suffix such as "song (bass).wav" from the visible title."""
+    stem = Path(name).stem
+    for _ in range(3):
+        before = stem
+        stem = re.sub(
+            r"[\s._-]*[（(]\s*(?:bass|bassline|贝斯|低音)(?:轨)?\s*[）)]\s*$",
+            "",
+            stem,
+            flags=re.IGNORECASE,
+        )
+        stem = re.sub(
+            r"[\s._-]*(?:bass|bassline|贝斯|低音)(?:轨)?\s*$",
+            "",
+            stem,
+            flags=re.IGNORECASE,
+        )
+        if stem == before:
+            break
+    return stem.strip(" ._-") or Path(name).stem
+
+
+def _new_job_id() -> str:
     while True:
         job_id = uuid.uuid4().hex[:8]
         if job_id not in JOBS and not _project_dir(job_id).exists():
-            break
+            return job_id
 
+
+async def _store_upload(job_id: str, file: UploadFile, name: str) -> tuple[Path, int]:
     dest = DATA_INPUT / f"{job_id}_{name}"
     size = 0
-    with dest.open("wb") as f:
+    with dest.open("wb") as fh:
         while chunk := await file.read(1024 * 1024):
-            f.write(chunk)
+            fh.write(chunk)
             size += len(chunk)
     await file.close()
     if size == 0:
-        try:
-            dest.unlink()
-        except OSError:
-            pass
+        dest.unlink(missing_ok=True)
         raise HTTPException(400, "empty audio file")
+    return dest, size
 
+
+async def _queue_job(
+    background_tasks: BackgroundTasks,
+    file: UploadFile,
+    key: str | None,
+    *,
+    input_mode: str,
+    separate: bool,
+) -> str:
+    name = _normalize_upload_name(file.filename)
+    requested_key = _validated_key(key)
+    job_id = _new_job_id()
+    dest, size = await _store_upload(job_id, file, name)
+    uploaded_bass = input_mode == "bass"
+    title = _clean_bass_title(name) if uploaded_bass else Path(name).stem
+    want_separate = False if uploaded_bass else separate
+    requested_model = "uploaded" if uploaded_bass else SEPARATE_MODEL_DEFAULT
     project = _project_dir(job_id)
     project.mkdir(parents=True, exist_ok=True)
-    created = _now()
     _set(
         job_id,
         status="queued",
@@ -1180,21 +1586,66 @@ async def transcribe(
         stageLabel="排队中",
         progress=0,
         message="排队中",
-        title=Path(name).stem,
+        title=title,
         audioName=name,
         audioBytes=size,
         requestedKey=requested_key,
-        createdAt=created,
+        separate=want_separate,
+        separateModel=requested_model,
+        inputMode="stems" if uploaded_bass else "auto",
+        createdAt=_now(),
     )
     _append_job_log(
         job_id,
         f"=== job {job_id} ===\n"
         f"upload: {name}\n"
         f"bytes: {size}\n"
+        f"input: {'bass stem' if uploaded_bass else 'full mix'}\n"
+        f"separate: {want_separate} ({requested_model})\n"
         f"dest: {dest}\n",
     )
-    logger.info("job=%s upload name=%s bytes=%s dest=%s", job_id, name, size, dest)
-    background_tasks.add_task(run_job, job_id, dest, Path(name).stem, requested_key)
+    logger.info(
+        "job=%s upload name=%s bytes=%s input=%s separate=%s model=%s dest=%s",
+        job_id,
+        name,
+        size,
+        input_mode,
+        want_separate,
+        requested_model,
+        dest,
+    )
+    background_tasks.add_task(
+        run_job, job_id, dest, title, requested_key, want_separate, input_mode
+    )
+    return job_id
+
+
+@app.post("/api/transcribe")
+async def transcribe(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    key: str | None = Form(None),
+    separate: str | None = Form(None),
+) -> dict[str, str]:
+    want_separate = SEPARATE_DEFAULT
+    if separate is not None and separate.strip():
+        want_separate = separate.strip().lower() not in {"0", "false", "no", "off"}
+    job_id = await _queue_job(
+        background_tasks, file, key, input_mode="auto", separate=want_separate
+    )
+    return {"jobId": job_id}
+
+
+@app.post("/api/transcribe/bass")
+async def transcribe_bass(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    key: str | None = Form(None),
+) -> dict[str, str]:
+    """Accept an already-separated bass stem and skip Demucs entirely."""
+    job_id = await _queue_job(
+        background_tasks, file, key, input_mode="bass", separate=False
+    )
     return {"jobId": job_id}
 
 
@@ -1310,6 +1761,47 @@ def get_alphatex(job_id: str) -> str:
 @app.get("/api/projects/{job_id}/midi")
 def get_midi(job_id: str) -> FileResponse:
     return FileResponse(_project_file(job_id, "bass.mid"), media_type="audio/midi")
+
+
+@app.get("/api/projects/{job_id}/stems")
+def get_stems(job_id: str) -> dict[str, Any]:
+    """Available preview tracks for a project (empty for jobs without separation)."""
+    with LOCK:
+        data = JOBS.get(job_id) or _load_job_from_disk(job_id) or {}
+    stems_dir = _proj(job_id) / "stems"
+    return {
+        "stems": _stems_list(stems_dir) if stems_dir.is_dir() else [],
+        "failed": data.get("separationFailed"),
+        "model": data.get("separateModel"),
+        "separation": data.get("separation"),
+    }
+
+
+@app.get("/api/projects/{job_id}/stems/{name}")
+def get_stem(job_id: str, name: str) -> FileResponse:
+    """Serve one stem with Range support, so the browser can seek."""
+    stems_dir = _proj(job_id) / "stems"
+    path = _stem_path(stems_dir, name)
+    if path is None:
+        raise HTTPException(404, "stem not found")
+    media_type = AUDIO_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    return FileResponse(path, media_type=media_type)
+
+
+@app.post("/api/projects/{job_id}/reveal")
+def reveal_project(job_id: str) -> dict[str, str]:
+    """Open the project's stem folder in the OS file manager."""
+    project_dir = _proj(job_id)
+    if not project_dir.is_dir():
+        raise HTTPException(404, "project not found")
+    target = project_dir / "stems"
+    if not target.is_dir():
+        target = project_dir
+    try:
+        _reveal_in_file_manager(target)
+    except OSError as exc:
+        raise HTTPException(500, f"cannot open file manager: {exc}") from exc
+    return {"revealed": str(target)}
 
 
 @app.get("/api/projects/{job_id}")

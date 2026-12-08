@@ -28,6 +28,45 @@ BEAT_REPO = "MuScriptor/assets"
 BEAT_FILE = "beat_this-final0.ckpt"
 
 
+def _cached_checkpoint() -> Path | None:
+    """Return an already-downloaded checkpoint without touching the network.
+
+    Older builds called ``hf_hub_download`` on every job, which still performed
+    a Hub request even when the file was cached. Resolve the cache first so the
+    pipeline never depends on the network (or Hugging Face's egress quota) once
+    the checkpoint is on disk.
+    """
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(BEAT_REPO, BEAT_FILE)
+        if isinstance(cached, str):
+            path = Path(cached)
+            if path.is_file():
+                return path
+    except Exception:  # noqa: BLE001 - fall back to a manual cache scan
+        pass
+
+    roots: list[Path] = []
+    hf_home = os.environ.get("HF_HOME")
+    roots.append(
+        Path(hf_home).expanduser()
+        if hf_home
+        else Path.home() / ".cache" / "huggingface"
+    )
+    # The dev/CLI pipeline keeps its cache inside the repo even when HF_HOME is
+    # not exported; check it as a fallback for manual runs.
+    roots.append(Path(__file__).resolve().parents[1] / ".cache" / "huggingface")
+    for root in roots:
+        snapshots = root / "hub" / "models--MuScriptor--assets" / "snapshots"
+        if not snapshots.is_dir():
+            continue
+        for path in sorted(snapshots.glob(f"*/{BEAT_FILE}"), reverse=True):
+            if path.is_file():
+                return path
+    return None
+
+
 def resolve_checkpoint(explicit: str | None) -> str:
     """Return a local checkpoint path, downloading once if necessary."""
     candidates = [
@@ -39,15 +78,20 @@ def resolve_checkpoint(explicit: str | None) -> str:
         if candidate and Path(candidate).expanduser().is_file():
             return str(Path(candidate).expanduser())
 
-    # The official JKU host can be very slow from some networks. Prefer the
-    # mirrored checkpoint used by MuScriptor, cached under the project's HF_HOME.
+    cached = _cached_checkpoint()
+    if cached is not None:
+        return str(cached)
+
+    # Only missing checkpoints hit the network. The official JKU host can be
+    # very slow from some networks, so prefer the mirrored checkpoint used by
+    # MuScriptor, cached under the project's HF_HOME.
     endpoint = os.environ.get("HF_ENDPOINT") or "https://hf-mirror.com"
     try:
+        # _worker_env may set HF_HUB_OFFLINE once the Dettato weights are cached;
+        # clear it before importing the Hub so this one-time download can run.
+        os.environ.pop("HF_HUB_OFFLINE", None)
         from huggingface_hub import hf_hub_download
 
-        # _worker_env sets HF_HUB_OFFLINE=1 once the Dettato weights are cached;
-        # that must not prevent the one-time Beat This! checkpoint download.
-        os.environ.pop("HF_HUB_OFFLINE", None)
         print(f"detect-tempo: fetching {BEAT_REPO}/{BEAT_FILE} via {endpoint}", flush=True)
         return hf_hub_download(
             repo_id=BEAT_REPO,

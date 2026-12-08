@@ -49,10 +49,18 @@ Vite 已把 `/api` 代理到 `http://127.0.0.1:8000`，前端不要写死后端�
 环境变量重点：
 
 - `XBASS_DEVICE`：macOS 默认 `mps`，其他平台 `cpu`。
+- `XBASS_SEPARATE`：未显式传 `separate` 的接口调用是否先分轨，默认 `1`；Web 上传固定先分轨。
+- `XBASS_SEPARATOR_MODEL`：仅支持 `htdemucs`。旧的 `htdemucs_ft` 精细档已删除，
+  因为实测约慢 11 倍，听感和制谱收益都不明显；接口和 worker 会把它映射回 `htdemucs`。
+- `XBASS_SEPARATOR_DEVICE`：默认同 `XBASS_DEVICE`，MPS 报错自动回退 CPU。
+- `XBASS_SEPARATE_FALLBACK`：分轨失败是否回退整首混音，默认 `1`。
 - `XBASS_CHUNK_SECONDS`：长音频分段长度，默认按内存自动选 30/60/90 秒。
 - `XBASS_MAX_WORKER_MB`：worker 内存看门狗，超限直接中止任务。
 - `XBASS_JOB_TIMEOUT`：单任务超时，默认 7200 秒。
 - `HF_HOME` / `HF_ENDPOINT`：模型缓存和 Hugging Face 镜像。
+- 模型权重只在首次使用或缺失时联网，音频不上传：Dettato 走 HF 缓存；Demucs worker 强制
+  `HF_HUB_OFFLINE=1`，缓存缺失时回退 Meta CDN（`dl.fbaipublicfiles.com`），不走 HF 配额；
+  Beat This 先查本地缓存，缺失才下载。
 - `XBASS_BEAT_CHECKPOINT`：Beat This! 本地 checkpoint 路径。
 
 ## 常用命令
@@ -61,10 +69,16 @@ Vite 已把 `/api` 代理到 `http://127.0.0.1:8000`，前端不要写死后端�
 # 整条 CLI 流水线（不经过 Web）
 scripts/poc_dettato.sh data/input/your-song.wav
 
-# 单独跑转录 worker
+# 只跑分轨（产出 bass.wav + 三轨 MP3 + separation.json）
+.venv/bin/python scripts/separate_worker.py audio.mp3 --out data/output/stems --model htdemucs
+
+# 单独跑转录 worker（自动模式：完整 Dettato，grouper + drums）
 .venv/bin/python scripts/dettato_worker.py audio.wav --out data/output/dettato
 
-# MIDI -> alphaTex（--key 支持 12 个大调；省略则自动检测原调）
+# 已经是贝斯轨时用 bass 模式：跳过 grouper/drums，只输出一个 Electric Bass 轨
+.venv/bin/python scripts/dettato_worker.py stems/bass.wav --out data/output/dettato --mode bass
+
+# MIDI -> alphaTex（--key 支持大调/小调，如 D / Am；省略则自动检测原调）
 .venv/bin/python scripts/midi_to_alphatex.py bass.mid -o bass.alphatex --key D
 
 # alphaTex -> GP7（从 app/web 运行，路径相对 app/web）
@@ -88,7 +102,7 @@ npm run build
 
 cd "$(git rev-parse --show-toplevel)"
 app/backend/.venv/bin/python -m py_compile app/backend/main.py
-.venv/bin/python -m py_compile scripts/dettato_worker.py scripts/midi_to_alphatex.py scripts/detect_tempo.py
+.venv/bin/python -m py_compile scripts/separate_worker.py scripts/dettato_worker.py scripts/midi_to_alphatex.py scripts/detect_tempo.py
 ```
 
 ## E2E / 单点验证
@@ -111,10 +125,20 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
 ## 架构与数据流
 
 ```text
-上传
-  → dettato_worker.py（根 .venv，长音频分段 + 去重 + 内存看门狗）
+上传（自动分轨，默认）
+  → separate_worker.py（根 .venv，Demucs 分轨，默认 htdemucs）
+  → stems/bass.wav（+ drums/vocals/other.mp3 供试听）
+  → dettato_worker.py（根 .venv，只转录贝斯轨，长音频分段 + 去重 + 内存看门狗）
   → bass.mid
-  → Beat This! 检测 BPM
+  → Beat This! 检测 BPM（跑原曲，不跑贝斯轨）
+
+上传（已有贝斯轨 / inputMode = stems）
+  → stems/bass.<ext>（硬链接上传文件，跳过 Demucs）
+  → dettato_worker.py
+  → bass.mid
+  → Beat This! 检测 BPM（只有贝斯轨，跑贝斯轨）
+
+两种模式共用后续：
   → midi_to_alphatex.py（贝斯轨选择 + DP 指法 + 调式移调）
   → bass.alphatex
   → node app/web/scripts/alphatex-to-gp7.mjs
@@ -124,6 +148,8 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
 任务目录：`data/output/projects/<jobId>/`
 
 - `job.json` / `job.log`
+- `stems/bass.wav`、`stems/{drums,vocals,other}.mp3`、`stems/original.<ext>`、`stems/separation.json`
+- `tempo.json`
 - `bass.mid`
 - `bass.alphatex`
 - `bass.gp`
@@ -132,8 +158,11 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
 `jobId` 固定是 8 位小写十六进制。服务重启会把运行中的任务标记为
 `interrupted`，旧任务不能续跑，只能重新上传。
 
-同一时间只允许一个 Dettato 任务（后端有 semaphore）。长音频任务可能跑几分钟，
-不要并行开多个转谱任务。
+分轨失败而 `XBASS_SEPARATE_FALLBACK=1` 时，任务继续用整首混音转录，`job.json`
+写 `separationFailed`，流程栏的「分轨」节点显示琥珀色的“已回退整首混音”。
+
+同一时间只允许一个 Dettato 任务（后端有 semaphore）。分轨和转录串行，整首歌
+在 M2 / 16GB 上的经验值：7 分钟歌 `htdemucs` 约 3 分 20 秒、峰值 3.2 GB。
 
 ## 非显而易见的约束
 
@@ -144,9 +173,32 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
   - `DELETE /api/trash`：清空垃圾桶，物理删除所有逻辑删除任务。
   - `DELETE /api/projects/{id}`：物理删除单个项目，UI 不再直接使用。
 - 运行中/排队中的任务不能删除。
+- 分轨试听接口：`GET /api/projects/{id}/stems` 返回可用轨道，`GET /api/projects/{id}/stems/{name}`
+  走白名单（original/bass/drums/vocals/other）+ `FileResponse` Range，浏览器可拖动进度。
+  没有 `stems/` 目录的旧项目返回空列表，前端隐藏试听条。
+  `POST /api/projects/{id}/reveal` 在系统文件管理器中打开分轨目录 `stems/`（macOS `open`）。
+  设置面板可逐轨隐藏试听卡片；隐藏轨同时静音，全部隐藏时试听条整体消失；
+  「分轨试听」开关可整条隐藏试听栏。
+- `stems/original.<ext>` 是指向 `data/input/` 上传文件的硬链接（失败才复制），不额外占空间。
+  已有贝斯轨模式同样把上传文件硬链接成 `stems/bass.<ext>`。
+- 已有贝斯轨模式：`POST /api/transcribe/bass`，`job.json` 写 `inputMode: "stems"`、
+  `separate: false`、`separateModel: "uploaded"`、`bpmInput: "bass"`，`separation.source = "uploaded"`。
+  「分轨」节点显示“已跳过 · 使用上传贝斯轨”，转录从 40% 开始。BPM 只能用贝斯轨检测，
+  前端播放栏显示“BPM 来自贝斯轨”提示。
+- 已有贝斯轨的标题会清掉 `bass / bassline / 贝斯 / 低音` 后缀（`_clean_bass_title`），
+  所以 `杨乃文-推开世界的门 (贝斯)bass.wav` 的标题是 `杨乃文-推开世界的门`。
+- 分轨试听和谱面播放共用扬声器：`startJob` / 播放按钮 / 试听条会互相暂停。
+- 流程栏固定 5 个节点：分轨 → 转录 → 检测 BPM → 指法转谱 → 生成 GP 文件。
+  旧项目没有 `separation` 时「分轨」节点显示“未分轨”；分轨失败回退时显示琥珀色警告。
+- PDF 导出不是 `api.print()`：`renderScorePdf()` 在离屏 A4 布局重新渲染，按系统行分页、
+  光栅化成 JPEG 后用 `jspdf` 打包，这样中文字体不会丢。`jspdf` 只在导出时动态加载。
 - 前端持久化键：`xbass:lastJobId`、`xbass:theme`、`xbass:staveProfile`、`xbass:key:<jobId>`、
-  `xbass:playback`（音色/音量/节拍器/预备拍/循环/速度）、`xbass:sidebarCollapsed`、
+  `xbass:playback`（音色/节拍器/预备拍/循环/速度）、`xbass:mix:<jobId>`（分轨试听每轨音量/
+  静音与当前波形轨）、`xbass:stemHidden`（隐藏的试听轨道名）、`xbass:stemBarHidden`（整条试听栏
+  是否隐藏）、`xbass:sidebarCollapsed`、
   `xbass:railCollapsed`（左侧栏/上方流程与乐谱详情折叠状态）。
+- 播放速度是顶部播放栏的 7 档下拉（0.5/0.75/1/1.25/1.5/1.75/2），存在 `xbass:playback`；
+  读取旧值时先夹到 0.5–2 再吸附到最近档位。
 - alphaTab 资源由 `@coderline/alphatab-vite` 复制到
   `app/web/public/font|soundfont`，这些目录被 gitignore，不要手写或提交。
 
@@ -165,11 +217,43 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
 ## 已知限制
 
 - 只处理 4/4、16 分网格；三连音/摇摆未处理。
-- 指法是简单 DP，不是最优演奏指法。
-- Dettato 输出 performance MIDI，不做量化。
+- 指法是 DP 近似，不是最优演奏指法；没有手位/跨度硬约束。
+- Dettato 输出 performance MIDI；`midi_to_alphatex.py` 会按 Beat This! 的拍点量化到
+  16 分网格，并用 downbeat 对齐小节线，但不会做三连音或摇摆量化。
 - 只导出 GP7，GP5 未接。
-- 长音频分段会带来轻微边界差异；分段太短会导致分轨命名不稳定。
+- 长音频分段会带来轻微边界差异；回退整首混音转录时，分段太短还会让 grouper 分轨命名不稳定。
 - BPM 检测依赖本地 Beat This!，弱节奏或变速歌曲可能偏差。
+- 已有贝斯轨模式只用贝斯轨测 BPM，容易测出双倍速（实测同一首歌贝斯轨 136 BPM、
+  原曲 69.77 BPM）。当前没有自动半速校正，也没有手动 BPM 覆盖，只能提示用户。
+- 分轨只有本地 `htdemucs` 一档；没有云端专用贝斯模型。
+
+## 分轨质量升级（暂缓，用户反馈时提醒）
+
+当前分轨固定本地 `htdemucs`，不上传音频、不需要付费。云端「精细」分轨入口刻意不在 UI/接口中提供，
+因为用户付费、隐私和网络依赖问题暂不接入。曾评估过更强的方案：
+
+1. **本地 `audio-separator` + BS-RoFormer/MDX 贝斯模型**：不上传，适合先做 A/B；
+   需要额外依赖和权重，模型许可商用前要确认。
+2. **云端 MVSEP API 的 MVSep Bass**（`sep_type=41`，bass SDR ~14.87）：质量最高，
+   但每次上传音频、需要用户自己的 token 和额度，并且云端排队可能比本地 80 秒更慢。
+3. **不要恢复 `htdemucs_ft`**：已删除，实测约慢 11 倍，听感和制谱收益都不明显。
+
+如果用户后续说“分轨不够干净 / 贝斯听不清 / 转谱错音多”，先建议用同一首 `bass.wav`
+做 A/B，再按上面的顺序评估；不要直接接云端或重新引入 `htdemucs_ft`。
+
+## 转谱质量要点
+
+- 分轨成功后，`dettato_worker.py` 用 `--mode bass`：跳过 grouper 和 drums，把所有
+  repaired notes 作为一个 `Electric Bass` 轨，避免 grouper 把音符分到 cello/flute
+  后被 `midi_to_alphatex.py` 丢弃。分轨失败回退整首混音时才用 `--mode auto`。
+- `midi_to_alphatex.py` 用 `tempo.json` 的 beats/downbeats 做拍点插值和小节线对齐；
+  跨小节长音用 tie 延续，不再重新起音。
+- 调式检测同时支持大调和小调；alphaTex `\ks` 用 `cmajor` / `aminor` 这类 token。
+  前端调式下拉包含 12 大调 + 12 小调。
+- 移调后会先丢掉超出贝斯音域的音（低于最粗空弦、高于最高弦 + 24 品），
+  不再把越界音夹到 24 品；24 品的 G4 属于合法音，会保留。
+- Beat This! 的拍点从贝斯进入处才开始时（纯贝斯轨常见），`BeatGrid` 会按整小节
+  把网格向前补到 0 秒，保留开头空小节，而不是把第一拍当第 1 小节。
 
 ## 不要做
 

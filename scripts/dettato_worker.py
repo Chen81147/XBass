@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 from pathlib import Path
 from typing import Any
 
@@ -186,19 +187,24 @@ def auto_chunk_seconds() -> float:
     return 20.0
 
 
-def maybe_hf_offline() -> None:
+def maybe_hf_offline(bass_only: bool = False) -> None:
     """Skip the Hugging Face update check when all weights are already cached.
 
     On a slow network that check takes about 80 seconds before every job, even
     though the weights are local. A fresh install (incomplete cache) stays
     online and downloads normally.
+
+    In ``bass`` mode only the transcriber and the evidence repairer are used;
+    the grouper and drum checkpoints are never loaded.
     """
     hf_home = os.environ.get("HF_HOME")
     # Check only the cache that will actually be used. If HF_HOME points at an
     # incomplete project cache, stay online and let it download there.
     root = Path(hf_home).expanduser() if hf_home else Path.home() / ".cache" / "huggingface"
     hub = root / "hub"
-    names = ("dettato", "dettato-evidence", "dettato-grouper", "dettato-drums")
+    names = ("dettato", "dettato-evidence")
+    if not bass_only:
+        names = names + ("dettato-grouper", "dettato-drums")
     if all((hub / f"models--kobimusic--{name}").is_dir() for name in names):
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
@@ -302,20 +308,96 @@ def merge_results(results: list[tuple[Any, float]], total_seconds: float, source
         "chunk_seconds": None,
         "notes": {"grouped": int(sum(len(t.notes) for t in tracks))},
     }
+    mode = next((r.info.get("mode") for r, _ in results if r.info.get("mode")), None)
+    if mode:
+        info["mode"] = mode
     return Transcription(source, float(total_seconds), tracks, info)
+
+
+# --------------------------------------------------------------------------- bass-only transcription
+
+
+def transcribe_bass(self, source, rate: int | None = None):
+    """Transcribe an isolated bass stem as one bass track.
+
+    Dettato's grouper is trained on full mixes. On a bass-only stem it often
+    assigns perfectly good notes to ``cello`` / ``flute`` / ``synth bass``; the
+    tab converter only keeps ``electric bass``, so those notes were silently
+    lost (18% of the pitched notes in a sample song). The drum model also runs
+    on bass audio and produces meaningless hits.
+
+    This path keeps the transcriber + evidence repairer (the expensive and
+    useful stages) and skips the grouper and drums entirely. Every repaired
+    note becomes part of one ``Electric Bass`` track.
+    """
+    from dettato import audio as A
+    from dettato.grouper import retune
+    from dettato.pipeline import Track, Transcription
+
+    if isinstance(source, (str, os.PathLike)):
+        name, a = str(source), A.load(str(source))
+    else:
+        if rate is None:
+            raise ValueError("pass the sample rate with an array")
+        name, a = "<array>", A.Audio(np.asarray(source, np.float32), int(rate))
+
+    x = a.at(16000)
+    delta, strength, shift, r = retune.ratio(x)
+    y = retune.resample(x, r) if shift else x
+    host = len(y) > LONG_AUDIO_SECONDS * SR and str(self.device).startswith("cuda")
+
+    # Only the repairer's hidden tap is needed. Requesting the grouper's extra
+    # "stem" tap would allocate a large float16 buffer for nothing.
+    maps, taps = self.transcriber.run(
+        y,
+        hop_frac=0.25,
+        batch=2,
+        taps=("hidden",),
+        buf_device="cpu" if host else None,
+    )
+    rep, res, rinfo = self.repairer.from_run(self.transcriber, maps, taps.pop("hidden"))
+    del maps, taps
+
+    if r != 1.0:
+        rep = {
+            **rep,
+            "onset": np.asarray(rep["onset"], np.float64) * r,
+            "offset": np.asarray(rep["offset"], np.float64) * r,
+        }
+
+    onset = np.asarray(rep["onset"], np.float64)
+    offset = np.maximum(np.asarray(rep["offset"], np.float64), onset + 0.02)
+    pitch = np.asarray(rep["pitch"], np.int64)
+    score = np.asarray(rep.get("score", np.ones(len(onset))), np.float64)
+    velocity = np.clip(np.round(20 + 107 * score), 1, 127).astype(np.int64)
+
+    order = np.lexsort((pitch, onset))
+    notes = np.stack(
+        [onset[order], offset[order], pitch[order], velocity[order]], axis=1
+    ).astype(np.float64)
+    track = Track("Electric Bass", 33, notes)
+    info = {
+        "notes": {
+            "transcribed": rinfo["transcribed"],
+            "dropped": rinfo["dropped"],
+            "inserted": rinfo["inserted"],
+            "grouped": int(len(notes)),
+        },
+        "tuning_cents": round(float(delta), 2),
+        "mode": "bass",
+    }
+    return Transcription(name, a.seconds, [track], info)
 
 
 # --------------------------------------------------------------------------- instrumentation
 
 
-def install_instrumentation(progress: Progress) -> None:
+def install_instrumentation(progress: Progress, bass_only: bool = False) -> None:
     """Patch the pinned Dettato classes at runtime; vendor/ stays untouched."""
-    from dettato.drums import DrumTranscriber
     from dettato.transcriber import Transcriber
 
     original_windows = Transcriber.windows
     original_run = Transcriber.run
-    original_drums = DrumTranscriber.transcribe
 
     def windows(self, audio, hop_frac=0.25, *args, **kwargs):
         W, Fw, T, starts, pad, g_pad = self._layout(len(audio), hop_frac)
@@ -334,7 +416,7 @@ def install_instrumentation(progress: Progress) -> None:
         except BaseException:
             raise
         else:
-            progress.chunk_stage(0.75, "修复音符 / 分轨中", force=True)
+            progress.chunk_stage(0.75, "修复音符", force=True)
 
     def run(self, audio, *args, **kwargs):
         # Dettato's own long-audio host-buffer path is CUDA-only. Enable it for
@@ -343,15 +425,21 @@ def install_instrumentation(progress: Progress) -> None:
             kwargs["buf_device"] = "cpu"
         return original_run(self, audio, *args, **kwargs)
 
-    def drums(self, audio, sr=None):
-        progress.chunk_stage(0.8, "识别鼓点中", force=True)
-        result = original_drums(self, audio, sr) if sr is not None else original_drums(self, audio)
-        progress.chunk_stage(0.9, "整理鼓点 / 轨道", force=True)
-        return result
-
     Transcriber.windows = windows
     Transcriber.run = run
-    DrumTranscriber.transcribe = drums
+
+    if not bass_only:
+        from dettato.drums import DrumTranscriber
+
+        original_drums = DrumTranscriber.transcribe
+
+        def drums(self, audio, sr=None):
+            progress.chunk_stage(0.8, "识别鼓点中", force=True)
+            result = original_drums(self, audio, sr) if sr is not None else original_drums(self, audio)
+            progress.chunk_stage(0.9, "整理鼓点 / 轨道", force=True)
+            return result
+
+        DrumTranscriber.transcribe = drums
 
 
 def start_memory_monitor(limit_mb: float) -> threading.Event:
@@ -383,6 +471,13 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", default=None)
     parser.add_argument(
+        "--mode",
+        choices=("auto", "bass"),
+        default="auto",
+        help="auto = full Dettato (grouper + drums); "
+        "bass = isolated bass stem, one Electric Bass track, no grouper/drums",
+    )
+    parser.add_argument(
         "--max-rss-mb",
         type=float,
         default=float(os.environ.get("XBASS_MAX_WORKER_MB") or DEFAULT_MAX_RSS_MB),
@@ -404,17 +499,31 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     device = args.device or ("mps" if platform.system() == "Darwin" else "cpu")
+    bass_only = args.mode == "bass"
     started = time.time()
 
     progress = Progress(1, 0.0, float(args.max_rss_mb))
-    maybe_hf_offline()
-    install_instrumentation(progress)
+    maybe_hf_offline(bass_only)
+    install_instrumentation(progress, bass_only)
     monitor_stop = start_memory_monitor(float(args.max_rss_mb))
 
     progress.stage("load", 0.05, "加载 Dettato 模型（首次会下载权重）", force=True)
     from dettato.pipeline import Dettato
 
-    model = Dettato.from_pretrained(device)
+    if bass_only:
+        from dettato.evidence import EvidenceRepairer
+        from dettato.transcriber import Transcriber
+
+        model = Dettato(
+            Transcriber.from_pretrained(device),
+            EvidenceRepairer.from_pretrained(device),
+            None,
+            None,
+            device,
+        )
+        model.transcribe = types.MethodType(transcribe_bass, model)
+    else:
+        model = Dettato.from_pretrained(device)
     progress.stage("load", 1.0, f"模型已加载（{device}）", force=True)
 
     progress.stage("audio", 0.0, "读取音频信息", force=True)
@@ -429,7 +538,7 @@ def main() -> int:
     progress.total_seconds = seconds
     emit("audio", seconds=round(seconds, 2), chunks=len(starts))
     print(
-        f"dettato-worker: {fmt_time(seconds)} on {device}; "
+        f"dettato-worker: {fmt_time(seconds)} on {device}; mode={args.mode}; "
         f"{len(starts)} chunk(s) of {chunk:.0f}s, overlap {overlap:.0f}s",
         flush=True,
     )
