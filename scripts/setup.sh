@@ -43,6 +43,10 @@ uv pip install --python .venv/bin/python "beat-this>=1.1,<2"
 # are fetched from HuggingFace on first use (HF_ENDPOINT/HF_HOME apply).
 uv pip install --python .venv/bin/python "demucs==4.1.0"
 
+# Worker memory watchdog / process probes; the backend also lists it, but the
+# worker scripts run with this venv.
+uv pip install --python .venv/bin/python "psutil>=5.9"
+
 echo "==> backend venv"
 (cd app/backend && uv venv --python 3.11 && uv pip install -e .)
 

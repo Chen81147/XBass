@@ -27,6 +27,9 @@ data/output/*
 *.log
 scripts/logs/
 
+# Release artifacts and intermediate payloads
+dist-release/
+
 # Third-party source checkouts (see vendor/README.md)
 vendor/*
 !vendor/README.md

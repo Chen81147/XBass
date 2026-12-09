@@ -60,7 +60,7 @@ MIDI 转 alphaTex，在浏览器里渲染、编辑后导出 Guitar Pro 7。不�
 
 - macOS（Apple Silicon 推荐，自动用 MPS）或 Linux
 - Python 3.11、Node.js 22+、[uv](https://docs.astral.sh/uv/)
-- `ffmpeg`（可选，mp3/m4a 建议安装）
+- `ffmpeg`（m4a/aac 必需；mp3/wav/flac 不装也能用）
 - Guitar Pro 8 / alphaTab 兼容的 `.gp` 查看器（可选）
 
 ### 安装
@@ -89,6 +89,33 @@ cd app/backend
 cd app/web
 npm run dev
 # 打开 http://localhost:5173
+```
+
+### 应用模式（独立窗口，无地址栏）
+
+前端构建一次后，后端会直接托管 `app/web/dist`，一个命令即可启动并在独立窗口打开：
+
+```bash
+cd app/web && npm run build && cd ../..
+.venv/bin/python scripts/launch_app.py
+```
+
+- 自动选空闲端口（优先 8000），等 `/api/health` 就绪后再开窗口；
+- 优先使用 Chrome / Edge / Chromium 的 `--app` 模式，没有则退回默认浏览器；
+- 再次运行会复用已在运行的 XBass 后端，不会重复启动；
+- 关闭窗口不会结束后台服务；需要结束时用 `--stop`（有任务运行时会拒绝）；
+- `--dry-run` 只打印将要执行的命令，`--stop` 停止由启动器启动的后端
+  （有任务运行时拒绝，加 `--force` 强制）。
+
+构建过 `dist` 之后，也可以直接访问 `http://127.0.0.1:8000/`；
+开发时仍用上面的 Vite `:5173` + `/api` 代理。
+
+给自己或他人分发离线安装包（macOS arm64 / Windows x64）见
+[`docs/PACKAGING.md`](docs/PACKAGING.md)：
+
+```bash
+.venv/bin/python scripts/release.py --target mac-arm64 --formats zip,dmg
+.venv/bin/python scripts/release.py --target win-x64 --formats zip
 ```
 
 也可以直接跑 CLI 全流程：

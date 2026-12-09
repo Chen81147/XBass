@@ -17,8 +17,6 @@ import gc
 import json
 import math
 import os
-import platform
-import resource
 import subprocess
 import sys
 import threading
@@ -29,6 +27,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from device_utils import pick_device
 
 PREFIX = "@@XBASS@@"
 SR = 16000
@@ -51,13 +51,24 @@ def fmt_time(seconds: float) -> str:
 
 
 def rss_mb() -> float:
-    """Peak RSS in MB. macOS reports bytes, Linux reports KiB."""
-    value = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-    if sys.platform == "darwin":
-        value /= 1024 * 1024
-    else:
-        value /= 1024
-    return round(value, 1)
+    """Current RSS in MB (psutil works on macOS, Linux and Windows)."""
+    try:
+        import psutil
+
+        return round(psutil.Process().memory_info().rss / (1024 * 1024), 1)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import resource
+
+        value = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if sys.platform == "darwin":
+            value /= 1024 * 1024
+        else:
+            value /= 1024
+        return round(value, 1)
+    except Exception:  # noqa: BLE001
+        return 0.0
 
 
 def mps_mb() -> float | None:
@@ -498,7 +509,7 @@ def main() -> int:
     out_dir = args.out.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    device = args.device or ("mps" if platform.system() == "Darwin" else "cpu")
+    device = args.device or pick_device()
     bass_only = args.mode == "bass"
     started = time.time()
 

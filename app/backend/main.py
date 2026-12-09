@@ -14,6 +14,7 @@ Endpoints:
 from __future__ import annotations
 
 import json
+import importlib.util
 import logging
 import logging.handlers
 import os
@@ -22,6 +23,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -40,7 +42,9 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 app = FastAPI(title="XBass API", version="0.2.0")
 
@@ -68,17 +72,108 @@ def _load_dotenv(path: Path) -> None:
 
 _load_dotenv(ROOT / ".env")
 
-DATA_INPUT = ROOT / "data" / "input"
-DATA_OUTPUT = ROOT / "data" / "output"
+# Packaged builds set XBASS_HOME to a writable per-user directory; the source
+# checkout keeps everything inside the repo as before.
+_HOME = (os.environ.get("XBASS_HOME") or "").strip()
+HOME_DIR = Path(_HOME).expanduser() if _HOME else None
+DATA_ROOT = HOME_DIR / "data" if HOME_DIR else ROOT / "data"
+DATA_INPUT = DATA_ROOT / "input"
+DATA_OUTPUT = DATA_ROOT / "output"
 PROJECTS = DATA_OUTPUT / "projects"
-LOGS = ROOT / "scripts" / "logs"
+WEB_DIST = ROOT / "app" / "web" / "dist"
+LOGS = (HOME_DIR / "logs") if HOME_DIR else (ROOT / "scripts" / "logs")
 VENV = ROOT / ".venv"
-DETTATO = VENV / "bin" / "dettato"
-PYTHON = VENV / "bin" / "python"
+
+
+def _venv_bin(name: str) -> Path:
+    """Locate a console script in the pipeline venv or bundled runtime."""
+    override = (os.environ.get("XBASS_BIN") or "").strip()
+    if override:
+        suffix = ".exe" if os.name == "nt" else ""
+        return Path(override).expanduser() / f"{name}{suffix}"
+    candidate = (
+        VENV / "Scripts" / f"{name}.exe"
+        if os.name == "nt"
+        else VENV / "bin" / name
+    )
+    if candidate.exists():
+        return candidate
+    # Packaged build: the bundled interpreter already runs the backend.
+    suffix = ".exe" if os.name == "nt" else ""
+    return Path(sys.executable).parent / f"{name}{suffix}"
+
+
+def _venv_python() -> Path:
+    override = (os.environ.get("XBASS_PYTHON") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    candidate = (
+        VENV / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else VENV / "bin" / "python"
+    )
+    if candidate.is_file():
+        return candidate
+    # Packaged build: reuse the interpreter that is running the backend.
+    return Path(sys.executable)
+
+
+def _module_exists(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _no_window() -> dict[str, Any]:
+    """Keep console children invisible when the backend runs under pythonw."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+def _resolve_device() -> str:
+    """Honor XBASS_DEVICE, otherwise probe the pipeline venv for MPS/CUDA.
+
+    The backend venv is deliberately small and does not include torch, so the
+    probe runs with the root .venv Python. If the probe cannot run (missing
+    venv, broken driver), fall back to the old macOS/CPU default.
+    """
+    override = (os.environ.get("XBASS_DEVICE") or "").strip()
+    if override:
+        return override
+
+    probe = ROOT / "scripts" / "detect_device.py"
+    python = _venv_python()
+    if probe.is_file() and python.is_file():
+        try:
+            out = subprocess.run(
+                [str(python), str(probe)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                creationflags=(
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    if os.name == "nt"
+                    else 0
+                ),
+            )
+            lines = (out.stdout or "").strip().splitlines()
+            if lines and lines[-1] in {"mps", "cuda", "cpu"}:
+                return lines[-1]
+        except Exception:  # noqa: BLE001
+            pass
+
+    return "mps" if platform.system() == "Darwin" else "cpu"
+
+
+DETTATO = _venv_bin("dettato")
+PYTHON = _venv_python()
 WORKER = ROOT / "scripts" / "dettato_worker.py"
 SEPARATOR = ROOT / "scripts" / "separate_worker.py"
-NODE = shutil.which("node") or "node"
-DEVICE = os.environ.get("XBASS_DEVICE") or ("mps" if platform.system() == "Darwin" else "cpu")
+NODE = (os.environ.get("XBASS_NODE") or "").strip() or shutil.which("node") or "node"
+FFMPEG = shutil.which("ffmpeg")
+DEVICE = _resolve_device()
 PROGRESS_PREFIX = "@@XBASS@@"
 # Local Demucs checkpoint. The old fine-tuned bag (htdemucs_ft) was removed:
 # it is roughly 11x slower on M2 and was not a clear quality win for bass
@@ -103,6 +198,12 @@ SEPARATE_DEVICE = (os.environ.get("XBASS_SEPARATOR_DEVICE") or DEVICE).strip() o
 
 
 def _total_ram_gb() -> float:
+    try:
+        import psutil
+
+        return psutil.virtual_memory().total / (1024**3)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         if platform.system() == "Darwin":
             out = subprocess.run(
@@ -559,6 +660,16 @@ def _load_job_from_disk(job_id: str) -> dict[str, Any] | None:
 
 
 def _pid_alive(pid: int) -> bool:
+    # os.kill(pid, 0) is not a probe on Windows: CPython maps it to
+    # TerminateProcess. psutil is bundled and portable.
+    try:
+        import psutil
+
+        return psutil.pid_exists(pid)
+    except Exception:  # noqa: BLE001
+        pass
+    if os.name == "nt":
+        return False
     try:
         os.kill(pid, 0)
         return True
@@ -569,6 +680,13 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _is_worker_pid(pid: int) -> bool:
+    try:
+        import psutil
+
+        cmdline = psutil.Process(pid).cmdline()
+        return any("dettato_worker.py" in part for part in cmdline)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         out = subprocess.run(
             ["ps", "-o", "command=", "-p", str(pid)],
@@ -711,13 +829,19 @@ def _demucs_cached(hub: Path, model: str) -> bool:
 def _worker_env(demucs_model: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-    env.setdefault("HF_HOME", str(ROOT / ".cache" / "huggingface"))
+    default_hf = (
+        HOME_DIR / "models" / "huggingface"
+        if HOME_DIR
+        else ROOT / ".cache" / "huggingface"
+    )
+    env.setdefault("HF_HOME", str(default_hf))
     env["PYTHONUNBUFFERED"] = "1"
+    env.setdefault("PYTHONUTF8", "1")
 
     # Resolve a relative HF_HOME against the repo root, not app/backend/.env's
     # parent process cwd.
     raw_hf_home = (env.get("HF_HOME") or "").strip()
-    env["HF_HOME"] = raw_hf_home or str(ROOT / ".cache" / "huggingface")
+    env["HF_HOME"] = raw_hf_home or str(default_hf)
     hf_home = Path(env["HF_HOME"]).expanduser()
     if not hf_home.is_absolute():
         hf_home = ROOT / hf_home
@@ -738,6 +862,12 @@ def _worker_env(demucs_model: str | None = None) -> dict[str, str]:
 
 
 def _rss_mb(pid: int) -> float | None:
+    try:
+        import psutil
+
+        return psutil.Process(pid).memory_info().rss / (1024 * 1024)
+    except Exception:  # noqa: BLE001 - fall back to ps on dev machines
+        pass
     try:
         out = subprocess.run(
             ["ps", "-o", "rss=", "-p", str(pid)],
@@ -831,6 +961,7 @@ def _run_stream(
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        **_no_window(),
     )
     with ACTIVE_LOCK:
         ACTIVE_PROCS[job_id] = proc
@@ -1015,6 +1146,53 @@ def _link_source_audio(audio: Path, stems_dir: Path) -> None:
         shutil.copyfile(audio, dest)
 
 
+# libsndfile (used by Demucs and Beat This!) cannot decode these containers.
+# Phone recordings are usually m4a/aac, so transcode them once up front and use
+# the WAV for analysis while the original stays available for stem preview.
+_TRANSCODE_SUFFIXES = {".m4a", ".m4b", ".mp4", ".aac", ".wma", ".amr", ".ape", ".wv"}
+
+
+def _prepare_analysis_audio(audio: Path, project: Path, jlog) -> Path:
+    """Return a libsndfile-readable file for separation and tempo detection."""
+    if audio.suffix.lower() not in _TRANSCODE_SUFFIXES:
+        return audio
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        jlog.write(
+            f"audio: {audio.name} needs ffmpeg to decode; ffmpeg not on PATH",
+            "WARNING",
+        )
+        return audio
+    out = project / "analysis.wav"
+    try:
+        jlog.write(f"audio: decoding {audio.name} -> {out.name} (ffmpeg)")
+        subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(audio),
+                "-vn",
+                "-c:a",
+                "pcm_s16le",
+                str(out),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=1800,
+            **_no_window(),
+        )
+    except Exception as exc:  # noqa: BLE001 - keep the original on failure
+        jlog.write(f"audio: ffmpeg decode failed ({exc}); using original", "WARNING")
+        return audio
+    if not out.is_file() or out.stat().st_size == 0:
+        jlog.write("audio: ffmpeg produced no output; using original", "WARNING")
+        return audio
+    return out
+
+
 def _reveal_in_file_manager(path: Path) -> None:
     """Open the local file manager at path, selecting files where supported."""
     system = platform.system()
@@ -1033,7 +1211,8 @@ def _reveal_in_file_manager(path: Path) -> None:
         args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        start_new_session=True,
+        start_new_session=os.name != "nt",
+        **_no_window(),
     )
 
 
@@ -1105,22 +1284,26 @@ def run_job(
                 inputMode="stems" if uploaded_bass else "auto",
             )
 
+            # m4a/aac uploads cannot be decoded by libsndfile, which Demucs and
+            # Beat This! use. Transcode once for analysis; keep the original
+            # upload for the "original" preview in the browser.
+            source_audio = audio
+            analysis_audio = _prepare_analysis_audio(source_audio, project, jlog)
+
             # Separation runs before transcription: Dettato only hears the bass
             # stem, which removes drums/guitar bleed from the note decisions.
             # BPM detection normally uses the original mix; with an uploaded
             # bass stem that file is the only thing we have, so use it and
             # warn in the UI that the BPM may be less reliable.
-            bass_audio = audio
-            bpm_audio = audio
+            bass_audio = analysis_audio
+            bpm_audio = analysis_audio
             bpm_input = "bass" if uploaded_bass else "original"
             bass_only = uploaded_bass
             if uploaded_bass:
                 stems_dir = project / "stems"
                 bass_stem = _link_named_audio(
-                    audio, stems_dir / f"bass{audio.suffix.lower()}"
+                    source_audio, stems_dir / f"bass{source_audio.suffix.lower()}"
                 )
-                bass_audio = bass_stem
-                bpm_audio = bass_stem
                 _mark_stage(job_id, "separate", "skipped", detail="使用上传贝斯轨")
                 _set(
                     job_id,
@@ -1160,7 +1343,7 @@ def run_job(
                         [
                             str(PYTHON),
                             str(SEPARATOR),
-                            str(audio),
+                            str(analysis_audio),
                             "--out",
                             str(stems_dir),
                             "--model",
@@ -1181,7 +1364,7 @@ def run_job(
                     stem_bass = stems_dir / "bass.wav"
                     if not stem_bass.is_file():
                         raise RuntimeError("分轨没有产出 bass.wav")
-                    _link_source_audio(audio, stems_dir)
+                    _link_source_audio(source_audio, stems_dir)
                     bass_audio = stem_bass
                     bass_only = True
                     stems = _stems_list(stems_dir)
@@ -1438,6 +1621,12 @@ def run_job(
                 eta=0,
             )
     finally:
+        # Decoded copies are only needed while the job runs; the original
+        # upload stays in stems/original.* for preview.
+        try:
+            (project / "analysis.wav").unlink(missing_ok=True)
+        except OSError:
+            pass
         jlog.close()
         with LOCK:
             if job_id in JOBS:
@@ -1490,8 +1679,9 @@ def health() -> dict[str, Any]:
         "ok": True,
         "service": "xbass",
         "device": DEVICE,
-        "dettato": DETTATO.exists(),
+        "dettato": DETTATO.exists() or _module_exists("dettato"),
         "node": NODE,
+        "web": (WEB_DIST / "index.html").is_file(),
         "maxWorkerMB": MAX_WORKER_MB,
     }
 
@@ -1873,3 +2063,31 @@ def delete_project(job_id: str) -> dict[str, str]:
         shutil.rmtree(d, ignore_errors=True)
     logger.info("job=%s deleted", job_id)
     return {"deleted": job_id}
+
+
+# --------------------------------------------------------------------------- web app
+
+# Serve the built frontend from the same origin as the API. Development still
+# uses Vite on :5173 with its /api proxy; this mount only exists once
+# app/web/dist has been built (the desktop launcher relies on it).
+class _SPAStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: dict[str, Any]):
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code != 404:
+                raise
+        if path == "api" or path.startswith("api/"):
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        # Unknown asset files should stay 404; only extensionless client-side
+        # paths fall back to index.html.
+        if Path(path).suffix:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        try:
+            return await super().get_response("index.html", scope)
+        except StarletteHTTPException:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+
+
+if (WEB_DIST / "index.html").is_file():
+    app.mount("/", _SPAStaticFiles(directory=str(WEB_DIST), html=True), name="web")

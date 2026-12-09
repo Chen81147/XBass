@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""Build portable XBass distributions (zip / dmg / exe).
+
+The same payload layout is used everywhere::
+
+    XBass/
+      runtime/            bundled CPython + all Python packages
+      bin/                node + ffmpeg
+      models/huggingface/ offline model cache
+      app/backend/        FastAPI app
+      app/web/dist/       built frontend
+      scripts/            workers + launcher
+
+Examples (run with the pipeline venv):
+
+    .venv/bin/python scripts/release.py --target mac-arm64 --formats zip,dmg
+    .venv/bin/python scripts/release.py --target win-x64 --formats zip
+
+Windows packages are cross-built on macOS from Windows wheels; they still need
+a real Windows machine for end-to-end testing. No code signing is performed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CACHE = ROOT / ".cache" / "release"
+OUT = ROOT / "dist-release"
+WORK = OUT / ".work"
+
+PBS_TAG = "20261201"
+PBS_PY = "3.11.18"
+NODE_VERSION = "22.23.5"
+IMAGEIO_FFMPEG = "0.8.2"
+# GitHub release assets are extremely slow from some networks. Both mirrors
+# carry the same python-build-standalone builds; override with env vars when
+# building elsewhere.
+PBS_MIRROR = os.environ.get(
+    "XBASS_PBS_MIRROR",
+    "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone",
+)
+NODE_MIRROR = os.environ.get("XBASS_NODE_MIRROR", "https://npmmirror.com/mirrors/node")
+TORCH_MAC = "2.15.0"
+TORCHAUDIO_MAC = "2.11.1"
+# One Windows package: CUDA wheels that fall back to CPU when no usable GPU or
+# driver is present. torchaudio has no cu132 build, but Beat This! only uses it
+# for CPU-side spectrograms, so the PyPI wheel is enough.
+TORCH_WIN = "2.15.0+cu132"
+TORCHAUDIO_WIN = "2.11.0"
+# Aliyun mirrors the PyTorch wheel index; the official download.pytorch.org
+# host is ~300KB/s from this network.
+TORCH_WIN_INDEX = os.environ.get(
+    "XBASS_TORCH_MIRROR", "https://mirrors.aliyun.com/pytorch-wheels/cu132"
+)
+PYPI_MIRROR = "https://mirrors.aliyun.com/pypi/simple"
+
+# Pinned top-level packages. Windows and macOS resolve the same versions; only
+# torch/torchaudio differ because of the CUDA wheel index.
+COMMON_PACKAGES = [
+    "fastapi==0.165.0",
+    "uvicorn[standard]==0.55.0",
+    "python-multipart==0.0.34",
+    "mido==1.3.3",
+    "psutil==7.2.2",
+    "demucs==4.1.0",
+    "beat-this==1.1.0",
+    "soundfile==0.14.0",
+    "soxr==1.2.0",
+    "lameenc==1.9.0",
+    "pretty_midi==0.2.11.post0",
+    "numpy==2.4.6",
+    "scipy==1.17.1",
+    "huggingface_hub==2.5.0",
+    "safetensors==0.8.0",
+]
+
+SCRIPTS = [
+    "launch_app.py",
+    "device_utils.py",
+    "detect_device.py",
+    "detect_tempo.py",
+    "dettato_worker.py",
+    "separate_worker.py",
+    "midi_to_alphatex.py",
+]
+
+PBS_ASSETS = {
+    "mac-arm64": (
+        f"cpython-{PBS_PY}+{PBS_TAG}-aarch64-apple-darwin-install_only_stripped.tar.gz"
+    ),
+    "win-x64": (
+        f"cpython-{PBS_PY}+{PBS_TAG}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+    ),
+}
+
+PLATFORM_TAGS = {
+    "mac-arm64": "aarch64-apple-darwin",
+    "win-x64": "x86_64-pc-windows-msvc",
+}
+
+NODE_ASSETS = {
+    "mac-arm64": f"node-v{NODE_VERSION}-darwin-arm64.tar.gz",
+    "win-x64": f"node-v{NODE_VERSION}-win-x64.zip",
+}
+
+
+def log(message: str) -> None:
+    print(f"==> {message}", flush=True)
+
+
+def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+    log(" ".join(str(part) for part in cmd))
+    subprocess.run([str(part) for part in cmd], cwd=cwd, env=env, check=True)
+
+
+def version() -> str:
+    data = json.loads((ROOT / "app" / "web" / "package.json").read_text("utf-8"))
+    return str(data.get("version") or "0.0.0")
+
+
+def download(url: str, dest: Path) -> Path:
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    log(f"download {url}")
+    with urllib.request.urlopen(url, timeout=120) as response, part.open("wb") as fh:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        while chunk := response.read(1024 * 1024):
+            fh.write(chunk)
+            done += len(chunk)
+            if total:
+                pct = done * 100 // total
+                print(f"\r    {done // (1024 * 1024)} / {total // (1024 * 1024)} MB ({pct}%)", end="", flush=True)
+    print()
+    part.replace(dest)
+    return dest
+
+
+def _safe_extract_tar(archive: Path, dest: Path) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive) as tar:
+        tar.extractall(dest, filter="data")
+    return dest
+
+
+def _safe_extract_zip(archive: Path, dest: Path) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as zf:
+        zf.extractall(dest)
+    return dest
+
+
+def prepare_runtime(payload: Path, target: str) -> Path:
+    archive = download(
+        f"{PBS_MIRROR}/{PBS_TAG}/{urllib.request.quote(PBS_ASSETS[target])}",
+        CACHE / "python" / PBS_ASSETS[target],
+    )
+    tmp = WORK / target / "python"
+    shutil.rmtree(tmp, ignore_errors=True)
+    _safe_extract_tar(archive, tmp)
+    source = tmp / "python"
+    runtime = payload / "runtime"
+    shutil.move(str(source), str(runtime))
+    shutil.rmtree(tmp, ignore_errors=True)
+    return runtime
+
+
+def site_packages(runtime: Path, target: str) -> Path:
+    if target == "win-x64":
+        return runtime / "Lib" / "site-packages"
+    return runtime / "lib" / f"python{PBS_PY.rsplit('.', 1)[0]}" / "site-packages"
+
+
+def uv_install(
+    destination: Path,
+    target: str,
+    packages: list[str],
+    *,
+    find_links: str | None = None,
+    no_deps: bool = False,
+) -> None:
+    env = os.environ.copy()
+    env.setdefault("UV_DEFAULT_INDEX", PYPI_MIRROR)
+    if target == "mac-arm64":
+        env.setdefault("MACOSX_DEPLOYMENT_TARGET", "14.0")
+    cmd = [
+        "uv",
+        "pip",
+        "install",
+        "--target",
+        str(destination),
+        "--python-platform",
+        PLATFORM_TAGS[target],
+        "--python-version",
+        PBS_PY.rsplit(".", 1)[0],
+        "--only-binary",
+        ":all:",
+        "--no-cache",
+        "--no-progress",
+    ]
+    if no_deps:
+        cmd.append("--no-deps")
+    if find_links:
+        cmd += ["--find-links", find_links]
+    cmd += packages
+    run(cmd, env=env)
+
+
+def prepare_python_packages(payload: Path, target: str) -> None:
+    runtime = payload / "runtime"
+    site = site_packages(runtime, target)
+    site.mkdir(parents=True, exist_ok=True)
+    packages = list(COMMON_PACKAGES)
+    if target == "mac-arm64":
+        packages += [f"torch=={TORCH_MAC}", f"torchaudio=={TORCHAUDIO_MAC}"]
+        uv_install(site, target, packages)
+    else:
+        packages += [f"torch=={TORCH_WIN}", f"torchaudio=={TORCHAUDIO_WIN}"]
+        uv_install(site, target, packages, find_links=TORCH_WIN_INDEX)
+
+    # Dettato is vendored source; copying the package avoids building a wheel
+    # and keeps the release script independent of build backends.
+    source = ROOT / "vendor" / "dettato" / "src" / "dettato"
+    dest = site / "dettato"
+    shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(
+        source,
+        dest,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    )
+
+
+def prepare_node(payload: Path, target: str) -> None:
+    asset = NODE_ASSETS[target]
+    archive = download(
+        f"{NODE_MIRROR}/v{NODE_VERSION}/{asset}",
+        CACHE / "node" / asset,
+    )
+    tmp = WORK / target / "node"
+    shutil.rmtree(tmp, ignore_errors=True)
+    if asset.endswith(".zip"):
+        _safe_extract_zip(archive, tmp)
+        source = tmp / f"node-v{NODE_VERSION}-win-x64" / "node.exe"
+    else:
+        _safe_extract_tar(archive, tmp)
+        source = tmp / f"node-v{NODE_VERSION}-darwin-arm64" / "bin" / "node"
+    bin_dir = payload / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, bin_dir / source.name)
+    (bin_dir / source.name).chmod(0o755)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def prepare_ffmpeg(payload: Path, target: str) -> None:
+    tmp = WORK / target / "ffmpeg"
+    shutil.rmtree(tmp, ignore_errors=True)
+    uv_install(tmp, target, [f"imageio-ffmpeg=={IMAGEIO_FFMPEG}"], no_deps=True)
+    binaries = tmp / "imageio_ffmpeg" / "binaries"
+    candidates = sorted(binaries.glob("ffmpeg-*"))
+    wanted = [p for p in candidates if p.suffix == ".exe"] if target == "win-x64" else [
+        p for p in candidates if p.suffix != ".exe"
+    ]
+    if not wanted:
+        raise SystemExit(f"no ffmpeg binary in {binaries}")
+    name = "ffmpeg.exe" if target == "win-x64" else "ffmpeg"
+    shutil.copy2(wanted[0], payload / "bin" / name)
+    (payload / "bin" / name).chmod(0o755)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def prepare_models(payload: Path) -> None:
+    source = ROOT / ".cache" / "huggingface"
+    if not (source / "hub").is_dir():
+        run([sys.executable, str(ROOT / "scripts" / "fetch_models.py"), "--out", str(source)])
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from fetch_models import materialize  # noqa: PLC0415
+
+    dest = payload / "models" / "huggingface"
+    shutil.rmtree(dest, ignore_errors=True)
+    count = materialize(source, dest)
+    log(f"models: {count} snapshot(s), {dir_size(dest) // (1024 * 1024)} MB")
+
+
+def prepare_frontend(payload: Path) -> None:
+    run(["npm", "run", "build"], cwd=ROOT / "app" / "web")
+    dist = ROOT / "app" / "web" / "dist"
+    if not (dist / "index.html").is_file():
+        raise SystemExit("frontend build did not produce dist/index.html")
+    shutil.copytree(dist, payload / "app" / "web" / "dist", dirs_exist_ok=True)
+    alpha = ROOT / "app" / "web" / "node_modules" / "@coderline" / "alphatab"
+    if not alpha.is_dir():
+        raise SystemExit("node_modules/@coderline/alphatab is missing; run npm install")
+    shutil.copytree(
+        alpha,
+        payload / "app" / "web" / "node_modules" / "@coderline" / "alphatab",
+        dirs_exist_ok=True,
+    )
+    web_scripts = payload / "app" / "web" / "scripts"
+    web_scripts.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        ROOT / "app" / "web" / "scripts" / "alphatex-to-gp7.mjs",
+        web_scripts / "alphatex-to-gp7.mjs",
+    )
+
+
+def assemble_payload(target: str, build_version: str) -> Path:
+    payload = WORK / target / "XBass"
+    shutil.rmtree(payload, ignore_errors=True)
+    payload.mkdir(parents=True)
+
+    prepare_frontend(payload)
+    prepare_runtime(payload, target)
+    prepare_python_packages(payload, target)
+    prepare_node(payload, target)
+    prepare_ffmpeg(payload, target)
+    prepare_models(payload)
+
+    backend = payload / "app" / "backend"
+    backend.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "app" / "backend" / "main.py", backend / "main.py")
+
+    scripts = payload / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    for name in SCRIPTS:
+        shutil.copy2(ROOT / "scripts" / name, scripts / name)
+
+    (payload / "VERSION").write_text(build_version + "\n", encoding="utf-8")
+    return payload
+
+
+def dir_size(path: Path) -> int:
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+# --------------------------------------------------------------------------- mac app
+
+
+INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>XBass</string>
+  <key>CFBundleDisplayName</key><string>XBass</string>
+  <key>CFBundleIdentifier</key><string>com.xbass.desktop</string>
+  <key>CFBundleVersion</key><string>{version}</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>XBass</string>
+  <key>CFBundleIconFile</key><string>XBass</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>
+"""
+
+MAC_LAUNCHER = """#!/bin/sh
+set -eu
+RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
+export XBASS_HOME="${XBASS_HOME:-$HOME/Library/Application Support/XBass}"
+export PATH="$RES/bin:$PATH"
+export PYTHONUTF8=1
+exec "$RES/runtime/bin/python3" "$RES/scripts/launch_app.py" "$@"
+"""
+
+ICON_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;width:1024px;height:1024px;background:transparent}
+body{display:flex;align-items:center;justify-content:center}
+</style></head><body>
+<svg xmlns="http://www.w3.org/2000/svg" width="824" height="824" viewBox="0 0 64 64">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#8b5cf6"/>
+  </linearGradient></defs>
+  <rect width="64" height="64" rx="14" fill="url(#g)"/>
+  <text x="32" y="42" text-anchor="middle"
+        font-family="ui-sans-serif, system-ui, sans-serif"
+        font-size="26" font-weight="800" fill="#fff">XB</text>
+</svg></body></html>
+"""
+
+
+def make_icns(work: Path) -> Path:
+    html = work / "icon.html"
+    html.write_text(ICON_HTML, encoding="utf-8")
+    png = work / "icon.png"
+    chrome = Path(
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    )
+    if chrome.is_file():
+        run(
+            [
+                str(chrome),
+                "--headless=new",
+                "--disable-gpu",
+                "--hide-scrollbars",
+                "--default-background-color=00000000",
+                f"--screenshot={png}",
+                "--window-size=1024,1024",
+                html.as_uri(),
+            ]
+        )
+    else:
+        raise SystemExit("Google Chrome is required to render the app icon")
+
+    iconset = work / "XBass.iconset"
+    shutil.rmtree(iconset, ignore_errors=True)
+    iconset.mkdir()
+    for size in (16, 32, 64, 128, 256, 512):
+        for scale, suffix in ((1, ""), (2, "@2x")):
+            out = iconset / f"icon_{size}x{size}{suffix}.png"
+            run(
+                [
+                    "sips",
+                    "-z",
+                    str(size * scale),
+                    str(size * scale),
+                    str(png),
+                    "--out",
+                    str(out),
+                ],
+                env={**os.environ, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+            )
+    icns = work / "XBass.icns"
+    run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)])
+    return icns
+
+
+def make_app(payload: Path, build_version: str) -> Path:
+    app = WORK / "mac-arm64" / "XBass.app"
+    shutil.rmtree(app, ignore_errors=True)
+    contents = app / "Contents"
+    macos = contents / "MacOS"
+    macos.mkdir(parents=True)
+    (contents / "Info.plist").write_text(
+        INFO_PLIST.format(version=build_version), encoding="utf-8"
+    )
+    launcher = macos / "XBass"
+    launcher.write_text(MAC_LAUNCHER, encoding="utf-8")
+    launcher.chmod(0o755)
+    icns = make_icns(WORK / "mac-arm64")
+    # Move the payload itself to Contents/Resources so ``$RES/runtime`` etc.
+    # resolve; moving it into an existing Resources directory would nest it.
+    resources = contents / "Resources"
+    if resources.exists():
+        shutil.rmtree(resources)
+    shutil.move(str(payload), str(resources))
+    shutil.copy2(icns, resources / "XBass.icns")
+    return app
+
+
+def sign_app(app: Path) -> None:
+    log("ad-hoc codesign (not notarized)")
+    subprocess.run(
+        ["codesign", "--force", "--deep", "--sign", "-", str(app)],
+        check=True,
+    )
+
+
+# --------------------------------------------------------------------------- windows launcher
+
+
+WIN_LAUNCHER = """@echo off
+setlocal
+set "ROOT=%~dp0"
+if "%XBASS_HOME%"=="" set "XBASS_HOME=%LOCALAPPDATA%\\XBass"
+set "PATH=%ROOT%bin;%PATH%"
+set "PYTHONUTF8=1"
+start "" "%ROOT%runtime\\pythonw.exe" "%ROOT%scripts\\launch_app.py"
+"""
+
+WIN_DEBUG = """@echo off
+setlocal
+set "ROOT=%~dp0"
+if "%XBASS_HOME%"=="" set "XBASS_HOME=%LOCALAPPDATA%\\XBass"
+set "PATH=%ROOT%bin;%PATH%"
+set "PYTHONUTF8=1"
+"%ROOT%runtime\\python.exe" "%ROOT%scripts\\launch_app.py"
+pause
+"""
+
+README_WIN = """XBass 使用说明
+================
+
+1. 解压整个文件夹到可写位置（桌面、文档都可以），不要放在 C:\\Program Files。
+2. 双击 XBass.cmd 启动；第一次启动会准备模型（约 600MB），需要几秒。
+3. 浏览器会打开一个没有地址栏的 XBass 窗口。
+4. 如果 Windows 提示“已保护你的电脑”，点“更多信息 → 仍要运行”。
+5. 作品和日志在 %LOCALAPPDATA%\\XBass，重新解压或升级不会删除。
+6. 关闭窗口不会结束后台服务；下次双击会复用。需要彻底退出时，
+   在任务管理器结束 pythonw.exe，或运行：
+   runtime\\python.exe scripts\\launch_app.py --stop
+
+如果双击没有反应，运行 XBass-debug.cmd，把窗口里的错误发给我们。
+"""
+
+README_MAC = """XBass 使用说明
+================
+
+1. 把 XBass 拖进 Applications（或任意可写文件夹）。
+2. 第一次打开：右键 XBass → 打开 → 再点“打开”。
+   未签名应用直接双击会被 macOS 拦住，这是正常现象。
+3. 浏览器会打开一个没有地址栏的 XBass 窗口。
+4. 第一次启动会准备模型（约 600MB），需要几秒。
+5. 作品和日志在 ~/Library/Application Support/XBass，卸载不会删除。
+6. 关闭窗口不会结束后台服务；再次打开会复用。需要彻底退出时运行：
+   /Applications/XBass.app/Contents/Resources/runtime/bin/python3 \\
+     /Applications/XBass.app/Contents/Resources/scripts/launch_app.py --stop
+"""
+
+
+# --------------------------------------------------------------------------- packaging
+
+
+def verify_windows_payload(payload: Path) -> None:
+    """Sanity-check the cross-built Windows tree before zipping it.
+
+    There is no Windows machine in the build environment, so this only catches
+    layout/resolution mistakes (missing interpreter, DLLs, models, frontend).
+    """
+    site = site_packages(payload / "runtime", "win-x64")
+    required = [
+        payload / "runtime" / "python.exe",
+        payload / "runtime" / "pythonw.exe",
+        site / "torch" / "__init__.py",
+        site / "torchaudio" / "__init__.py",
+        site / "dettato" / "__init__.py",
+        site / "demucs" / "__init__.py",
+        site / "beat_this" / "__init__.py",
+        payload / "bin" / "node.exe",
+        payload / "bin" / "ffmpeg.exe",
+        payload / "app" / "web" / "dist" / "index.html",
+        payload / "app" / "web" / "node_modules" / "@coderline" / "alphatab"
+        / "package.json",
+        payload / "scripts" / "launch_app.py",
+        payload / "models" / "huggingface" / "hub",
+    ]
+    missing = [str(p) for p in required if not p.exists()]
+    if missing:
+        raise SystemExit("Windows payload is missing:\n  " + "\n  ".join(missing))
+    dlls = list((site / "torch" / "lib").glob("*.dll"))
+    if len(dlls) < 10:
+        raise SystemExit(
+            f"torch/lib has only {len(dlls)} DLL(s); CUDA runtime looks incomplete"
+        )
+    log(
+        f"windows payload: {dir_size(payload) // (1024 * 1024)} MB, "
+        f"{len(dlls)} torch DLLs"
+    )
+
+
+def zip_tree(source: Path, dest: Path, *, delete_after: bool = False) -> None:
+    """Zip a directory tree.
+
+    ``delete_after`` removes each source file once it is in the archive. The
+    Windows CUDA payload is ~4.5GB and the zip another ~2.6GB; deleting as we
+    go keeps the peak near the payload size on small build machines.
+    """
+    log(f"zip {source.name} -> {dest.name}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
+        for path in sorted(source.rglob("*")):
+            if not path.is_file():
+                continue
+            zf.write(path, path.relative_to(source.parent))
+            if delete_after:
+                path.unlink(missing_ok=True)
+    if delete_after:
+        shutil.rmtree(source, ignore_errors=True)
+
+
+def make_dmg(app: Path, dest: Path) -> None:
+    staging = WORK / "mac-arm64" / "dmg"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    shutil.move(str(app), str(staging / "XBass.app"))
+    (staging / "Applications").symlink_to("/Applications")
+    (staging / "使用说明.txt").write_text(README_MAC, encoding="utf-8")
+    log(f"dmg {dest.name}")
+    run(
+        [
+            "hdiutil",
+            "create",
+            "-volname",
+            "XBass",
+            "-srcfolder",
+            str(staging),
+            "-ov",
+            "-format",
+            "UDZO",
+            str(dest),
+        ]
+    )
+    shutil.rmtree(staging, ignore_errors=True)
+
+
+def sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_manifest(target: str, gpu: str, artifacts: list[Path], build_version: str) -> None:
+    manifest = {
+        "name": "XBass",
+        "version": build_version,
+        "target": target,
+        "gpu": gpu,
+        "builtAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "python": PBS_PY,
+        "node": NODE_VERSION,
+        "torch": TORCH_MAC if target == "mac-arm64" else TORCH_WIN,
+        "artifacts": [
+            {
+                "name": p.name,
+                "bytes": p.stat().st_size,
+                "sha256": sha256(p),
+            }
+            for p in artifacts
+        ],
+    }
+    (OUT / f"manifest-{target}.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    lines = [f"{sha256(p)}  {p.name}" for p in artifacts]
+    (OUT / f"SHA256SUMS-{target}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- smoke test
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _get(url: str, timeout: float = 2.0) -> int | None:
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as response:
+            return int(response.status)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def smoke_mac(payload: Path) -> None:
+    log("smoke test (backend + static + model load)")
+    home = WORK / "smoke-home"
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
+    env = os.environ.copy()
+    env["XBASS_HOME"] = str(home)
+    env["HF_HOME"] = str(payload / "models" / "huggingface")
+    env["HF_HUB_OFFLINE"] = "1"
+    env["PATH"] = f"{payload / 'bin'}:{env.get('PATH', '')}"
+    env["PYTHONUNBUFFERED"] = "1"
+    port = _free_port()
+    python = payload / "runtime" / "bin" / "python3"
+    logfile = home / "smoke.log"
+    with logfile.open("wb") as logfh:
+        proc = subprocess.Popen(
+            [
+                str(python),
+                "-m",
+                "uvicorn",
+                "main:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ],
+            cwd=payload / "app" / "backend",
+            env=env,
+            stdout=logfh,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        deadline = time.time() + 90
+        ok = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            if _get(f"http://127.0.0.1:{port}/api/health"):
+                ok = True
+                break
+            time.sleep(0.5)
+        if not ok:
+            tail = logfile.read_text("utf-8", errors="replace")[-4000:]
+            raise SystemExit(f"packaged backend failed to start:\n{tail}")
+        if _get(f"http://127.0.0.1:{port}/") != 200:
+            raise SystemExit("packaged backend does not serve the frontend")
+
+        checks = {
+            "demucs": (
+                "from demucs.pretrained import get_model; "
+                "get_model('htdemucs'); print('ok')"
+            ),
+            "dettato": (
+                "from dettato.pipeline import Dettato; "
+                "Dettato.from_pretrained('cpu'); print('ok')"
+            ),
+            "beat": (
+                "import sys; sys.path.insert(0, 'scripts'); "
+                "from detect_tempo import resolve_checkpoint; "
+                "from beat_this.inference import Audio2Beats; "
+                "p = resolve_checkpoint(None); "
+                "Audio2Beats(checkpoint_path=p, device='cpu', dbn=False); print('ok')"
+            ),
+        }
+        for name, code in checks.items():
+            log(f"model check: {name}")
+            subprocess.run(
+                [str(python), "-c", code],
+                cwd=payload,
+                env=env,
+                check=True,
+                timeout=600,
+            )
+
+        tex = home / "smoke.alphatex"
+        tex.write_text(
+            '\\title "Smoke" \\artist "XBass" . \\tempo 120 \\ts 4 4 \\ks cmajor\n'
+            ":4 0.6 3.3 8.3 8.3\n",
+            encoding="utf-8",
+        )
+        gp = home / "smoke.gp"
+        subprocess.run(
+            [
+                str(payload / "bin" / "node"),
+                str(payload / "app" / "web" / "scripts" / "alphatex-to-gp7.mjs"),
+                str(tex),
+                str(gp),
+            ],
+            cwd=payload / "app" / "web",
+            check=True,
+            timeout=120,
+        )
+        if not gp.is_file() or gp.stat().st_size < 100:
+            raise SystemExit("node GP7 export produced no file")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(home, ignore_errors=True)
+    log("smoke test passed")
+
+
+# --------------------------------------------------------------------------- main
+
+
+def build(target: str, formats: list[str], build_version: str) -> list[Path]:
+    gpu = "mps" if target == "mac-arm64" else "cuda"
+    if target == "mac-arm64" and platform.system() != "Darwin":
+        raise SystemExit("mac-arm64 packages can only be built on macOS")
+    if target == "win-x64" and platform.system() != "Darwin" and os.name != "nt":
+        raise SystemExit("win-x64 cross-builds are supported from macOS only")
+
+    WORK.mkdir(parents=True, exist_ok=True)
+    OUT.mkdir(parents=True, exist_ok=True)
+
+    payload = assemble_payload(target, build_version)
+    log(f"payload: {dir_size(payload) // (1024 * 1024)} MB")
+
+    artifacts: list[Path] = []
+    if target == "mac-arm64":
+        smoke_mac(payload)
+        if "zip" in formats:
+            # Build the .app first so the zip contains the real bundle.
+            app = make_app(payload, build_version)
+            sign_app(app)
+            zip_path = OUT / f"XBass-{build_version}-mac-arm64.zip"
+            log(f"zip {zip_path.name}")
+            run(
+                [
+                    "ditto",
+                    "-c",
+                    "-k",
+                    "--keepParent",
+                    "--norsrc",
+                    "--noextattr",
+                    str(app),
+                    str(zip_path),
+                ]
+            )
+            artifacts.append(zip_path)
+        if "dmg" in formats:
+            app = WORK / "mac-arm64" / "XBass.app"
+            if not app.exists():
+                app = make_app(payload, build_version)
+                sign_app(app)
+            dmg_path = OUT / f"XBass-{build_version}-mac-arm64.dmg"
+            make_dmg(app, dmg_path)
+            artifacts.append(dmg_path)
+    else:
+        (payload / "XBass.cmd").write_text(WIN_LAUNCHER, encoding="utf-8")
+        (payload / "XBass-debug.cmd").write_text(WIN_DEBUG, encoding="utf-8")
+        (payload / "使用说明.txt").write_text(README_WIN, encoding="utf-8")
+        verify_windows_payload(payload)
+        if "zip" in formats:
+            zip_path = OUT / f"XBass-{build_version}-win-x64-{gpu}.zip"
+            zip_tree(payload, zip_path, delete_after=True)
+            artifacts.append(zip_path)
+        if "exe" in formats:
+            raise SystemExit("exe packaging is not implemented yet; use --formats zip")
+
+    write_manifest(target, gpu, artifacts, build_version)
+    for artifact in artifacts:
+        log(f"{artifact.name}: {artifact.stat().st_size // (1024 * 1024)} MB")
+    return artifacts
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--target",
+        choices=("mac-arm64", "win-x64"),
+        default="mac-arm64" if platform.system() == "Darwin" else "win-x64",
+    )
+    parser.add_argument(
+        "--formats",
+        default="zip",
+        help="comma separated: zip,dmg (mac) or zip (win)",
+    )
+    parser.add_argument("--version", default=None)
+    parser.add_argument(
+        "--keep-work",
+        action="store_true",
+        help="keep the intermediate payload directory",
+    )
+    args = parser.parse_args()
+    build_version = args.version or version()
+    formats = [part.strip() for part in args.formats.split(",") if part.strip()]
+    log(f"XBass {build_version} -> {args.target} {formats}")
+    try:
+        build(args.target, formats, build_version)
+    finally:
+        if not args.keep_work:
+            shutil.rmtree(WORK, ignore_errors=True)
+    log("done")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -66,6 +66,10 @@ Vite 已把 `/api` 代理到 `http://127.0.0.1:8000`，前端不要写死后端�
 ## 常用命令
 
 ```bash
+# 应用模式：启动后端 + 独立浏览器窗口（先 npm run build 出 dist）
+.venv/bin/python scripts/launch_app.py
+.venv/bin/python scripts/launch_app.py --stop
+
 # 整条 CLI 流水线（不经过 Web）
 scripts/poc_dettato.sh data/input/your-song.wav
 
@@ -84,6 +88,15 @@ scripts/poc_dettato.sh data/input/your-song.wav
 # alphaTex -> GP7（从 app/web 运行，路径相对 app/web）
 cd app/web
 npm run gp7 -- ../../data/output/song.alphatex ../../data/output/song.gp
+```
+
+发布包（产物在 `dist-release/`，细节见 `docs/PACKAGING.md`）：
+
+```bash
+# macOS arm64：自动冒烟 + zip + dmg
+.venv/bin/python scripts/release.py --target mac-arm64 --formats zip,dmg
+# Windows x64（在 macOS 交叉构建，CUDA 版，无 N 卡回退 CPU）
+.venv/bin/python scripts/release.py --target win-x64 --formats zip
 ```
 
 ## 验证顺序
@@ -166,6 +179,19 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
 
 ## 非显而易见的约束
 
+- 分发包走 `scripts/release.py` + `docs/PACKAGING.md`，产物在 `dist-release/`。
+  打包时用 `XBASS_HOME` 把 `data/`、`logs/`、模型缓存移到用户目录；源码开发不设置时
+  路径不变。后端找不到根 `.venv` 时会回退 `sys.executable`（包内解释器），
+  `XBASS_PYTHON` / `XBASS_BIN` / `XBASS_NODE` 可显式覆盖。
+- Windows 包只在 macOS 上交叉构建、做过结构检查，**没有真机运行验证**；
+  发布前必须在干净 Windows 10/11 x64 上跑完整流程。
+- m4a/aac 等格式 libsndfile 读不了：后端会先用 ffmpeg 转 `analysis.wav` 再分轨/测速，
+  原始上传保留为 `stems/original.*` 试听；任务结束会删掉 `analysis.wav`。
+- 后端启动时如果 `app/web/dist/index.html` 存在，会在所有 API 路由之后挂载 `/`
+  托管静态文件，并对无扩展名路径回退 `index.html`（`_SPAStaticFiles`）；
+  `/api/*` 和带扩展名的缺失文件仍返回 404。开发模式仍然用 Vite `:5173` + `/api` 代理，
+  两者互不影响。`scripts/launch_app.py` 依赖这个 mount 打开 `--app` 独立窗口，
+  状态写在 `.cache/xbass-app/server.json`，只停止自己启动的后端。
 - `/api/projects/{id}/gp` 优先返回 `bass.edited.gp`，其次才是 `bass.gp`。
   浏览器里的改弦/改品、移调、歌曲名/作者修改都会回存到 `bass.edited.gp`。
 - 删除分两种：

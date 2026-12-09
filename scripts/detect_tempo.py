@@ -24,6 +24,8 @@ from pathlib import Path
 
 import numpy as np
 
+from device_utils import pick_device
+
 BEAT_REPO = "MuScriptor/assets"
 BEAT_FILE = "beat_this-final0.ckpt"
 
@@ -177,14 +179,7 @@ def main() -> int:
 
     started = time.time()
     checkpoint = resolve_checkpoint(args.checkpoint)
-    device = args.device or os.environ.get("XBASS_DEVICE")
-    if not device:
-        try:
-            import torch
-
-            device = "mps" if torch.backends.mps.is_available() else "cpu"
-        except Exception:  # noqa: BLE001
-            device = "cpu"
+    device = args.device or pick_device()
     print(f"detect-tempo: {audio.name} on {device}; checkpoint={checkpoint}", flush=True)
 
     beats, downbeats = load_beats(audio, checkpoint, device, args.max_seconds)
