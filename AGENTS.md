@@ -93,11 +93,15 @@ npm run gp7 -- ../../data/output/song.alphatex ../../data/output/song.gp
 发布包（产物在 `dist-release/`，细节见 `docs/PACKAGING.md`）：
 
 ```bash
-# macOS arm64：自动冒烟 + zip + dmg
-.venv/bin/python scripts/release.py --target mac-arm64 --formats zip,dmg
-# Windows x64（在 macOS 交叉构建，CUDA 版，无 N 卡回退 CPU）
+# 默认 slim（Gitee 发布，单产物 36–69MB）
+.venv/bin/python scripts/release.py --target mac-arm64 --formats dmg
 .venv/bin/python scripts/release.py --target win-x64 --formats zip
+# 完整离线包（首次启动不下载组件，体积大，放外部存储）
+.venv/bin/python scripts/release.py --variant offline --target mac-arm64 --formats zip,dmg
 ```
+
+slim 包首次启动由网页向导调用 `scripts/components.py`，把 torch、模型、Node、
+ffmpeg 下载到 `XBASS_HOME`；`/api/transcribe` 在组件 ready 前返回 409。
 
 ## 验证顺序
 
@@ -180,9 +184,25 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
 ## 非显而易见的约束
 
 - 分发包走 `scripts/release.py` + `docs/PACKAGING.md`，产物在 `dist-release/`。
-  打包时用 `XBASS_HOME` 把 `data/`、`logs/`、模型缓存移到用户目录；源码开发不设置时
-  路径不变。后端找不到根 `.venv` 时会回退 `sys.executable`（包内解释器），
-  `XBASS_PYTHON` / `XBASS_BIN` / `XBASS_NODE` 可显式覆盖。
+  默认 `--variant slim`：只带 Python 运行时、核心后端依赖和前端，torch/模型/Node/ffmpeg
+  由 `scripts/components.py` 首次启动下载到 `XBASS_HOME`，单产物门禁 100MB；
+  `--variant offline` 才内置全部组件。打包时用 `XBASS_HOME` 把 `data/`、`logs/`、
+  模型缓存移到用户目录；源码开发不设置时路径不变。后端找不到根 `.venv` 时会回退
+  `sys.executable`（包内解释器），`XBASS_PYTHON` / `XBASS_BIN` / `XBASS_NODE` /
+  `XBASS_FFMPEG` 可显式覆盖。组件安装完成后 `_refresh_runtime()` 重新解析路径和设备，
+  不需要重启后端。
+- 首次启动组件向导：前端 `SetupGate`（`app/web/src/Setup.tsx`）在主界面之前调用
+  `/api/setup/status|start|cancel|log`；后端用 `scripts/components.py` 下载到
+  `XBASS_HOME/python|bin|models`，ready 前 `/api/transcribe*` 返回 409。
+  组件状态有三处：`python_ready()`（安装标记）、`_bundled_python_ready()`（离线包）、
+  `model_ready()`（用户目录或包内模型）。改这里时三处都要一起考虑。
+- Windows 上有没有 N 卡只认 `nvidia-smi -L` 是否列出 `GPU 0:`（结果有缓存，
+  `/api/setup/start` 会先 `refresh_gpu()`）。没有 GPU 时 CUDA 方案在向导里置灰、
+  后端 `profile=cuda` 直接 400。所有子进程都要走 `components._no_window()`，
+  否则 pythonw 下会不停闪 cmd 窗口。
+- **pip `--target` 会强制 `ignore_installed=True`**：它完全无视目标目录里已装的包。
+  torch 和 `PACKAGES_COMMON` 必须放在同一条 pip 命令里，拆成两次会把 CUDA wheel
+  重新解析成索引里的 CPU wheel（2GB 白下、CUDA 静默失效）。
 - Windows 包只在 macOS 上交叉构建、做过结构检查，**没有真机运行验证**；
   发布前必须在干净 Windows 10/11 x64 上跑完整流程。
 - m4a/aac 等格式 libsndfile 读不了：后端会先用 ffmpeg 转 `analysis.wav` 再分轨/测速，

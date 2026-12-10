@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """Build portable XBass distributions (zip / dmg / exe).
 
-The same payload layout is used everywhere::
+Two payload variants share the same layout::
 
     XBass/
-      runtime/            bundled CPython + all Python packages
-      bin/                node + ffmpeg
-      models/huggingface/ offline model cache
+      runtime/            bundled CPython (+ all packages in offline builds)
+      bin/                node + ffmpeg              (offline only)
+      models/huggingface/ offline model cache        (offline only)
       app/backend/        FastAPI app
       app/web/dist/       built frontend
-      scripts/            workers + launcher
+      scripts/            workers, component installer + launcher
+
+``slim`` (default) ships only the Python runtime, the core backend deps and
+the web UI.  Torch, Demucs, Dettato weights, Node and ffmpeg are downloaded
+into ``XBASS_HOME`` on first launch by ``scripts/components.py``.  ``offline``
+keeps everything bundled for no-network installs.
 
 Examples (run with the pipeline venv):
 
     .venv/bin/python scripts/release.py --target mac-arm64 --formats zip,dmg
     .venv/bin/python scripts/release.py --target win-x64 --formats zip
+    .venv/bin/python scripts/release.py --variant offline --formats zip
 
 Windows packages are cross-built on macOS from Windows wheels; they still need
 a real Windows machine for end-to-end testing. No code signing is performed.
@@ -67,14 +73,19 @@ TORCH_WIN_INDEX = os.environ.get(
 )
 PYPI_MIRROR = "https://mirrors.aliyun.com/pypi/simple"
 
-# Pinned top-level packages. Windows and macOS resolve the same versions; only
-# torch/torchaudio differ because of the CUDA wheel index.
-COMMON_PACKAGES = [
+# Core backend packages.  Both variants need these; slim stops here and lets
+# the first-run installer add torch/demucs/beat-this/audio libs.
+CORE_PACKAGES = [
     "fastapi==0.165.0",
     "uvicorn[standard]==0.55.0",
     "python-multipart==0.0.34",
     "mido==1.3.3",
     "psutil==7.2.2",
+]
+
+# Pinned top-level packages. Windows and macOS resolve the same versions; only
+# torch/torchaudio differ because of the CUDA wheel index.
+COMMON_PACKAGES = CORE_PACKAGES + [
     "demucs==4.1.0",
     "beat-this==1.1.0",
     "soundfile==0.14.0",
@@ -89,6 +100,7 @@ COMMON_PACKAGES = [
 
 SCRIPTS = [
     "launch_app.py",
+    "components.py",
     "device_utils.py",
     "detect_device.py",
     "detect_tempo.py",
@@ -221,20 +233,24 @@ def uv_install(
     run(cmd, env=env)
 
 
-def prepare_python_packages(payload: Path, target: str) -> None:
+def prepare_python_packages(payload: Path, target: str, variant: str = "slim") -> None:
     runtime = payload / "runtime"
     site = site_packages(runtime, target)
     site.mkdir(parents=True, exist_ok=True)
-    packages = list(COMMON_PACKAGES)
-    if target == "mac-arm64":
-        packages += [f"torch=={TORCH_MAC}", f"torchaudio=={TORCHAUDIO_MAC}"]
-        uv_install(site, target, packages)
+    packages = list(COMMON_PACKAGES) if variant == "offline" else list(CORE_PACKAGES)
+    if variant == "offline":
+        if target == "mac-arm64":
+            packages += [f"torch=={TORCH_MAC}", f"torchaudio=={TORCHAUDIO_MAC}"]
+            uv_install(site, target, packages)
+        else:
+            packages += [f"torch=={TORCH_WIN}", f"torchaudio=={TORCHAUDIO_WIN}"]
+            uv_install(site, target, packages, find_links=TORCH_WIN_INDEX)
     else:
-        packages += [f"torch=={TORCH_WIN}", f"torchaudio=={TORCHAUDIO_WIN}"]
-        uv_install(site, target, packages, find_links=TORCH_WIN_INDEX)
+        uv_install(site, target, packages)
 
     # Dettato is vendored source; copying the package avoids building a wheel
-    # and keeps the release script independent of build backends.
+    # and keeps the release script independent of build backends.  Slim builds
+    # ship the source too: the runtime torch it needs arrives on first launch.
     source = ROOT / "vendor" / "dettato" / "src" / "dettato"
     dest = site / "dettato"
     shutil.rmtree(dest, ignore_errors=True)
@@ -296,7 +312,7 @@ def prepare_models(payload: Path) -> None:
     log(f"models: {count} snapshot(s), {dir_size(dest) // (1024 * 1024)} MB")
 
 
-def prepare_frontend(payload: Path) -> None:
+def prepare_frontend(payload: Path, variant: str = "slim") -> None:
     run(["npm", "run", "build"], cwd=ROOT / "app" / "web")
     dist = ROOT / "app" / "web" / "dist"
     if not (dist / "index.html").is_file():
@@ -305,11 +321,23 @@ def prepare_frontend(payload: Path) -> None:
     alpha = ROOT / "app" / "web" / "node_modules" / "@coderline" / "alphatab"
     if not alpha.is_dir():
         raise SystemExit("node_modules/@coderline/alphatab is missing; run npm install")
-    shutil.copytree(
-        alpha,
-        payload / "app" / "web" / "node_modules" / "@coderline" / "alphatab",
-        dirs_exist_ok=True,
-    )
+    alpha_dest = payload / "app" / "web" / "node_modules" / "@coderline" / "alphatab"
+    if variant == "offline":
+        shutil.copytree(alpha, alpha_dest, dirs_exist_ok=True)
+    else:
+        # The headless exporter only needs the ESM entry points.  Skipping the
+        # fonts/soundfont and CommonJS builds saves ~11MB in the slim payload.
+        alpha_dest.mkdir(parents=True, exist_ok=True)
+        (alpha_dest / "dist").mkdir(parents=True, exist_ok=True)
+        for name in ("package.json", "LICENSE"):
+            source = alpha / name
+            if source.is_file():
+                shutil.copy2(source, alpha_dest / name)
+        for name in ("alphaTab.mjs", "alphaTab.core.mjs"):
+            source = alpha / "dist" / name
+            if not source.is_file():
+                raise SystemExit(f"alphaTab asset missing: {source}")
+            shutil.copy2(source, alpha_dest / "dist" / name)
     web_scripts = payload / "app" / "web" / "scripts"
     web_scripts.mkdir(parents=True, exist_ok=True)
     shutil.copy2(
@@ -318,17 +346,18 @@ def prepare_frontend(payload: Path) -> None:
     )
 
 
-def assemble_payload(target: str, build_version: str) -> Path:
+def assemble_payload(target: str, build_version: str, variant: str = "slim") -> Path:
     payload = WORK / target / "XBass"
     shutil.rmtree(payload, ignore_errors=True)
     payload.mkdir(parents=True)
 
-    prepare_frontend(payload)
+    prepare_frontend(payload, variant)
     prepare_runtime(payload, target)
-    prepare_python_packages(payload, target)
-    prepare_node(payload, target)
-    prepare_ffmpeg(payload, target)
-    prepare_models(payload)
+    prepare_python_packages(payload, target, variant)
+    if variant == "offline":
+        prepare_node(payload, target)
+        prepare_ffmpeg(payload, target)
+        prepare_models(payload)
 
     backend = payload / "app" / "backend"
     backend.mkdir(parents=True, exist_ok=True)
@@ -499,8 +528,11 @@ README_WIN = """XBass 使用说明
 ================
 
 1. 解压整个文件夹到可写位置（桌面、文档都可以），不要放在 C:\\Program Files。
-2. 双击 XBass.cmd 启动；第一次启动会准备模型（约 600MB），需要几秒。
-3. 浏览器会打开一个没有地址栏的 XBass 窗口。
+2. 双击 XBass.cmd 启动；浏览器会打开一个没有地址栏的 XBass 窗口。
+3. 首次启动需要在网页里安装运行组件：
+   · CPU 模式约下载 550MB，NVIDIA CUDA 模式约 2.6GB；
+   · 检测到 NVIDIA 显卡时默认选中 CUDA，可手动切到 CPU；
+   · 安装期间保持联网，完成后即可离线使用。
 4. 如果 Windows 提示“已保护你的电脑”，点“更多信息 → 仍要运行”。
 5. 作品和日志在 %LOCALAPPDATA%\\XBass，重新解压或升级不会删除。
 6. 关闭窗口不会结束后台服务；下次双击会复用。需要彻底退出时，
@@ -517,7 +549,8 @@ README_MAC = """XBass 使用说明
 2. 第一次打开：右键 XBass → 打开 → 再点“打开”。
    未签名应用直接双击会被 macOS 拦住，这是正常现象。
 3. 浏览器会打开一个没有地址栏的 XBass 窗口。
-4. 第一次启动会准备模型（约 600MB），需要几秒。
+4. 首次启动需要在网页里安装运行组件（约下载 550MB），
+   安装期间保持联网，完成后即可离线使用。
 5. 作品和日志在 ~/Library/Application Support/XBass，卸载不会删除。
 6. 关闭窗口不会结束后台服务；再次打开会复用。需要彻底退出时运行：
    /Applications/XBass.app/Contents/Resources/runtime/bin/python3 \\
@@ -528,7 +561,7 @@ README_MAC = """XBass 使用说明
 # --------------------------------------------------------------------------- packaging
 
 
-def verify_windows_payload(payload: Path) -> None:
+def verify_windows_payload(payload: Path, variant: str = "slim") -> None:
     """Sanity-check the cross-built Windows tree before zipping it.
 
     There is no Windows machine in the build environment, so this only catches
@@ -538,30 +571,40 @@ def verify_windows_payload(payload: Path) -> None:
     required = [
         payload / "runtime" / "python.exe",
         payload / "runtime" / "pythonw.exe",
-        site / "torch" / "__init__.py",
-        site / "torchaudio" / "__init__.py",
+        site / "fastapi" / "__init__.py",
+        site / "uvicorn" / "__init__.py",
         site / "dettato" / "__init__.py",
-        site / "demucs" / "__init__.py",
-        site / "beat_this" / "__init__.py",
-        payload / "bin" / "node.exe",
-        payload / "bin" / "ffmpeg.exe",
         payload / "app" / "web" / "dist" / "index.html",
         payload / "app" / "web" / "node_modules" / "@coderline" / "alphatab"
         / "package.json",
         payload / "scripts" / "launch_app.py",
-        payload / "models" / "huggingface" / "hub",
+        payload / "scripts" / "components.py",
     ]
+    if variant == "offline":
+        required += [
+            site / "torch" / "__init__.py",
+            site / "torchaudio" / "__init__.py",
+            site / "demucs" / "__init__.py",
+            site / "beat_this" / "__init__.py",
+            payload / "bin" / "node.exe",
+            payload / "bin" / "ffmpeg.exe",
+            payload / "models" / "huggingface" / "hub",
+        ]
     missing = [str(p) for p in required if not p.exists()]
     if missing:
         raise SystemExit("Windows payload is missing:\n  " + "\n  ".join(missing))
-    dlls = list((site / "torch" / "lib").glob("*.dll"))
-    if len(dlls) < 10:
-        raise SystemExit(
-            f"torch/lib has only {len(dlls)} DLL(s); CUDA runtime looks incomplete"
-        )
+    if variant == "offline":
+        dlls = list((site / "torch" / "lib").glob("*.dll"))
+        if len(dlls) < 10:
+            raise SystemExit(
+                f"torch/lib has only {len(dlls)} DLL(s); CUDA runtime looks incomplete"
+            )
+        extra = f", {len(dlls)} torch DLLs"
+    else:
+        extra = ""
     log(
         f"windows payload: {dir_size(payload) // (1024 * 1024)} MB, "
-        f"{len(dlls)} torch DLLs"
+        f"{variant}{extra}"
     )
 
 
@@ -620,16 +663,22 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def write_manifest(target: str, gpu: str, artifacts: list[Path], build_version: str) -> None:
+def write_manifest(
+    target: str, gpu: str, artifacts: list[Path], build_version: str, variant: str = "slim"
+) -> None:
     manifest = {
         "name": "XBass",
         "version": build_version,
         "target": target,
+        "variant": variant,
         "gpu": gpu,
+        "components": "first-run" if variant == "slim" else "bundled",
         "builtAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "python": PBS_PY,
         "node": NODE_VERSION,
-        "torch": TORCH_MAC if target == "mac-arm64" else TORCH_WIN,
+        "torch": "first-run" if variant == "slim" else (
+            TORCH_MAC if target == "mac-arm64" else TORCH_WIN
+        ),
         "artifacts": [
             {
                 "name": p.name,
@@ -639,11 +688,13 @@ def write_manifest(target: str, gpu: str, artifacts: list[Path], build_version: 
             for p in artifacts
         ],
     }
-    (OUT / f"manifest-{target}.json").write_text(
+    (OUT / f"manifest-{target}-{variant}.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     lines = [f"{sha256(p)}  {p.name}" for p in artifacts]
-    (OUT / f"SHA256SUMS-{target}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (OUT / f"SHA256SUMS-{target}-{variant}.txt").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
 
 
 # --------------------------------------------------------------------------- smoke test
@@ -666,16 +717,28 @@ def _get(url: str, timeout: float = 2.0) -> int | None:
         return None
 
 
-def smoke_mac(payload: Path) -> None:
-    log("smoke test (backend + static + model load)")
+def _read(url: str, timeout: float = 2.0) -> str | None:
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as response:
+            return response.read().decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def smoke_mac(payload: Path, variant: str = "slim") -> None:
+    log(f"smoke test (backend + static + model load, {variant})")
     home = WORK / "smoke-home"
     shutil.rmtree(home, ignore_errors=True)
     home.mkdir(parents=True)
     env = os.environ.copy()
     env["XBASS_HOME"] = str(home)
-    env["HF_HOME"] = str(payload / "models" / "huggingface")
-    env["HF_HUB_OFFLINE"] = "1"
-    env["PATH"] = f"{payload / 'bin'}:{env.get('PATH', '')}"
+    if variant == "offline":
+        env["HF_HOME"] = str(payload / "models" / "huggingface")
+        env["HF_HUB_OFFLINE"] = "1"
+        env["PATH"] = f"{payload / 'bin'}:{env.get('PATH', '')}"
     env["PYTHONUNBUFFERED"] = "1"
     port = _free_port()
     python = payload / "runtime" / "bin" / "python3"
@@ -713,53 +776,69 @@ def smoke_mac(payload: Path) -> None:
         if _get(f"http://127.0.0.1:{port}/") != 200:
             raise SystemExit("packaged backend does not serve the frontend")
 
-        checks = {
-            "demucs": (
-                "from demucs.pretrained import get_model; "
-                "get_model('htdemucs'); print('ok')"
-            ),
-            "dettato": (
-                "from dettato.pipeline import Dettato; "
-                "Dettato.from_pretrained('cpu'); print('ok')"
-            ),
-            "beat": (
-                "import sys; sys.path.insert(0, 'scripts'); "
-                "from detect_tempo import resolve_checkpoint; "
-                "from beat_this.inference import Audio2Beats; "
-                "p = resolve_checkpoint(None); "
-                "Audio2Beats(checkpoint_path=p, device='cpu', dbn=False); print('ok')"
-            ),
-        }
-        for name, code in checks.items():
-            log(f"model check: {name}")
-            subprocess.run(
-                [str(python), "-c", code],
-                cwd=payload,
-                env=env,
-                check=True,
-                timeout=600,
+        if variant == "slim":
+            status = json.loads(
+                _read(f"http://127.0.0.1:{port}/api/setup/status") or "{}"
             )
+            if not status.get("packaged"):
+                raise SystemExit("slim build did not report packaged mode")
+            if status.get("ready"):
+                raise SystemExit("empty XBASS_HOME should need first-run setup")
+            code = (
+                "import fastapi, uvicorn, mido, psutil;"
+                "print('core-ok')"
+            )
+            subprocess.run(
+                [str(python), "-c", code], cwd=payload, env=env, check=True, timeout=120
+            )
+        else:
+            checks = {
+                "demucs": (
+                    "from demucs.pretrained import get_model; "
+                    "get_model('htdemucs'); print('ok')"
+                ),
+                "dettato": (
+                    "from dettato.pipeline import Dettato; "
+                    "Dettato.from_pretrained('cpu'); print('ok')"
+                ),
+                "beat": (
+                    "import sys; sys.path.insert(0, 'scripts'); "
+                    "from detect_tempo import resolve_checkpoint; "
+                    "from beat_this.inference import Audio2Beats; "
+                    "p = resolve_checkpoint(None); "
+                    "Audio2Beats(checkpoint_path=p, device='cpu', dbn=False); print('ok')"
+                ),
+            }
+            for name, code in checks.items():
+                log(f"model check: {name}")
+                subprocess.run(
+                    [str(python), "-c", code],
+                    cwd=payload,
+                    env=env,
+                    check=True,
+                    timeout=600,
+                )
 
-        tex = home / "smoke.alphatex"
-        tex.write_text(
-            '\\title "Smoke" \\artist "XBass" . \\tempo 120 \\ts 4 4 \\ks cmajor\n'
-            ":4 0.6 3.3 8.3 8.3\n",
-            encoding="utf-8",
-        )
-        gp = home / "smoke.gp"
-        subprocess.run(
-            [
-                str(payload / "bin" / "node"),
-                str(payload / "app" / "web" / "scripts" / "alphatex-to-gp7.mjs"),
-                str(tex),
-                str(gp),
-            ],
-            cwd=payload / "app" / "web",
-            check=True,
-            timeout=120,
-        )
-        if not gp.is_file() or gp.stat().st_size < 100:
-            raise SystemExit("node GP7 export produced no file")
+            tex = home / "smoke.alphatex"
+            tex.write_text(
+                '\\title "Smoke" \\artist "XBass" . \\tempo 120 \\ts 4 4 \\ks cmajor\n'
+                ":4 0.6 3.3 8.3 8.3\n",
+                encoding="utf-8",
+            )
+            gp = home / "smoke.gp"
+            subprocess.run(
+                [
+                    str(payload / "bin" / "node"),
+                    str(payload / "app" / "web" / "scripts" / "alphatex-to-gp7.mjs"),
+                    str(tex),
+                    str(gp),
+                ],
+                cwd=payload / "app" / "web",
+                check=True,
+                timeout=120,
+            )
+            if not gp.is_file() or gp.stat().st_size < 100:
+                raise SystemExit("node GP7 export produced no file")
     finally:
         proc.terminate()
         try:
@@ -773,8 +852,24 @@ def smoke_mac(payload: Path) -> None:
 # --------------------------------------------------------------------------- main
 
 
-def build(target: str, formats: list[str], build_version: str) -> list[Path]:
+def check_size_gate(artifacts: list[Path], variant: str) -> None:
+    """Gitee keeps a 100MB per-attachment limit on normal repositories."""
+    if variant != "slim":
+        return
+    limit = 100 * 1024 * 1024
+    oversized = [p for p in artifacts if p.stat().st_size > limit]
+    if oversized:
+        names = ", ".join(f"{p.name} ({p.stat().st_size // (1024 * 1024)} MB)" for p in oversized)
+        raise SystemExit(
+            f"slim artifacts exceed the 100MB Gitee limit: {names}\n"
+            "Move more components to the first-run installer or use --variant offline."
+        )
+
+
+def build(target: str, formats: list[str], build_version: str, variant: str = "slim") -> list[Path]:
     gpu = "mps" if target == "mac-arm64" else "cuda"
+    if variant == "slim":
+        gpu = "auto"
     if target == "mac-arm64" and platform.system() != "Darwin":
         raise SystemExit("mac-arm64 packages can only be built on macOS")
     if target == "win-x64" and platform.system() != "Darwin" and os.name != "nt":
@@ -783,17 +878,18 @@ def build(target: str, formats: list[str], build_version: str) -> list[Path]:
     WORK.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
 
-    payload = assemble_payload(target, build_version)
-    log(f"payload: {dir_size(payload) // (1024 * 1024)} MB")
+    payload = assemble_payload(target, build_version, variant)
+    log(f"payload: {dir_size(payload) // (1024 * 1024)} MB ({variant})")
+    suffix = "" if variant == "slim" else f"-{gpu}"
 
     artifacts: list[Path] = []
     if target == "mac-arm64":
-        smoke_mac(payload)
+        smoke_mac(payload, variant)
         if "zip" in formats:
             # Build the .app first so the zip contains the real bundle.
             app = make_app(payload, build_version)
             sign_app(app)
-            zip_path = OUT / f"XBass-{build_version}-mac-arm64.zip"
+            zip_path = OUT / f"XBass-{build_version}-mac-arm64{suffix}.zip"
             log(f"zip {zip_path.name}")
             run(
                 [
@@ -813,22 +909,23 @@ def build(target: str, formats: list[str], build_version: str) -> list[Path]:
             if not app.exists():
                 app = make_app(payload, build_version)
                 sign_app(app)
-            dmg_path = OUT / f"XBass-{build_version}-mac-arm64.dmg"
+            dmg_path = OUT / f"XBass-{build_version}-mac-arm64{suffix}.dmg"
             make_dmg(app, dmg_path)
             artifacts.append(dmg_path)
     else:
         (payload / "XBass.cmd").write_text(WIN_LAUNCHER, encoding="utf-8")
         (payload / "XBass-debug.cmd").write_text(WIN_DEBUG, encoding="utf-8")
         (payload / "使用说明.txt").write_text(README_WIN, encoding="utf-8")
-        verify_windows_payload(payload)
+        verify_windows_payload(payload, variant)
         if "zip" in formats:
-            zip_path = OUT / f"XBass-{build_version}-win-x64-{gpu}.zip"
+            zip_path = OUT / f"XBass-{build_version}-win-x64{suffix}.zip"
             zip_tree(payload, zip_path, delete_after=True)
             artifacts.append(zip_path)
         if "exe" in formats:
             raise SystemExit("exe packaging is not implemented yet; use --formats zip")
 
-    write_manifest(target, gpu, artifacts, build_version)
+    write_manifest(target, gpu, artifacts, build_version, variant)
+    check_size_gate(artifacts, variant)
     for artifact in artifacts:
         log(f"{artifact.name}: {artifact.stat().st_size // (1024 * 1024)} MB")
     return artifacts
@@ -846,6 +943,12 @@ def main() -> int:
         default="zip",
         help="comma separated: zip,dmg (mac) or zip (win)",
     )
+    parser.add_argument(
+        "--variant",
+        choices=("slim", "offline"),
+        default="slim",
+        help="slim downloads components on first launch; offline bundles everything",
+    )
     parser.add_argument("--version", default=None)
     parser.add_argument(
         "--keep-work",
@@ -855,9 +958,9 @@ def main() -> int:
     args = parser.parse_args()
     build_version = args.version or version()
     formats = [part.strip() for part in args.formats.split(",") if part.strip()]
-    log(f"XBass {build_version} -> {args.target} {formats}")
+    log(f"XBass {build_version} -> {args.target} {args.variant} {formats}")
     try:
-        build(args.target, formats, build_version)
+        build(args.target, formats, build_version, args.variant)
     finally:
         if not args.keep_work:
             shutil.rmtree(WORK, ignore_errors=True)

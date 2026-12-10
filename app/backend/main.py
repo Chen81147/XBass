@@ -49,6 +49,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 app = FastAPI(title="XBass API", version="0.2.0")
 
 ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 
 def _load_dotenv(path: Path) -> None:
@@ -72,6 +75,9 @@ def _load_dotenv(path: Path) -> None:
 
 _load_dotenv(ROOT / ".env")
 
+# Import after .env so XBASS_HOME from a manual package launch is honored too.
+import components as component_manager  # noqa: E402
+
 # Packaged builds set XBASS_HOME to a writable per-user directory; the source
 # checkout keeps everything inside the repo as before.
 _HOME = (os.environ.get("XBASS_HOME") or "").strip()
@@ -83,6 +89,11 @@ PROJECTS = DATA_OUTPUT / "projects"
 WEB_DIST = ROOT / "app" / "web" / "dist"
 LOGS = (HOME_DIR / "logs") if HOME_DIR else (ROOT / "scripts" / "logs")
 VENV = ROOT / ".venv"
+
+# Packaged slim builds install heavy packages and tools into XBASS_HOME.  Put
+# those paths in front of the bundled runtime before workers are spawned.
+if component_manager.packaged_mode():
+    os.environ.update(component_manager.env())
 
 
 def _venv_bin(name: str) -> Path:
@@ -171,8 +182,24 @@ DETTATO = _venv_bin("dettato")
 PYTHON = _venv_python()
 WORKER = ROOT / "scripts" / "dettato_worker.py"
 SEPARATOR = ROOT / "scripts" / "separate_worker.py"
-NODE = (os.environ.get("XBASS_NODE") or "").strip() or shutil.which("node") or "node"
-FFMPEG = shutil.which("ffmpeg")
+
+
+def _node_path() -> str:
+    override = (os.environ.get("XBASS_NODE") or "").strip()
+    if override:
+        return override
+    return component_manager.tool_path("node") or "node"
+
+
+def _ffmpeg_path() -> str | None:
+    override = (os.environ.get("XBASS_FFMPEG") or "").strip()
+    if override:
+        return override
+    return component_manager.tool_path("ffmpeg")
+
+
+NODE = _node_path()
+FFMPEG = _ffmpeg_path()
 DEVICE = _resolve_device()
 PROGRESS_PREFIX = "@@XBASS@@"
 # Local Demucs checkpoint. The old fine-tuned bag (htdemucs_ft) was removed:
@@ -195,6 +222,19 @@ SEPARATE_MODEL_DEFAULT = (os.environ.get("XBASS_SEPARATOR_MODEL") or SEPARATOR_M
 if SEPARATE_MODEL_DEFAULT not in SEPARATOR_MODELS:
     SEPARATE_MODEL_DEFAULT = SEPARATOR_MODEL
 SEPARATE_DEVICE = (os.environ.get("XBASS_SEPARATOR_DEVICE") or DEVICE).strip() or DEVICE
+
+
+def _refresh_runtime() -> None:
+    """Re-resolve paths and devices after the first-run component install."""
+    global PYTHON, NODE, FFMPEG, DEVICE, SEPARATE_DEVICE, DETTATO
+    for key, value in component_manager.env().items():
+        os.environ[key] = value
+    PYTHON = _venv_python()
+    NODE = _node_path()
+    FFMPEG = _ffmpeg_path()
+    DETTATO = _venv_bin("dettato")
+    DEVICE = _resolve_device()
+    SEPARATE_DEVICE = (os.environ.get("XBASS_SEPARATOR_DEVICE") or DEVICE).strip() or DEVICE
 
 
 def _total_ram_gb() -> float:
@@ -828,6 +868,7 @@ def _demucs_cached(hub: Path, model: str) -> bool:
 
 def _worker_env(demucs_model: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
+    env.update(component_manager.env())
     env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     default_hf = (
         HOME_DIR / "models" / "huggingface"
@@ -1683,7 +1724,155 @@ def health() -> dict[str, Any]:
         "node": NODE,
         "web": (WEB_DIST / "index.html").is_file(),
         "maxWorkerMB": MAX_WORKER_MB,
+        "setup": SETUP_STATE["phase"],
+        "setupReady": component_manager.ready(),
     }
+
+
+# --------------------------------------------------------------------------- setup
+#
+# Slim releases ship only the Python runtime and the web UI.  Torch, the
+# models, Node and ffmpeg are installed into XBASS_HOME on first launch by
+# ``scripts/components.py``; these endpoints let the browser drive that flow.
+
+
+SETUP_STATE: dict[str, Any] = {
+    "running": False,
+    "phase": "check",
+    "progress": 0,
+    "detail": "",
+    "error": None,
+    "profile": None,
+    "startedAt": None,
+    "finishedAt": None,
+    "bytes": 0,
+    "totalBytes": 0,
+}
+_SETUP_LOCK = threading.Lock()
+_SETUP_CANCEL = threading.Event()
+_SETUP_THREAD: threading.Thread | None = None
+_SETUP_LOG = (HOME_DIR / "logs" / "setup.log") if HOME_DIR else (LOGS / "setup.log")
+
+
+def _setup_log(text: str) -> None:
+    try:
+        _SETUP_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with _SETUP_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(text if text.endswith("\n") else text + "\n")
+    except OSError:
+        pass
+
+
+def _setup_update(**changes: Any) -> None:
+    with _SETUP_LOCK:
+        SETUP_STATE.update(changes)
+
+
+def _setup_worker(profile: str | None) -> None:
+    try:
+        _setup_update(running=True, error=None, profile=profile, startedAt=_now())
+        result = component_manager.install(
+            profile,
+            progress=lambda **kw: _setup_update(**kw),
+            cancel=_SETUP_CANCEL,
+            log=_setup_log,
+        )
+        _refresh_runtime()
+        _setup_update(
+            running=False,
+            phase="ready",
+            progress=100,
+            detail="组件准备完成",
+            finishedAt=_now(),
+            profile=result.get("profile") or profile,
+        )
+        logger.info("components installed: %s", result.get("profile"))
+    except Exception as exc:  # noqa: BLE001
+        _setup_log(f"安装失败：{exc}")
+        _setup_update(
+            running=False,
+            phase="error",
+            error=str(exc),
+            detail=str(exc),
+            finishedAt=_now(),
+        )
+        logger.exception("component install failed")
+
+
+@app.get("/api/setup/status")
+def setup_status() -> dict[str, Any]:
+    payload = component_manager.status()
+    with _SETUP_LOCK:
+        payload["install"] = dict(SETUP_STATE)
+    return payload
+
+
+@app.post("/api/setup/start")
+def setup_start(profile: str | None = Query(None)) -> dict[str, Any]:
+    global _SETUP_THREAD
+    if not component_manager.packaged_mode():
+        raise HTTPException(400, "开发模式不需要安装组件")
+    if profile and profile not in component_manager.PROFILE_INFO:
+        raise HTTPException(400, f"未知的组件方案：{profile}")
+    # Re-probe before each install attempt: a driver may have been installed
+    # after the page was opened, and the cached probe would still say "no GPU".
+    component_manager.refresh_gpu()
+    if profile == "cuda" and not component_manager.nvidia_ready():
+        raise HTTPException(400, "未检测到可用的 NVIDIA 显卡，请选择 CPU 兼容模式")
+    with _SETUP_LOCK:
+        if SETUP_STATE["running"]:
+            return {"started": False, "running": True}
+        SETUP_STATE.update(
+            running=True,
+            phase="check",
+            progress=0,
+            detail="准备安装组件",
+            error=None,
+            profile=profile,
+            startedAt=_now(),
+            finishedAt=None,
+        )
+    _SETUP_CANCEL.clear()
+    _SETUP_LOG.parent.mkdir(parents=True, exist_ok=True)
+    _setup_log("=== XBass component install ===")
+    gpu = component_manager.gpu_info()
+    _setup_log(
+        f"target: {component_manager.target_key()} · profile: {profile or 'auto'}"
+    )
+    _setup_log(
+        "gpu: "
+        + ("; ".join(gpu["names"]) if gpu["detected"] else "未检测到可用的 NVIDIA 显卡")
+    )
+    _SETUP_THREAD = threading.Thread(
+        target=_setup_worker, args=(profile,), daemon=True, name="xbass-setup"
+    )
+    _SETUP_THREAD.start()
+    return {"started": True, "running": True}
+
+
+@app.post("/api/setup/cancel")
+def setup_cancel() -> dict[str, Any]:
+    _SETUP_CANCEL.set()
+    _setup_log("安装已请求取消")
+    return {"cancelling": True}
+
+
+@app.get("/api/setup/log", response_class=PlainTextResponse)
+def setup_log() -> str:
+    try:
+        text = _SETUP_LOG.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = text.splitlines()
+    return "\n".join(lines[-400:]) + ("\n" if lines else "")
+
+
+def _require_components() -> None:
+    if component_manager.ready():
+        return
+    raise HTTPException(
+        409, "本地运行组件尚未准备好，请先完成首次启动安装。"
+    )
 
 
 def _normalize_upload_name(filename: str | None) -> str:
@@ -1817,6 +2006,7 @@ async def transcribe(
     key: str | None = Form(None),
     separate: str | None = Form(None),
 ) -> dict[str, str]:
+    _require_components()
     want_separate = SEPARATE_DEFAULT
     if separate is not None and separate.strip():
         want_separate = separate.strip().lower() not in {"0", "false", "no", "off"}
@@ -1833,6 +2023,7 @@ async def transcribe_bass(
     key: str | None = Form(None),
 ) -> dict[str, str]:
     """Accept an already-separated bass stem and skip Demucs entirely."""
+    _require_components()
     job_id = await _queue_job(
         background_tasks, file, key, input_mode="bass", separate=False
     )

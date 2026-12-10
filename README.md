@@ -110,12 +110,17 @@ cd app/web && npm run build && cd ../..
 构建过 `dist` 之后，也可以直接访问 `http://127.0.0.1:8000/`；
 开发时仍用上面的 Vite `:5173` + `/api` 代理。
 
-给自己或他人分发离线安装包（macOS arm64 / Windows x64）见
-[`docs/PACKAGING.md`](docs/PACKAGING.md)：
+给自己或他人分发安装包（macOS arm64 / Windows x64）见
+[`docs/PACKAGING.md`](docs/PACKAGING.md)。默认是 **slim 包**：首次启动在网页里
+下载推理引擎、模型、Node 和 ffmpeg，之后离线使用：
 
 ```bash
-.venv/bin/python scripts/release.py --target mac-arm64 --formats zip,dmg
+# Gitee 发布：单产物 36–69MB
+.venv/bin/python scripts/release.py --target mac-arm64 --formats dmg
 .venv/bin/python scripts/release.py --target win-x64 --formats zip
+
+# 完整离线包（不下载组件，体积大，放外部存储）
+.venv/bin/python scripts/release.py --variant offline --target mac-arm64 --formats zip,dmg
 ```
 
 也可以直接跑 CLI 全流程：
@@ -166,6 +171,10 @@ curl http://127.0.0.1:8000/api/jobs/abcd1234
 | `GET` | `/api/projects/{id}/alphatex` | alphaTex 文本 |
 | `GET` | `/api/projects/{id}/midi` | MIDI |
 | `DELETE` | `/api/projects/{id}` | 物理删除单个任务（运行中不可删） |
+| `GET` | `/api/setup/status` | 首次启动组件状态 / 可选 profile |
+| `POST` | `/api/setup/start` | 开始下载并安装组件（`?profile=cpu|cuda|mps`） |
+| `POST` | `/api/setup/cancel` | 取消当前安装 |
+| `GET` | `/api/setup/log` | 组件安装日志 |
 | `GET` | `/health` | 健康检查、设备、内存上限 |
 
 ## 配置
@@ -187,6 +196,10 @@ curl http://127.0.0.1:8000/api/jobs/abcd1234
 | `XBASS_SEPARATOR_SHIFTS` | `1` | Demucs 移位平均次数，>1 更慢更稳 |
 | `XBASS_SEPARATE_FALLBACK` | `1` | 分轨失败时回退整首混音转录 |
 | `XBASS_SEPARATE_TIMEOUT` | `1800` | 分轨超时（秒） |
+| `XBASS_HOME` | 未设置 | 设置后进入打包模式，组件/模型/作品都放该目录 |
+| `XBASS_COMPONENT_PROFILE` | 自动 | 强制首次安装使用 `mps` / `cpu` / `cuda` |
+| `XBASS_PIP_INDEX` | 阿里云 PyPI | 组件安装使用的 Python 镜像 |
+| `XBASS_NODE` / `XBASS_FFMPEG` | `XBASS_HOME/bin` | 覆盖首次下载的 Node / ffmpeg 路径 |
 
 ## 项目结构
 
@@ -197,11 +210,14 @@ xbass/
 │   │   └── main.py         任务、进度、日志、垃圾桶、内存看门狗
 │   └── web/                Vite + React + alphaTab
 │       ├── src/App.tsx
+│       ├── src/Setup.tsx    首次启动组件安装向导
 │       ├── src/styles.css
 │       └── public/         favicon + alphaTab 生成资源（font/soundfont 不提交）
 ├── scripts/
 │   ├── separate_worker.py  Demucs 分轨 + 真实进度事件
 │   ├── dettato_worker.py   安全分段转录 + 真实进度事件
+│   ├── components.py       首次启动组件清单 / 下载 / 校验
+│   ├── release.py          slim / offline 分发包构建
 │   ├── detect_tempo.py     Beat This! BPM 检测
 │   ├── midi_to_alphatex.py MIDI → alphaTex + 指法 + 移调
 │   ├── poc_dettato.sh      CLI 全流程

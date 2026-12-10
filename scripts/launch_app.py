@@ -175,7 +175,7 @@ def _ensure_models() -> Path | None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
     shutil.rmtree(tmp, ignore_errors=True)
-    print("准备模型（首次启动，约 600MB）…")
+    print("准备内置模型（离线包首次启动，约 300MB）…")
     shutil.copytree(bundled, tmp, symlinks=False)
     tmp.replace(target)
     return target
