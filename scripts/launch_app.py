@@ -46,7 +46,10 @@ LOG_FILE = (
 )
 VITE_URL = "http://127.0.0.1:5173"
 HOST = "127.0.0.1"
-START_TIMEOUT = 60.0
+# A freshly extracted package is a cold start: Windows Defender scans the 4800+
+# files of ``runtime/`` on first execution, which pushed startup past 90s on a
+# test machine and made the launcher abandon a perfectly healthy backend.
+START_TIMEOUT = 240.0
 
 # Localhost requests must not go through the user's HTTP proxy.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -243,13 +246,40 @@ def _start_backend(port: int) -> subprocess.Popen:
 
 def _wait_for_health(port: int, proc: subprocess.Popen) -> bool:
     deadline = time.time() + START_TIMEOUT
+    started = time.time()
+    next_report = started + 10.0
+    # ``XBass.cmd`` starts us with pythonw.exe, where sys.stdout is None.
+    stream = getattr(sys, "stdout", None)
     while time.time() < deadline:
         if proc.poll() is not None:
             return False
         if _health(port):
             return True
+        if stream is not None and stream.isatty() and time.time() >= next_report:
+            print(f"等待后端就绪，已用 {int(time.time() - started)}s…", flush=True)
+            next_report = time.time() + 10.0
         time.sleep(0.4)
     return False
+
+
+def _say(message: str) -> None:
+    """Report to the terminal *and* to app.log.
+
+    ``XBass.cmd`` starts us with pythonw.exe, where ``sys.stdout`` is ``None`` and
+    every ``print`` disappears: a user double-clicking the launcher saw "nothing
+    happens" with an empty log.  Mirroring to the log makes such failures
+    debuggable after the fact.
+    """
+    try:
+        print(message, flush=True)
+    except (AttributeError, ValueError, OSError):
+        pass
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(f"[launcher] {message}\n")
+    except OSError:
+        pass
 
 
 def _log_tail(lines: int = 40) -> str:
@@ -400,10 +430,13 @@ def _active_jobs(port: int) -> list[dict[str, Any]]:
 
 def _terminate_pid(pid: int, port: int) -> None:
     if os.name == "nt":
+        # ``text=True`` decodes with the locale encoding; XBass.cmd exports
+        # PYTHONUTF8=1, so the GBK output of taskkill raised UnicodeDecodeError.
         subprocess.run(
             ["taskkill", "/PID", str(pid), "/T", "/F"],
             capture_output=True,
             text=True,
+            errors="replace",
         )
         deadline = time.time() + 8.0
         while time.time() < deadline:
@@ -542,25 +575,28 @@ def main() -> int:
         print(f"将启动后端：{_base(port)}")
         return _open_app(_base(port), args)
 
-    print(f"启动 XBass 后端：{_base(port)}")
+    _say(f"启动 XBass 后端：{_base(port)}")
     models = _ensure_models()
     if models is not None:
         os.environ["HF_HOME"] = str(models)
     try:
         proc = _start_backend(port)
     except OSError as exc:
-        print(f"启动后端失败：{exc}")
+        _say(f"启动后端失败：{exc}")
         _alert(f"启动失败：{exc}")
         return 1
     if not _wait_for_health(port, proc):
-        print("后端启动失败。日志末尾：")
-        print(_log_tail())
+        _say(
+            f"后端启动失败：等待 {int(START_TIMEOUT)}s 仍未就绪"
+            f"（pid={proc.pid}, rc={proc.poll()}）。日志末尾：\n" + _log_tail()
+        )
         _alert("XBass 启动失败。\n\n" + _log_tail(12))
         try:
             proc.terminate()
         except Exception:  # noqa: BLE001
             pass
         return 1
+    _say(f"后端已就绪：{_base(port)}")
 
     base = _base(port)
     if _has_ui(base):

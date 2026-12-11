@@ -198,7 +198,7 @@ curl http://127.0.0.1:8000/api/jobs/abcd1234
 | `XBASS_SEPARATE_TIMEOUT` | `1800` | 分轨超时（秒） |
 | `XBASS_HOME` | 未设置 | 设置后进入打包模式，组件/模型/作品都放该目录 |
 | `XBASS_COMPONENT_PROFILE` | 自动 | 强制首次安装使用 `mps` / `cpu` / `cuda` |
-| `XBASS_PIP_INDEX` | 阿里云 PyPI | 组件安装使用的 Python 镜像 |
+| `XBASS_PIP_INDEX` | 中科大 PyPI | 组件安装使用的 Python 镜像（默认依次为清华/华为/腾讯/阿里云/pypi.org） |
 | `XBASS_NODE` / `XBASS_FFMPEG` | `XBASS_HOME/bin` | 覆盖首次下载的 Node / ffmpeg 路径 |
 
 ## 项目结构

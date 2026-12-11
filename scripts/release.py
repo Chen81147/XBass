@@ -133,9 +133,26 @@ def log(message: str) -> None:
     print(f"==> {message}", flush=True)
 
 
+def _resolve(part: str) -> str:
+    """Resolve an executable name the way a shell would.
+
+    Windows has no execvpe: ``CreateProcess`` does not apply ``PATHEXT``, and
+    ``npm``/``npx`` only exist as ``.cmd`` shims (plus an unusable extensionless
+    shell script), so a bare ``"npm"`` raises WinError 2.
+    """
+    if os.name == "nt":
+        for ext in (".exe", ".cmd", ".bat"):
+            found = shutil.which(part + ext)
+            if found:
+                return found
+    return shutil.which(part) or part
+
+
 def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
-    log(" ".join(str(part) for part in cmd))
-    subprocess.run([str(part) for part in cmd], cwd=cwd, env=env, check=True)
+    argv = [str(part) for part in cmd]
+    argv[0] = _resolve(argv[0])
+    log(" ".join(argv))
+    subprocess.run(argv, cwd=cwd, env=env, check=True)
 
 
 def version() -> str:

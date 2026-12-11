@@ -34,6 +34,7 @@ type InstallState = {
   profile?: string | null;
   bytes?: number;
   totalBytes?: number;
+  speed?: number;
   startedAt?: number;
 };
 
@@ -70,6 +71,14 @@ function mb(bytes: number | undefined): string {
   if (!bytes || bytes < 0) return "—";
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
   return `${Math.round(bytes / 1024 ** 2)} MB`;
+}
+
+function rate(bytesPerSecond: number | undefined): string {
+  if (!bytesPerSecond || bytesPerSecond < 0) return "";
+  if (bytesPerSecond >= 1024 ** 2) {
+    return `${(bytesPerSecond / 1024 ** 2).toFixed(1)} MB/s`;
+  }
+  return `${Math.round(bytesPerSecond / 1024)} KB/s`;
 }
 
 function stepIndex(phase: string | undefined): number {
@@ -219,6 +228,12 @@ export default function SetupGate() {
     installRunning && install?.startedAt
       ? Math.max(0, tick / 1000 - install.startedAt)
       : 0;
+  // Live throughput and ETA: the backend samples the download every 0.5 s and
+  // sends a rolling average, so this number moves instead of jumping.
+  const speed = installRunning ? install?.speed || 0 : 0;
+  const remaining =
+    install?.totalBytes && install.bytes ? install.totalBytes - install.bytes : 0;
+  const eta = speed > 0 && remaining > 0 ? remaining / speed : 0;
 
   return (
     <div className="setup-shell">
@@ -334,9 +349,13 @@ export default function SetupGate() {
             <div className="setup-progress-meta">
               <span>{PHASES[phase] || phase}</span>
               <span>
-                {install?.totalBytes
+                {install?.totalBytes && (install.bytes ?? 0) <= install.totalBytes
                   ? `${mb(install.bytes)} / ${mb(install.totalBytes)}`
-                  : `${Math.round(progress)}%`}
+                  : install?.bytes
+                    ? mb(install.bytes)
+                    : `${Math.round(progress)}%`}
+                {speed ? ` · ${rate(speed)}` : ""}
+                {eta > 0 ? ` · 剩余约 ${clock(eta)}` : ""}
                 {elapsed > 0 ? ` · 已用 ${clock(elapsed)}` : ""}
               </span>
             </div>

@@ -36,13 +36,26 @@ PYTHON_MARKER = PYTHON_DIR / ".xbass-ready"
 BIN_DIR = HOME / "bin"
 MODELS = HOME / "models" / "huggingface"
 CACHE = HOME / "cache" / "downloads"
+PIP_TMP = HOME / "cache" / "pip-tmp"
 STATE_FILE = HOME / "components.json"
 LOG_FILE = HOME / "logs" / "setup.log"
 
 USER_AGENT = "XBass/0.2 (+https://gitee.com/)"
 
-DEFAULT_PIP_INDEX = "https://mirrors.aliyun.com/pypi/simple"
+DEFAULT_PIP_INDEX = "https://mirrors.ustc.edu.cn/pypi/simple"
 FALLBACK_PIP_INDEX = "https://pypi.org/simple"
+# Domestic PyPI mirrors, fastest first.  Measured from the same machine that
+# reported a frozen first-run install: Aliyun served wheels at ~120 KB/s while
+# USTC / TUNA / Huawei / Tencent served the identical files at 12–30 MB/s.
+# ``XBASS_PIP_INDEX`` still wins; the rest are retry fallbacks in this order.
+PIP_INDEXES = [
+    "https://mirrors.ustc.edu.cn/pypi/simple",
+    "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple",
+    "https://mirrors.huaweicloud.com/repository/pypi/simple",
+    "https://mirrors.cloud.tencent.com/pypi/simple",
+    "https://mirrors.aliyun.com/pypi/simple",
+    FALLBACK_PIP_INDEX,
+]
 VERIFY_TOKEN = "xbass-components-ok"
 
 
@@ -219,14 +232,12 @@ TORCH_TARGETS = {
     },
     "win-x64:cuda": {
         "packages": ["torch==2.15.0+cu132", "torchaudio==2.11.0"],
-        # Aliyun mirror first (fast in China), the official PyTorch index as a
-        # fallback. ``XBASS_TORCH_MIRROR`` still wins when it is set.
+        # Official index first: the 2.1 GB CUDA wheel came down at ~1 MB/s there
+        # while the Aliyun mirror peaked at ~130 KB/s.  ``XBASS_TORCH_MIRROR``
+        # still wins when it is set.
         "find_links": [
-            os.environ.get(
-                "XBASS_TORCH_MIRROR",
-                "https://mirrors.aliyun.com/pytorch-wheels/cu132",
-            ),
-            "https://download.pytorch.org/whl/cu132",
+            os.environ.get("XBASS_TORCH_MIRROR", "https://download.pytorch.org/whl/cu132"),
+            "https://mirrors.aliyun.com/pytorch-wheels/cu132",
         ],
     },
 }
@@ -279,6 +290,18 @@ def _log(message: str, log: Log = None) -> None:
         print(text, flush=True)
 
 
+def _tty(stream: Any) -> bool:
+    """True only for a real terminal.
+
+    The packaged app runs the installer under ``pythonw.exe``, where ``sys.stderr``
+    is ``None``; calling ``.isatty()`` on it raised AttributeError mid-download.
+    """
+    try:
+        return bool(stream) and stream.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 def _free_bytes() -> int:
     path = HOME
     while not path.exists() and path != path.parent:
@@ -304,13 +327,69 @@ def _write_state(data: dict[str, Any]) -> None:
     tmp.replace(STATE_FILE)
 
 
+def _module_present(root: Path, name: str) -> bool:
+    """True when ``name`` is installed as a package dir *or* a single-file module.
+
+    Several pinned wheels ship as one file instead of a directory: on Windows
+    ``lameenc`` lands as ``lameenc.cp311-win_amd64.pyd`` and ``soundfile`` as
+    ``soundfile.py`` (same story with ``.so`` on macOS).  Checking ``is_dir()``
+    alone made a perfectly fine install fail at the very last step with
+    "组件校验失败：推理引擎与音频依赖" even though the import check had passed.
+    """
+    if (root / name).is_dir() or (root / f"{name}.py").is_file():
+        return True
+    try:
+        return any(p.suffix in {".pyd", ".so"} for p in root.glob(f"{name}*"))
+    except OSError:
+        return False
+
+
 def python_ready() -> bool:
     return PYTHON_MARKER.is_file() and all(
-        (PYTHON_DIR / name).is_dir() for name in REQUIRED_PACKAGE_DIRS
+        _module_present(PYTHON_DIR, name) for name in REQUIRED_PACKAGE_DIRS
     )
 
 
+def _write_ref(repo: dict[str, Any], root: Path) -> None:
+    """Write ``refs/main`` exactly the way huggingface_hub reads it back.
+
+    ``hf_hub_download`` does ``open(ref).read()`` and uses the result verbatim as
+    the commit hash.  ``write_text(revision + "\n")`` looked harmless but text
+    mode turns that ``\\n`` into CRLF on Windows, so the lookup built a snapshot
+    path containing ``\\r\\n``: the cached weights were never found, every job
+    did a Hub HEAD call, and with ``HF_HUB_OFFLINE=1`` set by the worker the job
+    died with ``LocalEntryNotFoundError`` right after separation.
+    """
+    refs = root / "hub" / repo["name"] / "refs"
+    refs.mkdir(parents=True, exist_ok=True)
+    (refs / "main").write_bytes(str(repo["revision"]).encode("utf-8"))
+
+
+def _repair_refs() -> None:
+    """Fix ``refs/main`` files written by older builds (trailing CRLF).
+
+    Runs without a reinstall: the weights are on disk and byte-correct, only the
+    ref file was wrong, so rewriting it makes the existing cache usable again.
+    """
+    for root in (MODELS, ROOT / "models" / "huggingface"):
+        for repo in MODEL_REPOS:
+            path = root / "hub" / repo["name"] / "refs" / "main"
+            if not path.is_file():
+                continue
+            try:
+                current = path.read_bytes()
+            except OSError:
+                continue
+            wanted = str(repo["revision"]).encode("utf-8")
+            if current.strip() == wanted and current != wanted:
+                try:
+                    path.write_bytes(wanted)
+                except OSError:
+                    pass
+
+
 def model_ready() -> bool:
+    _repair_refs()
     for root in (MODELS, ROOT / "models" / "huggingface"):
         ok = True
         for repo in MODEL_REPOS:
@@ -356,7 +435,7 @@ def _bundled_python_ready() -> bool:
         site = Path(sysconfig.get_paths()["purelib"])
     except Exception:  # noqa: BLE001
         return False
-    return all((site / name).is_dir() for name in REQUIRED_PACKAGE_DIRS)
+    return all(_module_present(site, name) for name in REQUIRED_PACKAGE_DIRS)
 
 
 def python_component_ready() -> bool:
@@ -412,6 +491,7 @@ def nvidia_gpu_names() -> list[str]:
                 [exe, "-L"],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=8,
                 **_no_window(),
             )
@@ -600,21 +680,31 @@ def _download(
             done = 0
         total = size or done + int(response.headers.get("Content-Length") or 0)
         mode = "ab" if done else "wb"
+        meter = _SpeedMeter()
         with part.open(mode) as fh:
             while True:
                 if cancel and cancel.is_set():
                     raise RuntimeError("安装已取消")
-                chunk = response.read(1024 * 1024)
+                # 256 KB keeps the UI updating a couple of times per second even
+                # on a ~300 KB/s link, without measurable throughput cost.
+                chunk = response.read(256 * 1024)
                 if not chunk:
                     break
                 fh.write(chunk)
                 done += len(chunk)
                 if progress:
-                    progress(bytes=done, totalBytes=total, detail=label or dest.name)
-                elif sys.stderr.isatty():
+                    speed = meter.update(done)
+                    detail = f"{label or dest.name} · 已下载 {_size(done)} / {_size(total)}"
+                    if speed >= 16 * 1024:
+                        detail += f" · {_size(speed)}/s"
+                    progress(
+                        bytes=done,
+                        totalBytes=total,
+                        speed=speed,
+                        detail=detail,
+                    )
+                elif _tty(sys.stderr):
                     print(f"\r    {done // (1024 * 1024)} / {total // (1024 * 1024)} MB", end="", flush=True)
-    if progress and not sys.stderr.isatty():
-        pass
     if size and part.stat().st_size != size:
         raise RuntimeError(f"{label or dest.name}: 大小不匹配（{part.stat().st_size} != {size}）")
     if sha256:
@@ -639,10 +729,43 @@ def _dir_bytes(path: Path) -> int:
     return total
 
 
+def _size(value: int) -> str:
+    if value >= 1024**3:
+        return f"{value / 1024**3:.1f} GB"
+    if value >= 1024**2:
+        return f"{value / 1024**2:.0f} MB"
+    if value >= 1024:
+        return f"{value / 1024:.0f} KB"
+    return f"{max(0, value)} B"
+
+
+class _SpeedMeter:
+    """Rolling download speed in bytes/s over a short window.
+
+    A single-run delta (the previous approach) flipped between 0 and 60 MB/s
+    because directory scans do not land on evenly spaced samples; the window
+    smooths that out into a number that scrolls at a readable rate.
+    """
+
+    def __init__(self, window: float = 3.0) -> None:
+        self.window = window
+        self._samples: list[tuple[float, int]] = []
+
+    def update(self, value: int) -> int:
+        now = time.monotonic()
+        self._samples.append((now, value))
+        while len(self._samples) > 2 and now - self._samples[0][0] > self.window:
+            self._samples.pop(0)
+        if len(self._samples) < 2:
+            return 0
+        first_t, first_v = self._samples[0]
+        return max(0, int((value - first_v) / max(0.2, now - first_t)))
+
+
 def _watch_pip_bytes(
     stop: threading.Event,
     target: Path,
-    cache: Path,
+    pip_tmp: Path,
     base: int,
     estimate: int,
     span: tuple[float, float],
@@ -650,29 +773,58 @@ def _watch_pip_bytes(
     label: str,
     progress: Progress,
 ) -> None:
-    """Report rough byte progress while pip downloads into its cache.
+    """Report byte progress while pip downloads.
 
-    pip keeps the progress bar to itself when stdout is a pipe, so the UI used
-    to sit at a fixed 8% for the whole 2.1 GB torch download.  The HTTP cache
-    and the ``--target`` directory both grow during the install, which is good
-    enough for a "how far along" hint.
+    pip streams every wheel into a temporary file and only unpacks into
+    ``--target`` once all downloads are done, so neither ``--target`` nor the
+    HTTP cache moves during the download itself — with the old version the UI
+    sat at 8% / "0 MB" for the whole 2.1 GB torch fetch.  ``TEMP`` is pointed at
+    ``PIP_TMP``, so that directory is the one that actually grows.  It is also
+    cheap to scan; ``--target`` holds ~90k files and is re-measured on a timer.
     """
     lo, hi = span
-    while not stop.wait(1.5):
-        grown = max(0, _dir_bytes(target) + _dir_bytes(cache) - base)
-        frac = min(1.0, grown / estimate) if estimate else 0.0
-        if grown:
-            detail = f"{label} · 已写入 {grown // (1024**2)} MB"
-            if estimate:
-                detail += f" / 约 {estimate // (1024**2)} MB"
+    meter = _SpeedMeter()
+    high = 0
+    target_now = 0
+    next_target_scan = 0.0
+    while not stop.wait(0.5):
+        now = time.monotonic()
+        tmp_now = _dir_bytes(pip_tmp)
+        if now >= next_target_scan:
+            target_now = max(0, _dir_bytes(target) - base)
+            next_target_scan = now + (6.0 if tmp_now else 2.0)
+        current = max(target_now, tmp_now, high)
+        high = current
+        speed = meter.update(current)
+        # The byte total covers wheels *and* what pip unpacks into ``--target``,
+        # and unpacked torch is several times its wheel, so any pre-computed
+        # estimate is eventually exceeded.  Clamping hard made the bar freeze at
+        # the phase ceiling and the text read "342 MB / 约 178 MB"; instead let
+        # the bar creep asymptotically once the estimate is passed.
+        if not estimate:
+            frac = 0.0
+        elif current <= estimate:
+            frac = current / estimate
+        else:
+            frac = 0.94 + 0.04 * (1.0 - estimate / current)
+        frac = min(1.0, frac)
+        if current:
+            detail = f"{label} · 已写入 {_size(current)}"
+            if estimate and current <= estimate:
+                detail += f" / 约 {_size(estimate)}"
+            if speed >= 16 * 1024:
+                detail += f" · {_size(speed)}/s"
+            elif target_now > tmp_now:
+                detail += " · 正在解压安装"
         else:
             detail = f"{label} · 正在解析依赖…"
         progress(
             phase=phase,
             progress=round(lo + (hi - lo) * frac, 1),
             detail=detail,
-            bytes=grown,
+            bytes=current,
             totalBytes=estimate,
+            speed=speed,
         )
 
 
@@ -727,9 +879,14 @@ def _pip_install(
     env.setdefault("PIP_NO_INPUT", "1")
     env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
-    cache_dir = Path(env["PIP_CACHE_DIR"])
+    # Keep pip's download scratch dir inside XBASS_HOME: it is the only place
+    # that grows in real time, so the progress watcher can read it.
+    shutil.rmtree(PIP_TMP, ignore_errors=True)
+    PIP_TMP.mkdir(parents=True, exist_ok=True)
+    env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(PIP_TMP)
     _log("$ " + " ".join(cmd), log)
     _log(f"  index: {env['PIP_INDEX_URL']}", log)
+    _log(f"  tmp: {PIP_TMP}", log)
     stop = threading.Event()
     proc = subprocess.Popen(
         cmd,
@@ -744,13 +901,13 @@ def _pip_install(
     )
     assert proc.stdout is not None
     if progress and progress_span:
-        base = _dir_bytes(target) + _dir_bytes(cache_dir)
+        base = _dir_bytes(target)
         threading.Thread(
             target=_watch_pip_bytes,
             args=(
                 stop,
                 target,
-                cache_dir,
+                PIP_TMP,
                 base,
                 int(estimate_bytes or 0),
                 progress_span,
@@ -782,6 +939,7 @@ def _pip_install(
             except subprocess.TimeoutExpired:
                 proc.kill()
             stop.set()
+            shutil.rmtree(PIP_TMP, ignore_errors=True)
             raise RuntimeError("安装已取消")
         text = line.rstrip()
         if text:
@@ -791,6 +949,7 @@ def _pip_install(
             if progress:
                 progress(detail=text[-240:])
     stop.set()
+    shutil.rmtree(PIP_TMP, ignore_errors=True)
     if cancel and cancel.is_set():
         raise RuntimeError("安装已取消")
     code = proc.wait()
@@ -808,7 +967,7 @@ def _pip_install(
 def _pip_indexes() -> list[str]:
     primary = (os.environ.get("XBASS_PIP_INDEX") or "").strip() or DEFAULT_PIP_INDEX
     indexes = [primary]
-    for fallback in (DEFAULT_PIP_INDEX, FALLBACK_PIP_INDEX):
+    for fallback in PIP_INDEXES:
         if fallback not in indexes:
             indexes.append(fallback)
     return indexes
@@ -883,8 +1042,17 @@ def _install_python(
             phase="python",
             progress=8,
             detail=f"安装 PyTorch 与音频依赖（{profile}）",
+            bytes=0,
+            totalBytes=0,
+            speed=0,
         )
-    attempts = [(index, link) for link in (links or [None]) for index in _pip_indexes()]
+    # Mirror x index cartesian product, capped so a dead pair cannot burn the
+    # whole first-run budget: CUDA has two wheel indexes, plain PyPI one.
+    attempts = [
+        (index, link)
+        for link in (links or [None])
+        for index in _pip_indexes()[: (4 if links else 3)]
+    ]
     last_error: Exception | None = None
     for attempt, (index, link) in enumerate(attempts, start=1):
         try:
@@ -964,6 +1132,9 @@ def _install_models(progress: Progress, cancel: threading.Event, log: Log) -> No
                     phase="models",
                     progress=48 + round(base * 40 / total, 1),
                     detail=f"下载模型 {repo['repo']}/{file['path']}",
+                    bytes=base,
+                    totalBytes=total,
+                    speed=0,
                 )
             _download(
                 url,
@@ -974,9 +1145,18 @@ def _install_models(progress: Progress, cancel: threading.Event, log: Log) -> No
                 progress=lambda **kw: progress(
                     phase="models",
                     progress=48 + round((base + kw.get("bytes", 0)) * 40 / total, 1),
-                    detail=f"下载模型 {repo['repo']}/{file['path']}",
+                    detail=(
+                        f"下载模型 {repo['repo']}/{file['path']} · "
+                        f"{_size(base + kw.get('bytes', 0))} / {_size(total)}"
+                        + (
+                            f" · {_size(kw['speed'])}/s"
+                            if kw.get("speed", 0) >= 16 * 1024
+                            else ""
+                        )
+                    ),
                     bytes=base + kw.get("bytes", 0),
                     totalBytes=total,
+                    speed=kw.get("speed", 0),
                 )
                 if progress
                 else None,
@@ -984,9 +1164,7 @@ def _install_models(progress: Progress, cancel: threading.Event, log: Log) -> No
             )
             base += file["size"]
         (MODELS / "hub" / repo["name"] / "refs").mkdir(parents=True, exist_ok=True)
-        (MODELS / "hub" / repo["name"] / "refs" / "main").write_text(
-            repo["revision"] + "\n", "utf-8"
-        )
+        _write_ref(repo, MODELS)
     (MODELS / "CACHEDIR.TAG").write_text(
         "Signature: 8a477f597d28d172789f06886806bc55\n"
         "# This file is a cache directory tag created by XBass.\n",
@@ -1018,7 +1196,14 @@ def _install_node(progress: Progress, cancel: threading.Event, log: Log) -> None
     archive = CACHE / spec["name"]
     if not dest.is_file():
         if progress:
-            progress(phase="tools", progress=90, detail="下载 GP 导出组件 (Node)")
+            progress(
+                phase="tools",
+                progress=90,
+                detail="下载 GP 导出组件 (Node)",
+                bytes=0,
+                totalBytes=0,
+                speed=0,
+            )
         _download(
             spec["url"],
             archive,
@@ -1041,7 +1226,14 @@ def _install_ffmpeg(progress: Progress, cancel: threading.Event, log: Log) -> No
         _log(f"ffmpeg already present: {dest}", log)
         return
     if progress:
-        progress(phase="tools", progress=93, detail="下载音频解码器 (ffmpeg)")
+        progress(
+            phase="tools",
+            progress=93,
+            detail="下载音频解码器 (ffmpeg)",
+            bytes=0,
+            totalBytes=0,
+            speed=0,
+        )
     tmp = CACHE / "ffmpeg-pkg"
     last_error: Exception | None = None
     for index in _pip_indexes():

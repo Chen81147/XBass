@@ -162,6 +162,7 @@ def _resolve_device() -> str:
                 [str(python), str(probe)],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=30,
                 creationflags=(
                     getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1001,6 +1002,7 @@ def _run_stream(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1,
         **_no_window(),
     )
@@ -1747,6 +1749,7 @@ SETUP_STATE: dict[str, Any] = {
     "finishedAt": None,
     "bytes": 0,
     "totalBytes": 0,
+    "speed": 0,
 }
 _SETUP_LOCK = threading.Lock()
 _SETUP_CANCEL = threading.Event()
@@ -1831,6 +1834,9 @@ def setup_start(profile: str | None = Query(None)) -> dict[str, Any]:
             profile=profile,
             startedAt=_now(),
             finishedAt=None,
+            bytes=0,
+            totalBytes=0,
+            speed=0,
         )
     _SETUP_CANCEL.clear()
     _SETUP_LOG.parent.mkdir(parents=True, exist_ok=True)

@@ -135,8 +135,32 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
   后端也会拒绝 `profile=cuda` 的请求。
 - **pip `--target` 会强制 `ignore_installed=True`**，即完全无视目标目录里已装的包。
   因此 torch 和其余依赖必须一次装完，分两次会把 CUDA wheel 换成索引里的 CPU wheel。
-- pip 阶段按 pip 缓存/目标目录增长上报进度，失败会带最后 25 行输出，并按
-  阿里云 PyPI → pypi.org（CUDA wheel 再用官方 `download.pytorch.org`）换源重试。
+- **依赖就绪判断必须用 `_module_present()`，不能只看 `is_dir()`**：`lameenc` 在 Windows
+  装成 `lameenc.cp311-win_amd64.pyd`、`soundfile` 装成 `soundfile.py`（macOS 同理是
+  `.so`）。只看目录会让一次完全成功的安装在校验环节报「组件校验失败：推理引擎与音频依赖」——
+  日志里 pip、import check、node、ffmpeg 全部成功，最后一步却失败，就是这个问题。
+- **HF 缓存的 `refs/main` 必须用 `write_bytes(revision)`，不能 `write_text(revision + "\n")`**：
+  `hf_hub_download` 把该文件内容原样当 commit hash，文本模式在 Windows 会把 `\n` 变成
+  CRLF，拼出的快照路径带 `\r\n`，本地缓存永远命中不了；worker 又设了 `HF_HUB_OFFLINE=1`，
+  于是每次任务都在转录阶段抛 `LocalEntryNotFoundError`（分轨已经成功，看起来很莫名其妙）。
+  `model_ready()` 里带一步 `_repair_refs()`，老安装不用重装即可自愈。
+- **`pythonw.exe` 下 `sys.stdout` / `sys.stderr` 是 `None`**：`XBass.cmd` 用 `start` 启动
+  `launch_app.py`，任何 `.isatty()` 调用都会抛 `AttributeError` 把启动器静默打死
+  （没有控制台、没有日志、窗口也不出现）。用 `_tty()` / `getattr(sys, "stdout", None)`
+  判断，并把关键信息用 `_say()` 同时写进 `logs/app.log`。
+- **`subprocess(..., text=True)` 在 `PYTHONUTF8=1` 下按 UTF-8 解码**，而 `taskkill`、
+  `nvidia-smi` 这类系统程序输出是 GBK（`--stop` 会打印 `UnicodeDecodeError` 但还能停）。
+  统一加 `errors="replace"`；worker 输出流的 Popen 同样加，避免一个坏字节打断整个任务日志。
+- 首次解压后立刻双击启动是「冷启动」：Windows Defender 要实时扫描 `runtime/` 的
+  4800+ 个文件，实测后端就绪要 90 秒以上（第二次 2–5 秒）。`launch_app.START_TIMEOUT`
+  是 240 秒，别按 mac 上的体感再调小。
+- pip 阶段把 `TEMP` 指到 `XBASS_HOME/cache/pip-tmp`，按该目录增长上报已下载字节和
+  速率（pip 先下到临时文件，`--target` 和 HTTP 缓存都要等全部下载完才动，
+  只看它们会让界面长时间停在 8%）。失败会带最后 25 行输出，并按
+  中科大 → 清华 → 华为 → 腾讯 → 阿里云 → pypi.org 换源重试
+  （CUDA wheel 的 find-links 用官方 `download.pytorch.org`，其次阿里云）。
+  同一个 wheel 在 2026-12 实测：阿里云约 120 KB/s，中科大/清华/华为/腾讯 12–30 MB/s，
+  所以默认源不是阿里云。
 - 安装后校验会记录 `torch.__version__` / `torch.cuda.is_available()`；
   CUDA 版装了却不可用时日志告警并把 profile 降级为 cpu。
 - 旧版本已经放在用户目录的模型缓存会被识别并复用。
