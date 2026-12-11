@@ -541,6 +541,19 @@ set "PYTHONUTF8=1"
 pause
 """
 
+# Windows cannot overwrite a running python.exe/pythonw.exe, so an in-place
+# upgrade fails with "process already exists" unless the backend is stopped
+# first.  This is the documented, one-double-click way to do that.
+WIN_STOP = """@echo off
+setlocal
+set "ROOT=%~dp0"
+if "%XBASS_HOME%"=="" set "XBASS_HOME=%LOCALAPPDATA%\\XBass"
+set "PATH=%ROOT%bin;%PATH%"
+set "PYTHONUTF8=1"
+"%ROOT%runtime\\python.exe" "%ROOT%scripts\\launch_app.py" --stop --force
+pause
+"""
+
 README_WIN = """XBass 使用说明
 ================
 
@@ -552,9 +565,11 @@ README_WIN = """XBass 使用说明
    · 安装期间保持联网，完成后即可离线使用。
 4. 如果 Windows 提示“已保护你的电脑”，点“更多信息 → 仍要运行”。
 5. 作品和日志在 %LOCALAPPDATA%\\XBass，重新解压或升级不会删除。
-6. 关闭窗口不会结束后台服务；下次双击会复用。需要彻底退出时，
-   在任务管理器结束 pythonw.exe，或运行：
-   runtime\\python.exe scripts\\launch_app.py --stop
+6. 关闭窗口不会结束后台服务；需要彻底退出时双击 XBass-stop.cmd。
+7. 升级：先双击 XBass-stop.cmd 停止后台服务，再把新版本解压覆盖到同一目录。
+   正在运行的 python.exe 无法被覆盖，直接覆盖会报“进程已存在 / 文件被占用”。
+   从 0.2.0 或更早版本升级时旧目录还没有 XBass-stop.cmd，
+   请先在任务管理器结束 pythonw.exe / python.exe，再覆盖解压。
 
 如果双击没有反应，运行 XBass-debug.cmd，把窗口里的错误发给我们。
 """
@@ -569,9 +584,16 @@ README_MAC = """XBass 使用说明
 4. 首次启动需要在网页里安装运行组件（约下载 550MB），
    安装期间保持联网，完成后即可离线使用。
 5. 作品和日志在 ~/Library/Application Support/XBass，卸载不会删除。
-6. 关闭窗口不会结束后台服务；再次打开会复用。需要彻底退出时运行：
-   /Applications/XBass.app/Contents/Resources/runtime/bin/python3 \\
-     /Applications/XBass.app/Contents/Resources/scripts/launch_app.py --stop
+6. 关闭窗口不会结束后台服务；需要彻底退出时运行：
+
+   "/Applications/XBass.app/Contents/MacOS/XBass" --stop --force
+
+   如果仍然提示服务在运行（例如手动启动过），用：
+
+   lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
+
+7. 升级：把新版本拖进 Applications 覆盖即可；新版首次打开会自动重启旧后台，
+   让新代码生效。
 """
 
 
@@ -932,6 +954,7 @@ def build(target: str, formats: list[str], build_version: str, variant: str = "s
     else:
         (payload / "XBass.cmd").write_text(WIN_LAUNCHER, encoding="utf-8")
         (payload / "XBass-debug.cmd").write_text(WIN_DEBUG, encoding="utf-8")
+        (payload / "XBass-stop.cmd").write_text(WIN_STOP, encoding="utf-8")
         (payload / "使用说明.txt").write_text(README_WIN, encoding="utf-8")
         verify_windows_payload(payload, variant)
         if "zip" in formats:

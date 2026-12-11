@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import * as alphaTab from "@coderline/alphatab";
+import { jsPDF } from "jspdf";
 import StemMixer, { STEM_COLORS, type StemMixerHandle } from "./StemMixer";
 
-type JobStatus = "queued" | "running" | "done" | "error" | "interrupted";
+type JobStatus = "queued" | "running" | "done" | "error" | "interrupted" | "cancelled";
 type StageStatus = "pending" | "running" | "success" | "failed" | "aborted" | "skipped" | "warn";
 
 type StageInfo = {
@@ -475,9 +476,10 @@ const STATUS_LABEL: Record<JobStatus, string> = {
   done: "完成",
   error: "失败",
   interrupted: "已中断",
+  cancelled: "已取消",
 };
 
-const TERMINAL = new Set<JobStatus>(["done", "error", "interrupted"]);
+const TERMINAL = new Set<JobStatus>(["done", "error", "interrupted", "cancelled"]);
 
 const PIPELINE: { key: string; label: string }[] = [
   { key: "separate", label: "分轨" },
@@ -533,7 +535,11 @@ function deriveStages(job: Job | null): StageInfo[] {
       stageStatus = "success";
     } else if (status !== "queued" && key === current) {
       stageStatus =
-        status === "error" ? "failed" : status === "interrupted" ? "aborted" : "running";
+        status === "error"
+          ? "failed"
+          : status === "interrupted" || status === "cancelled"
+            ? "aborted"
+            : "running";
     } else if (progress >= hi) {
       stageStatus = "success";
     }
@@ -631,6 +637,21 @@ function fmtBytes(value?: number): string {
 function fmtMemory(value?: number | null): string {
   if (value == null || !Number.isFinite(value)) return "";
   return value >= 1024 ? `${(value / 1024).toFixed(1)} GB` : `${Math.round(value)} MB`;
+}
+
+// Export files carry the uploaded track's name plus an "xbass" marker so they
+// stay recognisable next to the source audio.
+function exportBaseName(job: Job | null, jobId: string | null): string {
+  const upload = (job?.audioName || "").trim();
+  if (upload) {
+    const base = upload
+      .replace(/^.*[\\/]/, "")
+      .replace(/\.[^./\\]+$/, "")
+      .trim();
+    if (base) return base;
+  }
+  const title = (job?.title || "").trim();
+  return title || jobId || "score";
 }
 
 // alphaTab only opens the browser print dialog. To hand the user a real file we
@@ -777,7 +798,6 @@ async function renderScorePdf(api: any): Promise<Blob> {
       }
     }
 
-    const { jsPDF } = await import("jspdf");
     const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
     pageImages.forEach((image, index) => {
       if (index > 0) pdf.addPage();
@@ -856,6 +876,7 @@ export default function App() {
   );
   const [exportOpen, setExportOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [pendingKey, setPendingKey] = useState("auto");
@@ -1727,6 +1748,24 @@ export default function App() {
     if (next && jobId) void loadLog(jobId);
   };
 
+  const cancelJob = useCallback(async () => {
+    const id = jobIdRef.current || localStorage.getItem(LAST_JOB_KEY);
+    if (!id) return;
+    setCancelling(true);
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(id)}/cancel`, {
+        method: "POST",
+      });
+      if (!res.ok && res.status !== 409) {
+        setError(`取消失败：${res.status} ${await res.text()}`);
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCancelling(false);
+    }
+  }, []);
+
   const applyEdit = () => {
     const note = selectedRef.current;
     const api = apiRef.current;
@@ -2009,7 +2048,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `xbass-${jobId ?? "score"}.gp`;
+    a.download = `${exportBaseName(job, jobId)}xbass.gp`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -2024,7 +2063,7 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `xbass-${jobId ?? "score"}.pdf`;
+      a.download = `${exportBaseName(job, jobId)}xbass.pdf`;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
@@ -2032,7 +2071,7 @@ export default function App() {
     } finally {
       setPdfBusy(false);
     }
-  }, [jobId, pdfBusy]);
+  }, [job, jobId, pdfBusy]);
 
   const maxString = selected?.beat?.voice?.bar?.staff?.tuning?.length ?? 4;
   const barNumber = selected ? selected.beat.voice.bar.index + 1 : null;
@@ -2063,7 +2102,10 @@ export default function App() {
           ? job.stageLabel
           : (job?.message ?? (job ? STATUS_LABEL[job.status] : ""));
   const statusSub =
-    job?.status === "done" || job?.status === "error" || job?.status === "interrupted"
+    job?.status === "done" ||
+    job?.status === "error" ||
+    job?.status === "interrupted" ||
+    job?.status === "cancelled"
       ? ""
       : (job?.detail ?? (job?.message && job.message !== statusMain ? job.message : ""));
   const playbackProgress =
@@ -2593,6 +2635,18 @@ export default function App() {
                         任务日志
                       </button>
                     )}
+                    {busy &&
+                      jobId &&
+                      (job?.status === "running" || job?.status === "queued") && (
+                        <button
+                          className="log-toggle cancel-job"
+                          type="button"
+                          onClick={() => void cancelJob()}
+                          disabled={cancelling}
+                        >
+                          {cancelling ? "取消中…" : "取消任务"}
+                        </button>
+                      )}
                   </div>
                 </div>
 

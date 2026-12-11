@@ -129,7 +129,7 @@ Playwright 脚本需要前后端都已启动：
 ```bash
 cd app/web
 node scripts/e2e.mjs
-E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
+E2E_PROJECT=<项目文件夹名> node scripts/editor-e2e.mjs
 ```
 
 - `e2e.mjs` 默认上传 `data/input/norwegian-wood-30s.wav`，可用 `E2E_AUDIO` 覆盖。
@@ -168,18 +168,47 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
 - `stems/bass.wav`、`stems/{drums,vocals,other}.mp3`、`stems/original.<ext>`、`stems/separation.json`
 - `tempo.json`
 - `bass.mid`
+- `bass.stats.json`（`midi_to_alphatex.py --stats-json` 的音符/小节/音域/丢音统计）
 - `bass.alphatex`
 - `bass.gp`
 - `bass.edited.gp`（浏览器编辑后回存）
 
-`jobId` 固定是 8 位小写十六进制。服务重启会把运行中的任务标记为
-`interrupted`，旧任务不能续跑，只能重新上传。
+`jobId` 现在就是项目文件夹名，取自上传文件名（保留扩展名，最长前 40 个字符；
+重名时追加 ` (2)` 等后缀）。旧的 8 位十六进制项目仍可读取。服务重启会把运行中的
+任务标记为 `interrupted`，旧任务不能续跑，只能重新上传。
 
 分轨失败而 `XBASS_SEPARATE_FALLBACK=1` 时，任务继续用整首混音转录，`job.json`
 写 `separationFailed`，流程栏的「分轨」节点显示琥珀色的“已回退整首混音”。
 
 同一时间只允许一个 Dettato 任务（后端有 semaphore）。分轨和转录串行，整首歌
 在 M2 / 16GB 上的经验值：7 分钟歌 `htdemucs` 约 3 分 20 秒、峰值 3.2 GB。
+
+## 外部客户端 / MCP
+
+同级仓库 `../xbass-mcp` 是独立的 TypeScript MCP 服务，通过 HTTP 调本后端，
+不复制流水线。它只接收本地文件，不负责下载歌曲。
+
+后端为它提供的契约（改这些会破坏 MCP，`API_VERSION` 在 `main.py` 顶部）：
+
+- `GET /api/health`：`version`、`apiVersion`、`root`、`home`、`device`、
+  `setupReady`、`maxUploadMB`。MCP 用 `service == "xbass"` 验证端口。
+- `POST /api/transcribe` / `/api/transcribe/bass`：除 `file`、`key`、`separate`
+  外，支持可选 `title` / `artist` / `source_url` 表单字段。给了 `title` 时项目
+  文件夹名用 `歌手 - 歌名`，否则仍用上传文件名。
+- `POST /api/jobs/{id}/cancel`：取消排队中或运行中的任务。运行中的 worker 先
+  SIGTERM，8 秒后 SIGKILL；排队中的任务立即置 `cancelled`，拿到 semaphore 后
+  不再启动任何模型。终态新增 `cancelled`，`stageHistory` 标记为 `aborted`。
+- `job.result` 增加质量字段（来自 `bass.stats.json`）：`notes`、`bars`、
+  `droppedNotes`、`pitchLow/pitchHigh`、`pitchLowName/pitchHighName`、
+  `transposeSemitones`、`sourceKey`、`keyMode`。MCP 用它们判断空谱/半首谱。
+- 任务状态机最终态：`done` / `error` / `interrupted` / `cancelled`。
+
+上传相关：
+
+- 单文件上限 100 MB（`XBASS_MAX_UPLOAD_MB`，默认 100），超限返回 413。
+- 上传白名单在 `AUDIO_MEDIA_TYPES`，包含 `webm/opus/oga/mka/mkv/wav/mp3/flac...`。
+  `_TRANSCODE_SUFFIXES` 里的容器会先经 ffmpeg 转成 `analysis.wav`。yt-dlp 默认
+  下载的 webm/opus 因此可直接用，不必强制转 wav。
 
 ## 非显而易见的约束
 
@@ -206,7 +235,9 @@ E2E_PROJECT=<8位jobId> node scripts/editor-e2e.mjs
 - Windows 包只在 macOS 上交叉构建、做过结构检查，**没有真机运行验证**；
   发布前必须在干净 Windows 10/11 x64 上跑完整流程。
 - m4a/aac 等格式 libsndfile 读不了：后端会先用 ffmpeg 转 `analysis.wav` 再分轨/测速，
-  原始上传保留为 `stems/original.*` 试听；任务结束会删掉 `analysis.wav`。
+  原始上传保留为 `stems/original.*` 试听；任务结束会删掉 `analysis.wav`。ffmpeg 优先用
+  `XBASS_FFMPEG` / 组件目录里的二进制，只有都缺失时才查系统 PATH，所以打包版不依赖全局
+  ffmpeg；webm/opus（yt-dlp 默认）也走同一条转码路径。
 - 后端启动时如果 `app/web/dist/index.html` 存在，会在所有 API 路由之后挂载 `/`
   托管静态文件，并对无扩展名路径回退 `index.html`（`_SPAStaticFiles`）；
   `/api/*` 和带扩展名的缺失文件仍返回 404。开发模式仍然用 Vite `:5173` + `/api` 代理，

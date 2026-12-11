@@ -27,7 +27,6 @@ import sys
 import threading
 import time
 import traceback
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -46,12 +45,38 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-app = FastAPI(title="XBass API", version="0.2.0")
-
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+
+
+def _read_version() -> str:
+    """One version string for the FastAPI app and ``/api/health``.
+
+    Packaged builds ship a ``VERSION`` file next to ``app/``; source checkouts
+    fall back to ``app/web/package.json`` so the two never drift.
+    """
+    marker = ROOT / "VERSION"
+    try:
+        if marker.is_file():
+            text = marker.read_text("utf-8").strip()
+            if text:
+                return text
+    except OSError:
+        pass
+    try:
+        data = json.loads((ROOT / "app" / "web" / "package.json").read_text("utf-8"))
+        return str(data.get("version") or "0.0.0")
+    except Exception:  # noqa: BLE001 - a version string is never fatal
+        return "0.0.0"
+
+
+APP_VERSION = _read_version()
+# External-client contract version (MCP): independent from the app version.
+API_VERSION = "1.1"
+
+app = FastAPI(title="XBass API", version=APP_VERSION)
 
 
 def _load_dotenv(path: Path) -> None:
@@ -267,6 +292,13 @@ def _default_max_worker_mb() -> int:
 
 
 MAX_WORKER_MB = int(os.environ.get("XBASS_MAX_WORKER_MB") or _default_max_worker_mb())
+# Hard cap for one upload.  Agents may hand us lossless rips; 100 MB covers a
+# 10-minute 24-bit/96 kHz WAV and still keeps a stuck upload from filling disk.
+MAX_UPLOAD_MB = int(os.environ.get("XBASS_MAX_UPLOAD_MB") or 100)
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+# Project folder / job id length.  Long enough for "歌手 - 歌名 (Live)", short
+# enough to keep the project list tidy.
+PROJECT_SLUG_MAX = 40
 
 for p in (DATA_INPUT, DATA_OUTPUT, PROJECTS, LOGS):
     p.mkdir(parents=True, exist_ok=True)
@@ -319,13 +351,63 @@ logging.getLogger("uvicorn.access").addFilter(_DropPollingAccessLog())
 
 # --------------------------------------------------------------------------- job state
 
-JOB_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+# Project folders are named after the uploaded file so users can recognise
+# them in data/output/projects.  Legacy 8-hex job ids still satisfy this
+# pattern, so old projects keep working after the change.
+JOB_ID_RE = re.compile(r'^[^\x00-\x1f/\\<>:"|?*#%]{1,120}$')
+
+
+def _valid_job_id(job_id: str) -> bool:
+    return bool(job_id) and job_id not in {".", ".."} and bool(JOB_ID_RE.fullmatch(job_id))
+
+
+class JobCancelled(Exception):
+    """Raised inside ``run_job`` when the user asks to stop a job."""
+
+
+def _cancel_event(job_id: str) -> threading.Event:
+    with ACTIVE_LOCK:
+        return CANCEL_EVENTS.setdefault(job_id, threading.Event())
+
+
+def _raise_if_cancelled(job_id: str) -> None:
+    with ACTIVE_LOCK:
+        event = CANCEL_EVENTS.get(job_id)
+    if event is not None and event.is_set():
+        raise JobCancelled(job_id)
+
+
+def _stop_active_proc(job_id: str) -> None:
+    """Terminate the worker currently running for ``job_id`` (if any)."""
+    with ACTIVE_LOCK:
+        proc = ACTIVE_PROCS.get(job_id)
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except Exception:  # noqa: BLE001 - already gone
+        return
+
+    def _wait_then_kill() -> None:
+        try:
+            proc.wait(timeout=8)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=_wait_then_kill, daemon=True).start()
 
 JOBS: dict[str, dict[str, Any]] = {}
 LOCK = threading.RLock()
 JOB_SEMAPHORE = threading.Semaphore(1)  # one Dettato at a time: models are memory-hungry
 ACTIVE_PROCS: dict[str, subprocess.Popen[str]] = {}
 ACTIVE_LOCK = threading.Lock()
+# One cooperative cancel flag per job.  A running worker is killed; a queued
+# job notices the flag as soon as it gets the semaphore slot and exits without
+# loading any model.
+CANCEL_EVENTS: dict[str, threading.Event] = {}
 SHUTTING_DOWN = threading.Event()
 _TERMINATING = threading.Event()
 _PREV_SIGNAL_HANDLERS: dict[int, Any] = {}
@@ -345,6 +427,7 @@ STAGE_LABELS = {
     "done": "完成",
     "error": "失败",
     "interrupted": "已中断",
+    "cancelled": "已取消",
 }
 
 # The stable pipeline shown in the UI. Internal worker stages are folded into
@@ -371,7 +454,7 @@ STAGE_GROUPS: dict[str, str] = {
     "gp7": "export",
 }
 
-TERMINAL_STAGES = {"done", "error", "interrupted"}
+TERMINAL_STAGES = {"done", "error", "interrupted", "cancelled"}
 
 # Overall progress range for each worker stage. "transcribe" covers the whole
 # stem separation plus the Dettato pass, including repair/group/drums, and may
@@ -392,6 +475,7 @@ STAGE_RANGES: dict[str, tuple[float, float]] = {
     "done": (100.0, 100.0),
     "error": (100.0, 100.0),
     "interrupted": (100.0, 100.0),
+    "cancelled": (100.0, 100.0),
 }
 
 
@@ -439,18 +523,22 @@ def _set(job_id: str, **kwargs: Any) -> dict[str, Any]:
             if stage != previous:
                 previous_key = STAGE_GROUPS.get(previous)
                 next_key = STAGE_GROUPS.get(stage)
-                if previous_key and previous_key != next_key:
-                    _close_history_entry(history, previous_key, "success", now)
-
                 if stage in TERMINAL_STAGES:
+                    # Terminal stages close every open node with the matching
+                    # outcome; do not mark the previous group as success first
+                    # (that would hide a cancelled/interrupted transcription).
                     status = {
                         "done": "success",
                         "error": "failed",
                         "interrupted": "aborted",
+                        "cancelled": "aborted",
                     }[stage]
                     for key in history:
                         _close_history_entry(history, key, status, now)
-                elif next_key:
+                elif previous_key and previous_key != next_key:
+                    _close_history_entry(history, previous_key, "success", now)
+
+                if stage not in TERMINAL_STAGES and next_key:
                     entry = history.setdefault(next_key, {"startedAt": now})
                     if entry.get("status") not in ("success", "failed", "aborted", "skipped"):
                         entry["status"] = "running"
@@ -591,7 +679,7 @@ def _derive_stage_status(key: str, job: dict[str, Any]) -> str:
     if key == current:
         if status == "error":
             return "failed"
-        if status == "interrupted":
+        if status in ("interrupted", "cancelled"):
             return "aborted"
         return "running"
     if progress >= hi:
@@ -787,7 +875,7 @@ def _recover_jobs() -> None:
     """Reload persisted jobs and turn interrupted runs into a visible state."""
     for path in sorted(PROJECTS.glob("*/job.json")):
         job_id = path.parent.name
-        if not JOB_ID_RE.fullmatch(job_id):
+        if not _valid_job_id(job_id):
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -993,6 +1081,7 @@ def _run_stream(
     env: dict[str, str] | None = None,
 ) -> None:
     """Run a child process, stream its output into the job log, and track progress."""
+    _raise_if_cancelled(job_id)
     env = dict(env or _worker_env())
     jlog.write("$ " + " ".join(cmd))
     proc = subprocess.Popen(
@@ -1083,6 +1172,7 @@ def _run_stream(
 
     if timed_out.is_set():
         raise RuntimeError(f"处理超时（{timeout}s）")
+    _raise_if_cancelled(job_id)
     if returncode != 0:
         with LOCK:
             worker_error = JOBS.get(job_id, {}).get("workerError")
@@ -1107,8 +1197,19 @@ AUDIO_MEDIA_TYPES = {
     ".wav": "audio/wav",
     ".flac": "audio/flac",
     ".m4a": "audio/mp4",
+    ".m4b": "audio/mp4",
+    ".mp4": "audio/mp4",
     ".aac": "audio/aac",
     ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".webm": "audio/webm",
+    ".mka": "audio/x-matroska",
+    ".mkv": "audio/x-matroska",
+    ".wma": "audio/x-ms-wma",
+    ".amr": "audio/amr",
+    ".ape": "audio/x-ape",
+    ".wv": "audio/x-wavpack",
     ".aiff": "audio/aiff",
     ".aif": "audio/aiff",
 }
@@ -1192,17 +1293,37 @@ def _link_source_audio(audio: Path, stems_dir: Path) -> None:
 # libsndfile (used by Demucs and Beat This!) cannot decode these containers.
 # Phone recordings are usually m4a/aac, so transcode them once up front and use
 # the WAV for analysis while the original stays available for stem preview.
-_TRANSCODE_SUFFIXES = {".m4a", ".m4b", ".mp4", ".aac", ".wma", ".amr", ".ape", ".wv"}
+_TRANSCODE_SUFFIXES = {
+    ".m4a",
+    ".m4b",
+    ".mp4",
+    ".aac",
+    ".wma",
+    ".amr",
+    ".ape",
+    ".wv",
+    # yt-dlp's default audio pick is webm/opus, and agents download songs with
+    # it.  libsndfile cannot read these containers either, so transcode them.
+    ".webm",
+    ".opus",
+    ".oga",
+    ".mka",
+    ".mkv",
+}
 
 
 def _prepare_analysis_audio(audio: Path, project: Path, jlog) -> Path:
     """Return a libsndfile-readable file for separation and tempo detection."""
     if audio.suffix.lower() not in _TRANSCODE_SUFFIXES:
         return audio
-    ffmpeg = shutil.which("ffmpeg")
+    # FFMPEG already covers XBASS_FFMPEG and the component-managed binary in
+    # XBASS_HOME/bin, which is where packaged builds put it.  shutil.which()
+    # alone only sees the system PATH, so webm/opus uploads failed with
+    # "format not recognised" on machines without a global ffmpeg.
+    ffmpeg = FFMPEG or shutil.which("ffmpeg")
     if not ffmpeg:
         jlog.write(
-            f"audio: {audio.name} needs ffmpeg to decode; ffmpeg not on PATH",
+            f"audio: {audio.name} needs ffmpeg to decode; install it or set XBASS_FFMPEG",
             "WARNING",
         )
         return audio
@@ -1269,6 +1390,8 @@ def run_job(
     key: str | None = None,
     separate: bool | None = None,
     input_mode: str = "auto",
+    artist: str | None = None,
+    source_url: str | None = None,
 ) -> None:
     project = _project_dir(job_id)
     project.mkdir(parents=True, exist_ok=True)
@@ -1279,7 +1402,12 @@ def run_job(
         SEPARATE_DEFAULT if separate is None else bool(separate)
     )
     model = "uploaded" if uploaded_bass else SEPARATE_MODEL_DEFAULT
+    artist = (artist or "").strip() or None
+    source_url = (source_url or "").strip() or None
     try:
+        # A cancel can land between the upload response and this background
+        # task starting; do not clear the flag or that request would be lost.
+        _raise_if_cancelled(job_id)
         jlog.write(f"queued: {audio.name} ({audio.stat().st_size} bytes)")
         if uploaded_bass:
             jlog.write("input: uploaded bass stem; Demucs will be skipped")
@@ -1292,9 +1420,14 @@ def run_job(
             message="排队中（同一时间只处理一个任务）",
             startedAt=started,
             inputMode="stems" if uploaded_bass else "auto",
+            artist=artist,
+            sourceUrl=source_url,
         )
 
         with JOB_SEMAPHORE:
+            # A cancel request that arrived while this job was queued must win
+            # over starting the heavy workers.
+            _raise_if_cancelled(job_id)
             if SHUTTING_DOWN.is_set():
                 jlog.write("interrupted before start (server shutting down)", "WARNING")
                 _set(
@@ -1425,6 +1558,8 @@ def run_job(
                         "stems: "
                         + ", ".join(f"{s['name']}={s['bytes'] // 1024}KB" for s in stems)
                     )
+                except JobCancelled:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - fallback is intentional
                     message = f"{type(exc).__name__}: {exc}"
                     if not SEPARATE_FALLBACK:
@@ -1446,6 +1581,7 @@ def run_job(
                         detail="已回退整首混音",
                     )
 
+            _raise_if_cancelled(job_id)
             jlog.write(
                 "stage: 转录（Dettato，长音频自动分段，"
                 + ("仅贝斯轨" if bass_only else "整首混音")
@@ -1477,6 +1613,7 @@ def run_job(
             mids = sorted(out_dir.glob("*.mid"))
             if not mids:
                 raise RuntimeError(f"没有生成 MIDI：{out_dir}")
+            _raise_if_cancelled(job_id)
             midi = mids[0]
             shutil.copyfile(midi, project / "bass.mid")
             jlog.write(f"MIDI: {midi} -> {project / 'bass.mid'}")
@@ -1521,6 +1658,8 @@ def run_job(
                     detail=f"检测到 {bpm:.2f} BPM",
                 )
                 jlog.write(f"tempo: {bpm:.2f} BPM ({tempo.get('beatCount')} beats)")
+            except JobCancelled:
+                raise
             except Exception as exc:  # noqa: BLE001 - tempo is best-effort
                 jlog.write(f"tempo detection failed: {exc!r}; using MIDI tempo", "WARNING")
                 _set(
@@ -1544,6 +1683,8 @@ def run_job(
             )
             jlog.write("stage: MIDI → alphaTex（贝斯指法）")
             tex = project / "bass.alphatex"
+            stats_file = project / "bass.stats.json"
+            stats_file.unlink(missing_ok=True)
             tex_cmd = [
                 str(PYTHON),
                 str(ROOT / "scripts" / "midi_to_alphatex.py"),
@@ -1554,6 +1695,10 @@ def run_job(
                 "electric bass",
                 "--title",
                 title,
+                "--artist",
+                artist or "Unknown",
+                "--stats-json",
+                str(stats_file),
             ]
             if bpm:
                 tex_cmd += ["--bpm", f"{bpm:.4f}"]
@@ -1564,6 +1709,26 @@ def run_job(
             if key:
                 tex_cmd += ["--key", key]
             _run_stream(job_id, tex_cmd, cwd=ROOT, jlog=jlog)
+
+            # Machine-readable conversion summary: note/bar counts and how many
+            # notes were dropped by transposition.  Agents use this to tell a
+            # real transcription from an empty or half-broken one.
+            stats: dict[str, Any] = {}
+            try:
+                stats = json.loads(stats_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                stats = {}
+            if stats:
+                jlog.write(
+                    "stats: "
+                    + json.dumps(
+                        {
+                            k: stats.get(k)
+                            for k in ("notes", "bars", "droppedNotes", "key", "bpm")
+                        },
+                        ensure_ascii=False,
+                    )
+                )
 
             # The key is decided inside the converter (the requested one, or
             # the detected original when the UI left it on "auto"). Read it
@@ -1609,6 +1774,7 @@ def run_job(
                 jlog=jlog,
             )
 
+            _raise_if_cancelled(job_id)
             elapsed = round(_now() - started, 1)
             _set(
                 job_id,
@@ -1626,14 +1792,43 @@ def run_job(
                 eta=0,
                 result={
                     "title": title,
+                    "artist": artist,
                     "gp": f"/api/projects/{job_id}/gp",
                     "alphatex": f"/api/projects/{job_id}/alphatex",
                     "midi": f"/api/projects/{job_id}/midi",
-                    "bpm": round(bpm, 2) if bpm else None,
-                    "key": score_key,
+                    "bpm": round(bpm, 2) if bpm else stats.get("bpm"),
+                    "key": score_key or stats.get("key"),
+                    "notes": stats.get("notes"),
+                    "bars": stats.get("bars"),
+                    "droppedNotes": stats.get("droppedNotes"),
+                    "pitchLow": stats.get("pitchLow"),
+                    "pitchHigh": stats.get("pitchHigh"),
+                    "pitchLowName": stats.get("pitchLowName"),
+                    "pitchHighName": stats.get("pitchHighName"),
+                    "tuning": stats.get("tuning"),
+                    "transposeSemitones": stats.get("transposeSemitones"),
+                    "sourceKey": stats.get("sourceKey"),
+                    "sourceKeyMode": stats.get("sourceKeyMode"),
+                    "keyMode": stats.get("keyMode"),
                 },
             )
             jlog.write(f"done in {elapsed}s")
+    except JobCancelled:
+        elapsed = round(_now() - started, 1)
+        jlog.write("cancelled by user", "WARNING")
+        logger.info("job=%s cancelled", job_id)
+        _set(
+            job_id,
+            status="cancelled",
+            stage="cancelled",
+            stageLabel="已取消",
+            message="已取消",
+            detail="用户取消",
+            error=None,
+            elapsed=elapsed,
+            eta=None,
+            cancelRequested=True,
+        )
     except Exception as exc:  # noqa: BLE001 - job boundary
         elapsed = round(_now() - started, 1)
         if SHUTTING_DOWN.is_set():
@@ -1671,6 +1866,8 @@ def run_job(
         except OSError:
             pass
         jlog.close()
+        with ACTIVE_LOCK:
+            CANCEL_EVENTS.pop(job_id, None)
         with LOCK:
             if job_id in JOBS:
                 JOBS[job_id].pop("pid", None)
@@ -1721,11 +1918,25 @@ def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "xbass",
+        # Stable contract version for external clients (the MCP server).  Bump
+        # it when a response shape they rely on changes; ``version`` stays the
+        # human-facing app version.
+        "apiVersion": API_VERSION,
+        # Identity for the launcher: an already-running backend may belong to an
+        # older copy of the app on the same port.  Without this the new build
+        # silently reused the old process and looked like "the update did
+        # nothing"; ``home`` in particular tells us whether it shares user data.
+        "version": APP_VERSION,
+        "root": str(ROOT),
+        "home": str(HOME_DIR) if HOME_DIR else "",
+        "pid": os.getpid(),
+        "packaged": component_manager.packaged_mode(),
         "device": DEVICE,
         "dettato": DETTATO.exists() or _module_exists("dettato"),
         "node": NODE,
         "web": (WEB_DIST / "index.html").is_file(),
         "maxWorkerMB": MAX_WORKER_MB,
+        "maxUploadMB": MAX_UPLOAD_MB,
         "setup": SETUP_STATE["phase"],
         "setupReady": component_manager.ready(),
     }
@@ -1925,21 +2136,59 @@ def _clean_bass_title(name: str) -> str:
     return stem.strip(" ._-") or Path(name).stem
 
 
-def _new_job_id() -> str:
-    while True:
-        job_id = uuid.uuid4().hex[:8]
-        if job_id not in JOBS and not _project_dir(job_id).exists():
-            return job_id
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def _project_slug(name: str) -> str:
+    """Folder name derived from the upload, capped so paths stay readable."""
+    raw = re.split(r"[\\/]", str(name or "audio.wav"))[-1]
+    # Characters that are illegal on Windows (or would break an API path) are
+    # replaced instead of dropping the whole upload.
+    raw = re.sub(r'[\x00-\x1f<>:"/\\|?*#%]', "_", raw).strip(" .")
+    slug = (raw or "audio")[:PROJECT_SLUG_MAX].rstrip(" .") or "audio"
+    if slug.split(".")[0].upper() in _WINDOWS_RESERVED_NAMES:
+        slug = ("_" + slug)[:PROJECT_SLUG_MAX]
+    return slug or "audio"
+
+
+def _new_job_id(name: str) -> str:
+    base = _project_slug(name)
+    candidate = base
+    index = 2
+    while candidate in JOBS or _project_dir(candidate).exists():
+        suffix = f" ({index})"
+        candidate = (
+            base[: max(1, PROJECT_SLUG_MAX - len(suffix))].rstrip(" .") or base[:1]
+        ) + suffix
+        index += 1
+    return candidate
 
 
 async def _store_upload(job_id: str, file: UploadFile, name: str) -> tuple[Path, int]:
     dest = DATA_INPUT / f"{job_id}_{name}"
     size = 0
-    with dest.open("wb") as fh:
-        while chunk := await file.read(1024 * 1024):
-            fh.write(chunk)
-            size += len(chunk)
-    await file.close()
+    try:
+        with dest.open("wb") as fh:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        413,
+                        f"audio file too large: limit is {MAX_UPLOAD_MB} MB",
+                    )
+                fh.write(chunk)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
     if size == 0:
         dest.unlink(missing_ok=True)
         raise HTTPException(400, "empty audio file")
@@ -1953,13 +2202,22 @@ async def _queue_job(
     *,
     input_mode: str,
     separate: bool,
+    title_override: str | None = None,
+    artist: str | None = None,
+    source_url: str | None = None,
 ) -> str:
     name = _normalize_upload_name(file.filename)
     requested_key = _validated_key(key)
-    job_id = _new_job_id()
-    dest, size = await _store_upload(job_id, file, name)
     uploaded_bass = input_mode == "bass"
-    title = _clean_bass_title(name) if uploaded_bass else Path(name).stem
+    derived_title = _clean_bass_title(name) if uploaded_bass else Path(name).stem
+    title = (title_override or "").strip() or derived_title
+    artist = (artist or "").strip() or None
+    source_url = (source_url or "").strip() or None
+    # Name the folder from the agent-provided "Artist - Title" when available:
+    # downloader filenames are often hashes or video ids.
+    slug_source = f"{artist} - {title}" if artist else title
+    job_id = _new_job_id(slug_source if title_override else name)
+    dest, size = await _store_upload(job_id, file, name)
     want_separate = False if uploaded_bass else separate
     requested_model = "uploaded" if uploaded_bass else SEPARATE_MODEL_DEFAULT
     project = _project_dir(job_id)
@@ -1972,6 +2230,8 @@ async def _queue_job(
         progress=0,
         message="排队中",
         title=title,
+        artist=artist,
+        sourceUrl=source_url,
         audioName=name,
         audioBytes=size,
         requestedKey=requested_key,
@@ -1985,6 +2245,9 @@ async def _queue_job(
         f"=== job {job_id} ===\n"
         f"upload: {name}\n"
         f"bytes: {size}\n"
+        f"title: {title}\n"
+        f"artist: {artist or '-'}\n"
+        f"source: {source_url or '-'}\n"
         f"input: {'bass stem' if uploaded_bass else 'full mix'}\n"
         f"separate: {want_separate} ({requested_model})\n"
         f"dest: {dest}\n",
@@ -2000,7 +2263,15 @@ async def _queue_job(
         dest,
     )
     background_tasks.add_task(
-        run_job, job_id, dest, title, requested_key, want_separate, input_mode
+        run_job,
+        job_id,
+        dest,
+        title,
+        requested_key,
+        want_separate,
+        input_mode,
+        artist,
+        source_url,
     )
     return job_id
 
@@ -2011,13 +2282,23 @@ async def transcribe(
     file: UploadFile = File(...),
     key: str | None = Form(None),
     separate: str | None = Form(None),
+    title: str | None = Form(None),
+    artist: str | None = Form(None),
+    source_url: str | None = Form(None),
 ) -> dict[str, str]:
     _require_components()
     want_separate = SEPARATE_DEFAULT
     if separate is not None and separate.strip():
         want_separate = separate.strip().lower() not in {"0", "false", "no", "off"}
     job_id = await _queue_job(
-        background_tasks, file, key, input_mode="auto", separate=want_separate
+        background_tasks,
+        file,
+        key,
+        input_mode="auto",
+        separate=want_separate,
+        title_override=title,
+        artist=artist,
+        source_url=source_url,
     )
     return {"jobId": job_id}
 
@@ -2027,11 +2308,21 @@ async def transcribe_bass(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     key: str | None = Form(None),
+    title: str | None = Form(None),
+    artist: str | None = Form(None),
+    source_url: str | None = Form(None),
 ) -> dict[str, str]:
     """Accept an already-separated bass stem and skip Demucs entirely."""
     _require_components()
     job_id = await _queue_job(
-        background_tasks, file, key, input_mode="bass", separate=False
+        background_tasks,
+        file,
+        key,
+        input_mode="bass",
+        separate=False,
+        title_override=title,
+        artist=artist,
+        source_url=source_url,
     )
     return {"jobId": job_id}
 
@@ -2083,7 +2374,7 @@ def empty_trash() -> dict[str, Any]:
 
 @app.get("/api/jobs/{job_id}")
 def job(job_id: str) -> dict[str, Any]:
-    if not JOB_ID_RE.fullmatch(job_id):
+    if not _valid_job_id(job_id):
         raise HTTPException(404, "job not found")
     with LOCK:
         data = JOBS.get(job_id)
@@ -2097,7 +2388,7 @@ def job(job_id: str) -> dict[str, Any]:
 
 @app.get("/api/jobs/{job_id}/log", response_class=PlainTextResponse)
 def job_log(job_id: str, tail: int = Query(200, ge=1, le=5000)) -> str:
-    if not JOB_ID_RE.fullmatch(job_id):
+    if not _valid_job_id(job_id):
         raise HTTPException(404, "job not found")
     path = _project_dir(job_id) / "job.log"
     if not path.is_file():
@@ -2106,11 +2397,57 @@ def job_log(job_id: str, tail: int = Query(200, ge=1, le=5000)) -> str:
     return "\n".join(lines[-tail:])
 
 
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict[str, Any]:
+    """Ask a queued/running job to stop.
+
+    Running workers receive SIGTERM (then SIGKILL after a grace period).  A
+    queued job is marked cancelled immediately and exits as soon as it would
+    have acquired the worker slot, so the caller does not have to wait for the
+    job ahead of it.
+    """
+    if not _valid_job_id(job_id):
+        raise HTTPException(404, "job not found")
+    with LOCK:
+        data = JOBS.get(job_id)
+    if data is None:
+        data = _load_job_from_disk(job_id)
+    if data is None:
+        raise HTTPException(404, "job not found")
+
+    status = str(data.get("status") or "")
+    if status not in ("queued", "running"):
+        raise HTTPException(409, f"job is not running (status={status})")
+
+    _cancel_event(job_id).set()
+    _append_job_log(job_id, "cancel requested by user")
+    logger.info("job=%s cancel requested", job_id)
+
+    if status == "queued":
+        # Wake nobody: the runner is blocked on the semaphore, so surface the
+        # cancellation right away instead of after the current job finishes.
+        _set(
+            job_id,
+            status="cancelled",
+            stage="cancelled",
+            stageLabel="已取消",
+            message="已取消",
+            detail="用户取消（排队中）",
+            eta=None,
+            cancelRequested=True,
+        )
+    else:
+        _set(job_id, cancelRequested=True, message="正在取消…")
+        _stop_active_proc(job_id)
+
+    return {"ok": True, "id": job_id, "status": "cancelled" if status == "queued" else "cancelling"}
+
+
 # --------------------------------------------------------------------------- project files
 
 
 def _proj(job_id: str) -> Path:
-    if not JOB_ID_RE.fullmatch(job_id):
+    if not _valid_job_id(job_id):
         raise HTTPException(404, "project not found")
     return PROJECTS / job_id
 
@@ -2122,11 +2459,27 @@ def _project_file(job_id: str, name: str) -> Path:
     return p
 
 
+def _export_basename(job_id: str) -> str:
+    """Match the uploaded file's name, without its audio extension."""
+    with LOCK:
+        data = JOBS.get(job_id)
+    if data is None:
+        data = _load_job_from_disk(job_id)
+    data = data or {}
+    audio_name = Path(str(data.get("audioName") or "")).name
+    stem = Path(audio_name).stem if audio_name else ""
+    return stem or str(data.get("title") or job_id)
+
+
 @app.get("/api/projects/{job_id}/gp")
 def get_gp(job_id: str) -> FileResponse:
     edited = PROJECTS / job_id / "bass.edited.gp"
     path = edited if edited.is_file() else _project_file(job_id, "bass.gp")
-    return FileResponse(path, media_type="application/octet-stream", filename=f"{job_id}.gp")
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=f"{_export_basename(job_id)}xbass.gp",
+    )
 
 
 @app.put("/api/projects/{job_id}/gp")
@@ -2268,12 +2621,30 @@ def delete_project(job_id: str) -> dict[str, str]:
 # uses Vite on :5173 with its /api proxy; this mount only exists once
 # app/web/dist has been built (the desktop launcher relies on it).
 class _SPAStaticFiles(StaticFiles):
+    @staticmethod
+    def _cache_headers(response, *, html: bool, path: str):
+        if html:
+            # index.html names hashed chunks. If the browser reuses an old
+            # copy after an upgrade it asks for chunks that no longer exist,
+            # which breaks dynamic imports such as the PDF exporter.
+            response.headers["Cache-Control"] = "no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        elif path.startswith("assets/"):
+            response.headers.setdefault(
+                "Cache-Control", "public, max-age=31536000, immutable"
+            )
+        return response
+
     async def get_response(self, path: str, scope: dict[str, Any]):
         try:
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
         except StarletteHTTPException as exc:
             if exc.status_code != 404:
                 raise
+        else:
+            is_html = path == "" or path.endswith(".html") or not Path(path).suffix
+            return self._cache_headers(response, html=is_html, path=path)
         if path == "api" or path.startswith("api/"):
             return JSONResponse({"detail": "Not Found"}, status_code=404)
         # Unknown asset files should stay 404; only extensionless client-side
@@ -2281,9 +2652,10 @@ class _SPAStaticFiles(StaticFiles):
         if Path(path).suffix:
             return JSONResponse({"detail": "Not Found"}, status_code=404)
         try:
-            return await super().get_response("index.html", scope)
+            response = await super().get_response("index.html", scope)
         except StarletteHTTPException:
             return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return self._cache_headers(response, html=True, path="index.html")
 
 
 if (WEB_DIST / "index.html").is_file():

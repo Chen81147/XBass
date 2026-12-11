@@ -102,10 +102,10 @@ cd app/web && npm run build && cd ../..
 
 - 自动选空闲端口（优先 8000），等 `/api/health` 就绪后再开窗口；
 - 优先使用 Chrome / Edge / Chromium 的 `--app` 模式，没有则退回默认浏览器；
-- 再次运行会复用已在运行的 XBass 后端，不会重复启动；
+- 再次运行会复用同版本的后端；检测到同目录旧版本会先停止再重启，避免打开旧界面；
 - 关闭窗口不会结束后台服务；需要结束时用 `--stop`（有任务运行时会拒绝）；
-- `--dry-run` 只打印将要执行的命令，`--stop` 停止由启动器启动的后端
-  （有任务运行时拒绝，加 `--force` 强制）。
+- `--dry-run` 只打印将要执行的命令；`--stop` 按端口定位本安装的后端，
+  状态文件丢失也能停（有任务运行时拒绝，加 `--force` 强制）。
 
 构建过 `dist` 之后，也可以直接访问 `http://127.0.0.1:8000/`；
 开发时仍用上面的 Vite `:5173` + `/api` 代理。
@@ -147,21 +147,22 @@ scripts/poc_dettato.sh data/input/your-song.wav
 ```bash
 # 上传并创建任务（自动分轨）
 curl -F "file=@data/input/your-song.wav" http://127.0.0.1:8000/api/transcribe
-# -> {"jobId":"abcd1234"}
+# -> {"jobId":"your-song.wav"}（项目文件夹名，取自上传文件名）
 
 # 轮询任务状态
-curl http://127.0.0.1:8000/api/jobs/abcd1234
+curl http://127.0.0.1:8000/api/jobs/your-song.wav
 ```
 
 主要接口：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/api/transcribe` | 上传音频，创建任务（自动分轨） |
-| `POST` | `/api/transcribe/bass` | 上传已分好的贝斯轨，跳过 Demucs |
+| `POST` | `/api/transcribe` | 上传音频，创建任务（自动分轨）；可选表单字段 `title` / `artist` / `source_url` |
+| `POST` | `/api/transcribe/bass` | 上传已分好的贝斯轨，跳过 Demucs；同样支持 `title` / `artist` / `source_url` |
 | `GET` | `/api/jobs` | 最近任务列表（不含垃圾桶） |
 | `GET` | `/api/jobs/{id}` | 任务状态、阶段、进度、ETA |
 | `GET` | `/api/jobs/{id}/log` | 任务日志（`tail` 可调） |
+| `POST` | `/api/jobs/{id}/cancel` | 取消排队中/运行中的任务（终态 `cancelled`） |
 | `POST` | `/api/projects/{id}/trash` | 逻辑删除：移入垃圾桶，保留文件 |
 | `POST` | `/api/projects/{id}/restore` | 从垃圾桶恢复任务 |
 | `GET` | `/api/trash` | 垃圾桶列表 |
@@ -177,6 +178,18 @@ curl http://127.0.0.1:8000/api/jobs/abcd1234
 | `GET` | `/api/setup/log` | 组件安装日志 |
 | `GET` | `/health` | 健康检查、设备、内存上限 |
 
+### MCP / 外部客户端
+
+同级仓库 [`../xbass-mcp`](../xbass-mcp) 是独立的 TypeScript MCP 服务：AI 客户端（WorkBuddy、
+Claude 等）负责下载音频，再把本地文件交给 XBass 转谱，最后通过工具拿回 GP / alphaTex。
+它只通过 HTTP 调用上面的后端接口，不复制流水线，也不需要 Python 环境。
+
+```bash
+cd ../xbass-mcp && npm install && npm run build
+node dist/index.js doctor   # 检查后端是否可达
+node dist/index.js init     # 输出 MCP 客户端配置片段
+```
+
 ## 配置
 
 | 环境变量 | 默认值 | 说明 |
@@ -188,6 +201,7 @@ curl http://127.0.0.1:8000/api/jobs/abcd1234
 | `XBASS_CHUNK_SECONDS` | 按内存自动 | 分段长度，默认 30/60/90 秒；越小越省内存、越慢 |
 | `XBASS_MAX_WORKER_MB` | 内存的一半，上限 12288 | worker 内存看门狗 |
 | `XBASS_JOB_TIMEOUT` | `7200` | 单任务超时（秒） |
+| `XBASS_MAX_UPLOAD_MB` | `100` | 单个上传文件上限，超限返回 413 |
 | `XBASS_BEAT_CHECKPOINT` | 自动下载 | Beat This! 本地 checkpoint 路径 |
 | `XBASS_SEPARATE` | `1` | 未显式传 `separate` 的接口调用是否先分轨；Web 上传固定分轨 |
 | `XBASS_SEPARATOR_MODEL` | `htdemucs` | 仅 `htdemucs`（`htdemucs_ft` 已删除） |
@@ -248,7 +262,7 @@ E2E 需要前后端都已启动，并准备本地测试素材：
 
 ```bash
 cd app/web && node scripts/e2e.mjs                        # 上传 30 秒音频 → 等完成 → 检查渲染
-cd app/web && E2E_PROJECT=<jobId> node scripts/editor-e2e.mjs  # 载入已完成任务 → 改品 → 撤销 → 导出
+cd app/web && E2E_PROJECT=<项目文件夹名> node scripts/editor-e2e.mjs  # 载入已完成任务 → 改品 → 撤销 → 导出
 ```
 
 - `e2e.mjs` 默认读取 `data/input/norwegian-wood-30s.wav`，可用 `E2E_AUDIO` 覆盖

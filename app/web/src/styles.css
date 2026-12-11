@@ -820,7 +820,8 @@ button.primary:hover:not(:disabled) {
   border-color: #5c2626;
 }
 
-.status.interrupted {
+.status.interrupted,
+.status.cancelled {
   border-color: #5a431a;
 }
 
@@ -862,7 +863,8 @@ button.primary:hover:not(:disabled) {
   border-color: rgba(248, 113, 113, 0.24);
 }
 
-.badge.interrupted {
+.badge.interrupted,
+.badge.cancelled {
   color: #fcd34d;
   background: rgba(245, 158, 11, 0.1);
   border-color: rgba(245, 158, 11, 0.24);
@@ -937,7 +939,8 @@ button.primary:hover:not(:disabled) {
   box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.14);
 }
 
-.status.interrupted .step.active .step-dot {
+.status.interrupted .step.active .step-dot,
+.status.cancelled .step.active .step-dot {
   background: var(--amber);
   box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.14);
 }
@@ -1039,6 +1042,15 @@ button.primary:hover:not(:disabled) {
   justify-self: start;
   padding: 5px 9px;
   font-size: 11px;
+}
+
+.log-toggle.cancel-job {
+  color: var(--red);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.log-toggle.cancel-job:hover:not(:disabled) {
+  border-color: var(--red);
 }
 
 .log-modal {
@@ -1266,7 +1278,8 @@ button.danger:hover:not(:disabled) {
 }
 
 .recent-item.error,
-.recent-item.interrupted {
+.recent-item.interrupted,
+.recent-item.cancelled {
   border-color: #4c2a2a;
 }
 
@@ -1291,7 +1304,8 @@ button.danger:hover:not(:disabled) {
   background: var(--red);
 }
 
-.status-dot.interrupted {
+.status-dot.interrupted,
+.status-dot.cancelled {
   background: var(--amber);
 }
 
@@ -3675,7 +3689,8 @@ button.danger:hover:not(:disabled) {
   color: #b91c1c;
 }
 
-:root[data-theme="light"] .badge.interrupted {
+:root[data-theme="light"] .badge.interrupted,
+:root[data-theme="light"] .badge.cancelled {
   color: #b45309;
 }
 

@@ -157,10 +157,15 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
 - pip 阶段把 `TEMP` 指到 `XBASS_HOME/cache/pip-tmp`，按该目录增长上报已下载字节和
   速率（pip 先下到临时文件，`--target` 和 HTTP 缓存都要等全部下载完才动，
   只看它们会让界面长时间停在 8%）。失败会带最后 25 行输出，并按
-  中科大 → 清华 → 华为 → 腾讯 → 阿里云 → pypi.org 换源重试
-  （CUDA wheel 的 find-links 用官方 `download.pytorch.org`，其次阿里云）。
+  中科大 → 清华 → 华为 → 腾讯 换源重试，最后才用官方 pypi.org 兜底
+  （`_pip_shortlist()`；CUDA wheel 的 find-links 用官方 `download.pytorch.org`，
+  其次阿里云，不混 pypi.org）。
   同一个 wheel 在 2026-12 实测：阿里云约 120 KB/s，中科大/清华/华为/腾讯 12–30 MB/s，
   所以默认源不是阿里云。
+- 大于 8MB 的模型/Node 下载先发 `Range: bytes=0-0` 探测，服务器支持 206 时用
+  8 个线程分段并发下载（`XBASS_DOWNLOAD_THREADS` 可调），进度按单文件聚合；
+  不支持或失败自动回退单流。模型、Node、ffmpeg 依次下载，一次只显示一个组件的
+  字节进度和速率。
 - 安装后校验会记录 `torch.__version__` / `torch.cuda.is_available()`；
   CUDA 版装了却不可用时日志告警并把 profile 降级为 cpu。
 - 旧版本已经放在用户目录的模型缓存会被识别并复用。
@@ -196,12 +201,21 @@ SHA256），下载源默认 `https://hf-mirror.com`，可用 `HF_ENDPOINT` / `HF
 - 构建脚本会渲染图标、生成 `.app`、`codesign --sign -` 做 ad-hoc 签名。
 - slim 首次启动在网页里下载组件到 `~/Library/Application Support/XBass`，
   之后完全离线。
-- 彻底退出后台服务：
+- 彻底退出后台服务（`--force` 跳过运行中任务检查）：
 
 ```bash
-/Applications/XBass.app/Contents/Resources/runtime/bin/python3 \
-  /Applications/XBass.app/Contents/Resources/scripts/launch_app.py --stop
+"/Applications/XBass.app/Contents/MacOS/XBass" --stop --force
+# 状态文件丢失时兜底：
+lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
 ```
+
+  必须走 app 内的 `Contents/MacOS/XBass` 启动器：它会 export `XBASS_HOME`。
+  直接调 `Resources/runtime/bin/python3 ... --stop` 而不设 `XBASS_HOME` 会去
+  app 包内找 `server.json`，打印“没有在运行”却什么都没停。
+  `launch_app.py` 现在在打包形态下会自解析默认 `XBASS_HOME`，`--stop` 也会用
+  `lsof` 按端口找监听进程并校验 cmdline，所以删掉 `server.json` 也能停。
+- 覆盖安装后旧后台仍占着 8000 时，新启动器会把同 root/同 home 但版本不同的
+  实例判定为 `restart`，先停掉再起新进程；不同 home 的实例视为 `foreign`，不打扰。
 
 ### Windows 细节
 
@@ -211,6 +225,10 @@ SHA256），下载源默认 `https://hf-mirror.com`，可用 `HF_ENDPOINT` / `HF
 - CUDA wheel 自带运行时 DLL，不依赖本机 CUDA Toolkit；驱动不满足时
   `scripts/device_utils.py` 自动退回 CPU。
 - 后端用 `pythonw.exe` 启动，worker 子进程带 `CREATE_NO_WINDOW`，不会闪黑框。
+- 包内带 `XBass-stop.cmd`：双击执行 `runtime\python.exe scripts\launch_app.py
+  --stop --force`。**升级前必须先停服务**：运行中的 `runtime\python.exe` /
+  `pythonw.exe` 被占用，直接解压覆盖会报“进程已存在 / 文件被占用”。
+  `使用说明.txt` 第 6–7 条已写上这个顺序。
 - zip 是边写边删源文件的，构建峰值不会同时保留 payload + zip。
 - 构建脚本会检查 python.exe/pythonw.exe、核心依赖、前端和 `alphatab`；
   `offline` 变体额外检查 torch DLL、模型、Node 和 ffmpeg。
@@ -231,7 +249,8 @@ SHA256），下载源默认 `https://hf-mirror.com`，可用 `HF_ENDPOINT` / `HF
 | `XBASS_NODE` | 覆盖 node 路径 |
 | `XBASS_FFMPEG` | 覆盖 ffmpeg 路径 |
 | `XBASS_COMPONENT_PROFILE` | 强制首次安装使用 `mps` / `cpu` / `cuda` |
-| `XBASS_PIP_INDEX` | 覆盖组件安装使用的 PyPI 镜像 |
+| `XBASS_PIP_INDEX` | 覆盖组件安装使用的 PyPI 镜像（默认中科大） |
+| `XBASS_DOWNLOAD_THREADS` | 大文件分段下载线程数，默认 8，范围 1–16 |
 | `XBASS_TORCH_MIRROR` | 覆盖 Windows CUDA wheel 索引 |
 | `XBASS_DEVICE` | `mps` / `cuda` / `cpu` |
 | `HF_ENDPOINT` / `HF_TOKEN` | 模型下载镜像和授权 token |

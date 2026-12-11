@@ -297,13 +297,15 @@ def parse_notes(path: Path, track_filter: str | None) -> tuple[list[Note], float
 
 def drop_out_of_range(
     notes: list[Note], tuning: list[int], max_fret: int = 24
-) -> list[Note]:
+) -> tuple[list[Note], int]:
     """Discard notes that no string can play.
 
     Bleed from guitars/keys often survives transcription as very high or very
     low notes. Clamping them to fret 0/24 writes a pitch the bass cannot make,
     which is worse than dropping them: the surrounding bar still keeps its
     timing and the wrong note simply disappears.
+
+    Returns ``(kept, dropped_count)`` so callers can report a quality signal.
     """
     low = tuning[0]
     high = tuning[-1] + max_fret
@@ -316,7 +318,7 @@ def drop_out_of_range(
             f"{midi_name(low)}..{midi_name(high)}: {sample[:120]}",
             file=sys.stderr,
         )
-    return kept
+    return kept, dropped
 
 
 def assign_fret(notes: list[Note], tuning: list[int], max_fret: int = 24) -> list[tuple[int, int]]:
@@ -649,6 +651,12 @@ def main() -> None:
         help="target key id such as C, F#, Bb (major) or Am, F#m, Bbm (minor); "
         "omit to keep the detected original key",
     )
+    ap.add_argument(
+        "--stats-json",
+        type=Path,
+        default=None,
+        help="write a machine-readable summary (notes, bars, key, range, dropped)",
+    )
     args = ap.parse_args()
 
     notes, midi_bpm = parse_notes(args.midi, args.track or None)
@@ -679,7 +687,7 @@ def main() -> None:
     # Transposition may push a note past the highest fret, and the source MIDI
     # already contains bleed above the bass register. Drop both before the DP
     # so a wrong octave never turns into a fake 24th-fret note.
-    notes = drop_out_of_range(notes, tuning)
+    notes, dropped_notes = drop_out_of_range(notes, tuning)
     frets = assign_fret(notes, tuning)
     grid = BeatGrid(tempo, notes, bpm)
     if grid.folded or grid.filled:
@@ -691,6 +699,34 @@ def main() -> None:
     tex = to_alphatex(
         notes, frets, tuning, bpm, args.title, args.artist, target_key[2], grid
     )
+
+    if args.stats_json:
+        bars = sum(1 for line in tex.splitlines() if line.rstrip().endswith("|"))
+        stats = {
+            "notes": len(notes),
+            "bars": bars,
+            "bpm": round(float(bpm), 2),
+            "key": target_key[0],
+            "keyMode": target_key[3],
+            "keyToken": target_key[2],
+            "sourceKey": source_key[0],
+            "sourceKeyMode": source_key[3],
+            "transposeSemitones": delta,
+            "droppedNotes": dropped_notes,
+            "sourceNotes": len(notes) + dropped_notes,
+            "pitchLow": min((n.pitch for n in notes), default=None),
+            "pitchHigh": max((n.pitch for n in notes), default=None),
+            "pitchLowName": midi_name(min((n.pitch for n in notes))) if notes else None,
+            "pitchHighName": midi_name(max((n.pitch for n in notes))) if notes else None,
+            "tuning": args.tuning,
+            "beatGrid": {"folded": grid.folded, "filled": grid.filled},
+            "title": args.title,
+            "artist": args.artist,
+        }
+        args.stats_json.parent.mkdir(parents=True, exist_ok=True)
+        args.stats_json.write_text(
+            json.dumps(stats, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
 
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

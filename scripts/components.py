@@ -48,15 +48,36 @@ FALLBACK_PIP_INDEX = "https://pypi.org/simple"
 # reported a frozen first-run install: Aliyun served wheels at ~120 KB/s while
 # USTC / TUNA / Huawei / Tencent served the identical files at 12–30 MB/s.
 # ``XBASS_PIP_INDEX`` still wins; the rest are retry fallbacks in this order.
-PIP_INDEXES = [
+# The official index is only a last resort (abroad it is the fast one, in China
+# it is usually the slowest), so it must stay out of the normal retry shortlist.
+CN_PIP_INDEXES = [
     "https://mirrors.ustc.edu.cn/pypi/simple",
     "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple",
     "https://mirrors.huaweicloud.com/repository/pypi/simple",
     "https://mirrors.cloud.tencent.com/pypi/simple",
     "https://mirrors.aliyun.com/pypi/simple",
-    FALLBACK_PIP_INDEX,
 ]
+PIP_INDEXES = CN_PIP_INDEXES + [FALLBACK_PIP_INDEX]
 VERIFY_TOKEN = "xbass-components-ok"
+
+# Model and Node archives are fetched over several Range requests at once: the
+# mirrors throttle a single connection enough that the 280MB model download
+# dominated the first run.  Small files stay single-stream (a range probe and
+# eight connections would cost more than they save).
+MIN_SEGMENTED_BYTES = 8 * 1024 * 1024
+MIN_SEGMENT_BYTES = 3 * 1024 * 1024
+
+
+def _download_threads() -> int:
+    raw = (os.environ.get("XBASS_DOWNLOAD_THREADS") or "").strip()
+    try:
+        value = int(raw) if raw else 8
+    except ValueError:
+        value = 8
+    return max(1, min(16, value))
+
+
+MAX_DOWNLOAD_THREADS = _download_threads()
 
 
 def _no_window() -> dict[str, Any]:
@@ -641,6 +662,150 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _request_headers(url: str) -> dict[str, str]:
+    headers = {"User-Agent": USER_AGENT}
+    token = (os.environ.get("HF_TOKEN") or "").strip()
+    if token and ("huggingface" in url or "hf-mirror" in url):
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _download_detail(label: str, done: int, total: int, speed: int) -> str:
+    text = f"{label or '下载'} · 已下载 {_size(done)} / {_size(total)}"
+    if speed >= 16 * 1024:
+        text += f" · {_size(speed)}/s"
+    return text
+
+
+def _probe_range(url: str) -> bool:
+    """True when the server answers a one-byte ranged request with 206."""
+    headers = _request_headers(url)
+    headers["Range"] = "bytes=0-0"
+    try:
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status == 206 and "bytes" in (
+                response.headers.get("Content-Range") or ""
+            )
+    except Exception:  # noqa: BLE001 - a probe failure just means "single stream"
+        return False
+
+
+def _download_segmented(
+    url: str,
+    part: Path,
+    size: int,
+    *,
+    label: str = "",
+    progress: Progress = None,
+    cancel: threading.Event | None = None,
+) -> None:
+    """Fetch ``size`` bytes over several Range requests at once.
+
+    Model and Node downloads are large and single-stream throughput to the
+    mirrors is ~1/4 of a parallel fetch, which is most of the first-run wait.
+    Each worker owns one contiguous range, writes it at its own offset via a
+    private file handle and reports into a shared counter, so the UI keeps a
+    single aggregated "downloaded / total" line.
+    """
+    part.unlink(missing_ok=True)
+    part.parent.mkdir(parents=True, exist_ok=True)
+    with part.open("wb") as fh:
+        fh.truncate(size)
+
+    workers = min(
+        MAX_DOWNLOAD_THREADS, max(1, size // MIN_SEGMENT_BYTES)
+    )
+    span = size // workers
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    for index in range(workers):
+        end = size - 1 if index == workers - 1 else start + span - 1
+        ranges.append((start, end))
+        start = end + 1
+
+    counter = [0]
+    lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def worker(begin: int, end: int) -> None:
+        pos = begin
+        failed = 0
+        while pos <= end:
+            if cancel and cancel.is_set():
+                return
+            headers = _request_headers(url)
+            headers["Range"] = f"bytes={pos}-{end}"
+            progressed = False
+            try:
+                request = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    if response.status != 206:
+                        raise RuntimeError("服务器不支持分段下载")
+                    with part.open("r+b") as fh:
+                        fh.seek(pos)
+                        while pos <= end:
+                            if cancel and cancel.is_set():
+                                return
+                            chunk = response.read(min(256 * 1024, end - pos + 1))
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            pos += len(chunk)
+                            progressed = True
+                            with lock:
+                                counter[0] += len(chunk)
+            except Exception as exc:  # noqa: BLE001 - retried below
+                if cancel and cancel.is_set():
+                    return
+                failed += 1
+                if failed >= 4:
+                    with lock:
+                        errors.append(exc)
+                    return
+                time.sleep(min(2.0, 0.4 * failed))
+                continue
+            if progressed:
+                failed = 0
+
+    threads = [
+        threading.Thread(target=worker, args=pair, daemon=True)
+        for pair in ranges
+    ]
+    for thread in threads:
+        thread.start()
+
+    meter = _SpeedMeter()
+    while any(thread.is_alive() for thread in threads):
+        if cancel and cancel.is_set():
+            raise RuntimeError("安装已取消")
+        done = min(size, counter[0])
+        speed = meter.update(done)
+        if progress:
+            progress(
+                bytes=done,
+                totalBytes=size,
+                speed=speed,
+                detail=_download_detail(label, done, size, speed),
+            )
+        time.sleep(0.35)
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise RuntimeError(f"{label or part.name}: 分段下载失败（{errors[0]}）")
+    if counter[0] != size:
+        raise RuntimeError(
+            f"{label or part.name}: 分段下载不完整（{counter[0]} != {size}）"
+        )
+    if progress:
+        progress(
+            bytes=size,
+            totalBytes=size,
+            speed=0,
+            detail=_download_detail(label, size, size, 0),
+        )
+
+
 def _download(
     url: str,
     dest: Path,
@@ -656,16 +821,39 @@ def _download(
     if dest.is_file() and (size is None or dest.stat().st_size == size):
         if not sha256 or _sha256(dest) == sha256:
             return
+
+    if size and size >= MIN_SEGMENTED_BYTES and _probe_range(url):
+        try:
+            _download_segmented(
+                url,
+                part,
+                size,
+                label=label,
+                progress=progress,
+                cancel=cancel,
+            )
+        except RuntimeError:
+            if cancel and cancel.is_set():
+                part.unlink(missing_ok=True)
+                raise
+            part.unlink(missing_ok=True)
+            # Fall back to one stream rather than failing the whole install.
+        else:
+            if sha256:
+                actual = _sha256(part)
+                if actual != sha256:
+                    part.unlink(missing_ok=True)
+                    raise RuntimeError(f"{label or dest.name}: SHA256 校验失败")
+            part.replace(dest)
+            return
+
     done = part.stat().st_size if part.is_file() else 0
-    headers = {"User-Agent": USER_AGENT}
+    headers = _request_headers(url)
     if size and done >= size:
         part.unlink(missing_ok=True)
         done = 0
     if done:
         headers["Range"] = f"bytes={done}-"
-    token = (os.environ.get("HF_TOKEN") or "").strip()
-    if token and "huggingface" in url or token and "hf-mirror" in url:
-        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, headers=headers)
     try:
         response = urllib.request.urlopen(request, timeout=60)
@@ -694,14 +882,11 @@ def _download(
                 done += len(chunk)
                 if progress:
                     speed = meter.update(done)
-                    detail = f"{label or dest.name} · 已下载 {_size(done)} / {_size(total)}"
-                    if speed >= 16 * 1024:
-                        detail += f" · {_size(speed)}/s"
                     progress(
                         bytes=done,
                         totalBytes=total,
                         speed=speed,
-                        detail=detail,
+                        detail=_download_detail(label or dest.name, done, total, speed),
                     )
                 elif _tty(sys.stderr):
                     print(f"\r    {done // (1024 * 1024)} / {total // (1024 * 1024)} MB", end="", flush=True)
@@ -772,6 +957,8 @@ def _watch_pip_bytes(
     phase: str,
     label: str,
     progress: Progress,
+    log: Log = None,
+    state: dict[str, Any] | None = None,
 ) -> None:
     """Report byte progress while pip downloads.
 
@@ -787,45 +974,54 @@ def _watch_pip_bytes(
     high = 0
     target_now = 0
     next_target_scan = 0.0
+    failures = 0
     while not stop.wait(0.5):
-        now = time.monotonic()
-        tmp_now = _dir_bytes(pip_tmp)
-        if now >= next_target_scan:
-            target_now = max(0, _dir_bytes(target) - base)
-            next_target_scan = now + (6.0 if tmp_now else 2.0)
-        current = max(target_now, tmp_now, high)
-        high = current
-        speed = meter.update(current)
-        # The byte total covers wheels *and* what pip unpacks into ``--target``,
-        # and unpacked torch is several times its wheel, so any pre-computed
-        # estimate is eventually exceeded.  Clamping hard made the bar freeze at
-        # the phase ceiling and the text read "342 MB / 约 178 MB"; instead let
-        # the bar creep asymptotically once the estimate is passed.
-        if not estimate:
-            frac = 0.0
-        elif current <= estimate:
-            frac = current / estimate
-        else:
-            frac = 0.94 + 0.04 * (1.0 - estimate / current)
-        frac = min(1.0, frac)
-        if current:
-            detail = f"{label} · 已写入 {_size(current)}"
-            if estimate and current <= estimate:
-                detail += f" / 约 {_size(estimate)}"
-            if speed >= 16 * 1024:
-                detail += f" · {_size(speed)}/s"
-            elif target_now > tmp_now:
-                detail += " · 正在解压安装"
-        else:
-            detail = f"{label} · 正在解析依赖…"
-        progress(
-            phase=phase,
-            progress=round(lo + (hi - lo) * frac, 1),
-            detail=detail,
-            bytes=current,
-            totalBytes=estimate,
-            speed=speed,
-        )
+        # A watcher that dies takes the whole progress bar with it (the UI then
+        # sits at the phase start forever), so every iteration is guarded.
+        try:
+            now = time.monotonic()
+            tmp_now = _dir_bytes(pip_tmp)
+            if now >= next_target_scan:
+                target_now = max(0, _dir_bytes(target) - base)
+                next_target_scan = now + (6.0 if tmp_now else 2.0)
+            current = max(target_now, tmp_now, high)
+            high = current
+            speed = meter.update(current)
+            # The byte total covers wheels *and* what pip unpacks into ``--target``,
+            # and unpacked torch is several times its wheel, so any pre-computed
+            # estimate is eventually exceeded.  Clamping hard made the bar freeze at
+            # the phase ceiling and the text read "342 MB / 约 178 MB"; instead let
+            # the bar creep asymptotically once the estimate is passed.
+            if not estimate:
+                frac = 0.0
+            elif current <= estimate:
+                frac = current / estimate
+            else:
+                frac = 0.94 + 0.04 * (1.0 - estimate / current)
+            frac = min(1.0, frac)
+            if current:
+                detail = f"{label} · 已写入 {_size(current)}"
+                if estimate and current <= estimate:
+                    detail += f" / 约 {_size(estimate)}"
+                if speed >= 16 * 1024:
+                    detail += f" · {_size(speed)}/s"
+                elif target_now > tmp_now:
+                    detail += " · 正在解压安装"
+            else:
+                detail = f"{label} · 正在解析依赖…"
+            if state is not None:
+                state["bytes_at"] = now
+            progress(
+                phase=phase,
+                progress=round(lo + (hi - lo) * frac, 1),
+                detail=detail,
+                bytes=current,
+                totalBytes=estimate,
+                speed=speed,
+            )
+        except Exception as exc:  # noqa: BLE001 - never lose progress silently
+            _log(f"进度统计失败：{exc}", log)
+            return
 
 
 def _pip_install(
@@ -900,6 +1096,7 @@ def _pip_install(
         **_no_window(),
     )
     assert proc.stdout is not None
+    watch_state: dict[str, Any] = {}
     if progress and progress_span:
         base = _dir_bytes(target)
         threading.Thread(
@@ -914,6 +1111,8 @@ def _pip_install(
                 phase,
                 label,
                 progress,
+                log,
+                watch_state,
             ),
             daemon=True,
         ).start()
@@ -946,7 +1145,9 @@ def _pip_install(
             _log(text, log)
             tail.append(text)
             del tail[:-25]
-            if progress:
+            # Do not let pip's resolver chatter overwrite the live byte counter
+            # the watcher just published; only use it when nothing moved.
+            if progress and time.monotonic() - watch_state.get("bytes_at", 0.0) > 3.0:
                 progress(detail=text[-240:])
     stop.set()
     shutil.rmtree(PIP_TMP, ignore_errors=True)
@@ -971,6 +1172,20 @@ def _pip_indexes() -> list[str]:
         if fallback not in indexes:
             indexes.append(fallback)
     return indexes
+
+
+def _pip_shortlist(*, links: bool) -> list[str]:
+    """Domestic mirrors first, official PyPI only as the very last attempt.
+
+    ``links`` marks the CUDA build, which already fans out over two wheel
+    indexes; mixing pypi.org in there would multiply the worst-case retry time
+    without ever being the faster source in China.
+    """
+    indexes = [index for index in _pip_indexes() if index != FALLBACK_PIP_INDEX]
+    shortlist = indexes[:4]
+    if not links:
+        shortlist = shortlist + [FALLBACK_PIP_INDEX]
+    return shortlist
 
 
 def _verify_python(progress: Progress = None, log: Log = None) -> dict[str, Any]:
@@ -1051,7 +1266,7 @@ def _install_python(
     attempts = [
         (index, link)
         for link in (links or [None])
-        for index in _pip_indexes()[: (4 if links else 3)]
+        for index in _pip_shortlist(links=bool(links))
     ]
     last_error: Exception | None = None
     for attempt, (index, link) in enumerate(attempts, start=1):
@@ -1086,6 +1301,7 @@ def _install_python(
                     detail=f"下载失败，切换下载源重试（{attempt}/{len(attempts)}）",
                     bytes=0,
                     totalBytes=0,
+                    speed=0,
                 )
     if last_error is not None:
         raise last_error
@@ -1096,6 +1312,7 @@ def _install_python(
             detail="校验 Python 组件",
             bytes=0,
             totalBytes=0,
+            speed=0,
         )
     info = _verify_python(progress=progress, log=log)
     marker: dict[str, Any] = {
@@ -1111,58 +1328,65 @@ def _install_python(
 
 
 def _install_models(progress: Progress, cancel: threading.Event, log: Log) -> None:
+    """Download the model snapshots one file at a time.
+
+    Progress is reported per file (bytes of *this* download, its own speed and
+    its own slice of the 48–88 bar) instead of a running total across the whole
+    280MB set: the user then sees a component finish before the next one starts.
+    """
     endpoint = (os.environ.get("HF_ENDPOINT") or "https://hf-mirror.com").strip().rstrip("/")
-    total = MODEL_BYTES
+    files = [(repo, item) for repo in MODEL_REPOS for item in repo["files"]]
+    total = sum(item["size"] for _repo, item in files) or 1
     base = 0
-    for repo in MODEL_REPOS:
+    for repo, file in files:
         snap = MODELS / "hub" / repo["name"] / "snapshots" / repo["revision"]
         snap.mkdir(parents=True, exist_ok=True)
-        for file in repo["files"]:
-            dest = snap / file["path"]
-            current = dest.stat().st_size if dest.is_file() else 0
-            if current == file["size"]:
-                base += file["size"]
-                continue
-            url = (
-                f"{endpoint}/{urllib.parse.quote(repo['repo'])}/resolve/"
-                f"{repo['revision']}/{urllib.parse.quote(file['path'])}"
+        dest = snap / file["path"]
+        current = dest.stat().st_size if dest.is_file() else 0
+        lo = 48 + 40 * base / total
+        base += file["size"]
+        hi = 48 + 40 * base / total
+        if current == file["size"]:
+            continue
+        url = (
+            f"{endpoint}/{urllib.parse.quote(repo['repo'])}/resolve/"
+            f"{repo['revision']}/{urllib.parse.quote(file['path'])}"
+        )
+        label = f"{repo['repo']}/{file['path']}"
+        if progress:
+            progress(
+                phase="models",
+                progress=round(lo, 1),
+                detail=f"下载模型 {label}",
+                bytes=0,
+                totalBytes=file["size"],
+                speed=0,
             )
-            if progress:
-                progress(
-                    phase="models",
-                    progress=48 + round(base * 40 / total, 1),
-                    detail=f"下载模型 {repo['repo']}/{file['path']}",
-                    bytes=base,
-                    totalBytes=total,
-                    speed=0,
-                )
-            _download(
-                url,
-                dest,
-                size=file["size"],
-                sha256=file["sha256"],
-                label=f"{repo['repo']}/{file['path']}",
-                progress=lambda **kw: progress(
-                    phase="models",
-                    progress=48 + round((base + kw.get("bytes", 0)) * 40 / total, 1),
-                    detail=(
-                        f"下载模型 {repo['repo']}/{file['path']} · "
-                        f"{_size(base + kw.get('bytes', 0))} / {_size(total)}"
-                        + (
-                            f" · {_size(kw['speed'])}/s"
-                            if kw.get("speed", 0) >= 16 * 1024
-                            else ""
-                        )
-                    ),
-                    bytes=base + kw.get("bytes", 0),
-                    totalBytes=total,
-                    speed=kw.get("speed", 0),
-                )
-                if progress
-                else None,
-                cancel=cancel,
+
+        def report(*, _lo=lo, _hi=hi, _size=file["size"], **kw: Any) -> None:
+            if not progress:
+                return
+            done = min(_size, int(kw.get("bytes") or 0))
+            frac = done / _size if _size else 0.0
+            progress(
+                phase="models",
+                progress=round(_lo + (_hi - _lo) * frac, 1),
+                detail=kw.get("detail") or "",
+                bytes=done,
+                totalBytes=_size,
+                speed=kw.get("speed") or 0,
             )
-            base += file["size"]
+
+        _download(
+            url,
+            dest,
+            size=file["size"],
+            sha256=file["sha256"],
+            label=label,
+            progress=report if progress else None,
+            cancel=cancel,
+        )
+    for repo in MODEL_REPOS:
         (MODELS / "hub" / repo["name"] / "refs").mkdir(parents=True, exist_ok=True)
         _write_ref(repo, MODELS)
     (MODELS / "CACHEDIR.TAG").write_text(
@@ -1201,16 +1425,30 @@ def _install_node(progress: Progress, cancel: threading.Event, log: Log) -> None
                 progress=90,
                 detail="下载 GP 导出组件 (Node)",
                 bytes=0,
-                totalBytes=0,
+                totalBytes=spec["size"],
                 speed=0,
             )
+
+        def report(*, _size=spec["size"], **kw: Any) -> None:
+            if not progress:
+                return
+            done = min(_size, int(kw.get("bytes") or 0))
+            progress(
+                phase="tools",
+                progress=round(90 + 2.5 * (done / _size if _size else 0), 1),
+                detail=kw.get("detail") or "",
+                bytes=done,
+                totalBytes=_size,
+                speed=kw.get("speed") or 0,
+            )
+
         _download(
             spec["url"],
             archive,
             size=spec["size"],
             sha256=spec["sha256"],
             label=spec["name"],
-            progress=progress,
+            progress=report if progress else None,
             cancel=cancel,
         )
         _extract_member(archive, spec["member"], dest)
@@ -1231,7 +1469,7 @@ def _install_ffmpeg(progress: Progress, cancel: threading.Event, log: Log) -> No
             progress=93,
             detail="下载音频解码器 (ffmpeg)",
             bytes=0,
-            totalBytes=0,
+            totalBytes=40_000_000,
             speed=0,
         )
     tmp = CACHE / "ffmpeg-pkg"
@@ -1247,6 +1485,10 @@ def _install_ffmpeg(progress: Progress, cancel: threading.Event, log: Log) -> No
                 progress=progress,
                 cancel=cancel,
                 log=log,
+                progress_span=(93.0, 96.0),
+                estimate_bytes=40_000_000,
+                phase="tools",
+                label="下载音频解码器 (ffmpeg)",
             )
             last_error = None
             break
@@ -1322,6 +1564,15 @@ def install(
     else:
         _log("python components already present", log)
         info = {key: state.get(key) for key in ("torch", "cuda", "devices")}
+        if progress:
+            progress(
+                phase="python",
+                progress=48,
+                detail="Python 组件已安装",
+                bytes=0,
+                totalBytes=0,
+                speed=0,
+            )
     if chosen == "cuda" and info.get("cuda") is False:
         # torch CUDA wheel installed but no usable device: keep the CPU runtime,
         # just stop claiming this is a CUDA install.
@@ -1334,19 +1585,38 @@ def install(
                 phase="python",
                 progress=48,
                 detail="CUDA 不可用，已切换为 CPU 兼容模式",
+                bytes=0,
+                totalBytes=0,
+                speed=0,
             )
         chosen = "cpu"
     if not model_ready():
         _install_models(progress, cancel, log)
     else:
         _log("models already present", log)
+        if progress:
+            progress(
+                phase="models",
+                progress=88,
+                detail="模型已就绪",
+                bytes=0,
+                totalBytes=0,
+                speed=0,
+            )
     if not node_ready():
         _install_node(progress, cancel, log)
     if not ffmpeg_ready():
         _install_ffmpeg(progress, cancel, log)
 
     if progress:
-        progress(phase="verify", progress=98, detail="校验安装结果", bytes=0, totalBytes=0)
+        progress(
+            phase="verify",
+            progress=98,
+            detail="校验安装结果",
+            bytes=0,
+            totalBytes=0,
+            speed=0,
+        )
     if not ready():
         missing = [
             component["label"]
@@ -1366,13 +1636,20 @@ def install(
         }
     )
     if progress:
-        progress(phase="ready", progress=100, detail="组件准备完成", bytes=0, totalBytes=0)
+        progress(
+            phase="ready",
+            progress=100,
+            detail="组件准备完成",
+            bytes=0,
+            totalBytes=0,
+            speed=0,
+        )
     return status(chosen)
 
 
 def reset() -> None:
     """Remove downloaded components (models/runtime/tools), keeping user data."""
-    for path in (PYTHON_DIR, BIN_DIR, MODELS, CACHE):
+    for path in (PYTHON_DIR, BIN_DIR, MODELS, CACHE, PIP_TMP):
         shutil.rmtree(path, ignore_errors=True)
     STATE_FILE.unlink(missing_ok=True)
 
