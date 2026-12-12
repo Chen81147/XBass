@@ -123,6 +123,9 @@ cd app/web && npm run build && cd ../..
 .venv/bin/python scripts/release.py --variant offline --target mac-arm64 --formats zip,dmg
 ```
 
+当前版本的更新内容和验证记录见
+[`docs/releases/V1.0.3.md`](docs/releases/V1.0.3.md)。
+
 也可以直接跑 CLI 全流程：
 
 ```bash

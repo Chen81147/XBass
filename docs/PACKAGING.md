@@ -108,7 +108,7 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
 - `XBass-<version>-mac-arm64-mps.zip` / `XBass-<version>-win-x64-cuda.zip`（offline）
 - `manifest-<target>-<variant>.json`、`SHA256SUMS-<target>-<variant>.txt`
 
-`--keep-work` 保留中间目录，方便排查。`--version 0.2.1` 可覆盖版本号（默认取
+`--keep-work` 保留中间目录，方便排查。`--version 1.0.3` 可覆盖版本号（默认取
 `app/web/package.json`）。
 
 ## 首次启动组件安装
