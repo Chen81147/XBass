@@ -83,7 +83,23 @@ const SIDEBAR_KEY = "xbass:sidebarCollapsed";
 const RAIL_KEY = "xbass:railCollapsed";
 const STEM_HIDDEN_KEY = "xbass:stemHidden";
 const STEM_BAR_KEY = "xbass:stemBarHidden";
+const STEM_SYNC_KEY = "xbass:stemSync";
+const STEM_MENU_WIDTH = 212;
 const PLAYBACK_VERSION = 2;
+
+// How the stem preview relates to the score: no link at all, locate only when
+// the user scrubs the waveform, or also follow the audio while it plays.
+type StemSyncMode = "off" | "scrub" | "follow";
+
+function loadStemSync(): StemSyncMode {
+  try {
+    const raw = localStorage.getItem(STEM_SYNC_KEY);
+    if (raw === "off" || raw === "scrub" || raw === "follow") return raw;
+  } catch {
+    // Storage is best-effort.
+  }
+  return "follow";
+}
 
 // The top-bar speed control offers these fixed steps; anything else loaded from
 // storage snaps to the nearest one so the dropdown never shows a blank value.
@@ -825,6 +841,23 @@ function scoreDurationMs(score: any): number {
   return ms;
 }
 
+// Maps an audio position to the master bar that starts at that point. Bars can
+// carry their own tempo, so walk the same timeline as scoreDurationMs instead
+// of assuming one constant BPM.
+function barIndexAtMs(score: any, ms: number): number {
+  const bars: any[] = score?.masterBars ?? [];
+  if (!bars.length) return 0;
+  const fallbackTempo = Number(score.tempo) || 120;
+  let elapsed = 0;
+  for (let i = 0; i < bars.length; i += 1) {
+    const ticks = bars[i].calculateDuration ? bars[i].calculateDuration() : 0;
+    const tempo = Number(bars[i].tempo) || fallbackTempo;
+    elapsed += (ticks / 960) * (60000 / tempo);
+    if (ms < elapsed) return i;
+  }
+  return bars.length - 1;
+}
+
 export default function App() {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
@@ -841,6 +874,8 @@ export default function App() {
     hadStyle: boolean;
     colors: Map<number, any>;
   } | null>(null);
+  const barSyncRef = useRef<number | null>(null);
+  const barHighlightRef = useRef<HTMLDivElement | null>(null);
   const historyRef = useRef<HistoryItem[]>([]);
   const jobRef = useRef<Job | null>(null);
   const jobIdRef = useRef<string | null>(null);
@@ -899,8 +934,15 @@ export default function App() {
   const [stemBarHidden, setStemBarHidden] = useState(
     () => localStorage.getItem(STEM_BAR_KEY) === "1",
   );
+  const [stemSync, setStemSync] = useState<StemSyncMode>(loadStemSync);
   const [speedOpen, setSpeedOpen] = useState(false);
   const [stemMenuOpen, setStemMenuOpen] = useState(false);
+  // The popover is `position: fixed` so the scrollable rail body cannot clip it
+  // (and does not grow a scrollbar when it opens). Coordinates come from the
+  // trigger's viewport rect at open time.
+  const [stemMenuPos, setStemMenuPos] = useState<{ left: number; top: number } | null>(
+    null,
+  );
   const stemMixerRef = useRef<StemMixerHandle | null>(null);
   const [currentKey, setCurrentKey] = useState("C");
   const [logOpen, setLogOpen] = useState(false);
@@ -1005,6 +1047,98 @@ export default function App() {
     if (context) void context.close().catch(() => {});
     setCountInBeat(0);
   }, []);
+
+  const clearBarHighlight = useCallback(() => {
+    barSyncRef.current = null;
+    barHighlightRef.current?.remove();
+    barHighlightRef.current = null;
+    // Hand the blue playback cursor back to alphaTab.
+    hostRef.current?.classList.remove("has-stem-highlight");
+  }, []);
+
+  // Draws a bar-sized rectangle over the rendered notation. alphaTab only
+  // exposes element-level highlights for playback, so keep this overlay in the
+  // host container and position it from the layout bounds.
+  const placeBarHighlight = useCallback(
+    (api: any, index: number, animate: boolean) => {
+      const host = hostRef.current;
+      const bounds = api?.boundsLookup?.findMasterBarByIndex?.(index);
+      if (!host || !bounds) return;
+      let element = barHighlightRef.current;
+      if (!element || !element.isConnected) {
+        element = document.createElement("div");
+        element.className = "xbass-bar-highlight";
+        element.setAttribute("aria-hidden", "true");
+        host.appendChild(element);
+        barHighlightRef.current = element;
+      }
+      // The amber preview box replaces alphaTab's blue playback cursor while it
+      // is visible; two different "current bars" at once are confusing.
+      host.classList.add("has-stem-highlight");
+      const box = bounds.realBounds;
+      element.style.left = `${Math.max(0, box.x)}px`;
+      element.style.top = `${Math.max(0, box.y)}px`;
+      element.style.width = `${Math.max(0, box.w)}px`;
+      element.style.height = `${Math.max(0, box.h)}px`;
+      if (animate) {
+        element.classList.remove("is-on");
+        // Force a reflow so the fade-in replays on consecutive seeks.
+        void element.offsetWidth;
+        element.classList.add("is-on");
+      } else {
+        element.classList.add("is-on");
+      }
+    },
+    [],
+  );
+
+  const syncScoreToSeconds = useCallback(
+    (seconds: number) => {
+      const api = apiRef.current;
+      if (!api?.score) return;
+      const index = barIndexAtMs(api.score, Math.max(0, seconds * 1000));
+      barSyncRef.current = index;
+      placeBarHighlight(api, index, true);
+      const bounds = api.boundsLookup?.findMasterBarByIndex?.(index);
+      const ui = api.uiFacade;
+      if (!bounds || !ui) return;
+      const scroll = ui.getScrollContainer?.();
+      if (!scroll) return;
+      const offset = ui.getOffset(scroll, api.container);
+      // Leave a little breathing room above the bar instead of aligning its
+      // top edge with the viewport (alphaTab's own scrollOffsetY pushes the
+      // target above the visible area).
+      const y = offset.y + bounds.realBounds.y - 28;
+      ui.scrollToY(scroll, Math.max(0, y), 280);
+    },
+    [placeBarHighlight],
+  );
+
+  const handleStemSeek = useCallback(
+    (seconds: number) => {
+      // The preview and the score share the speakers; a scrub is a new
+      // listening position, so stop the score player and any count-in first.
+      cancelCountIn();
+      apiRef.current?.pause();
+      if (stemSync === "off") return;
+      syncScoreToSeconds(seconds);
+    },
+    [cancelCountIn, stemSync, syncScoreToSeconds],
+  );
+
+  const handleStemTime = useCallback(
+    (seconds: number) => {
+      if (stemSync !== "follow") return;
+      const api = apiRef.current;
+      if (!api?.score) return;
+      // Only move when the bar actually changes, otherwise the forced scroll
+      // fights the user and burns frames at the 120ms callback rate.
+      const index = barIndexAtMs(api.score, Math.max(0, seconds * 1000));
+      if (barSyncRef.current === index) return;
+      syncScoreToSeconds(seconds);
+    },
+    [stemSync, syncScoreToSeconds],
+  );
 
   const startCountIn = useCallback(() => {
     const api = apiRef.current;
@@ -1133,6 +1267,12 @@ export default function App() {
     localStorage.setItem(STEM_BAR_KEY, stemBarHidden ? "1" : "0");
   }, [stemBarHidden]);
 
+  useEffect(() => {
+    localStorage.setItem(STEM_SYNC_KEY, stemSync);
+    // Turning the link off leaves the last amber bar behind otherwise.
+    if (stemSync === "off") clearBarHighlight();
+  }, [clearBarHighlight, stemSync]);
+
   // Stems live in the project directory, not in job.json: fetch them once the
   // job is done so old projects (no stems) simply show nothing.
   useEffect(() => {
@@ -1203,6 +1343,8 @@ export default function App() {
     applyScoreColors(api, document.documentElement.dataset.theme === "light" ? "light" : "dark");
 
     api.scoreLoaded.on((s: any) => {
+      // A new score invalidates any bar highlight from the previous project.
+      clearBarHighlight();
       // The score is loaded before the player generates its MIDI, so applying
       // the saved timbre here is enough for playback to pick it up.
       const tracks: any[] = s.tracks ?? [];
@@ -1257,9 +1399,12 @@ export default function App() {
         }
       });
     });
-    api.playerStateChanged.on((args: any) =>
-      setPlaying(args.state === alphaTab.synth.PlayerState.Playing),
-    );
+    api.playerStateChanged.on((args: any) => {
+      const isPlaying = args.state === alphaTab.synth.PlayerState.Playing;
+      // Once the score player runs, its own bar cursor takes over.
+      if (isPlaying) clearBarHighlight();
+      setPlaying(isPlaying);
+    });
     api.playerPositionChanged.on((args: any) => {
       if (args.endTime) setDurationMs(args.endTime);
       // The position event fires very often; keep the React tree at ~8 fps.
@@ -1273,15 +1418,22 @@ export default function App() {
       api.noteMouseDown.on((note: any) => selectNote(note));
     }
     api.error.on((e: any) => setError(String(e)));
+    // A re-render (theme, stave profile, edited note) changes the layout, so
+    // keep the bar highlight glued to the freshly rendered bounds.
+    api.renderFinished.on(() => {
+      const pending = barSyncRef.current;
+      if (pending != null) placeBarHighlight(api, pending, false);
+    });
 
     return () => {
+      clearBarHighlight();
       api.destroy();
       apiRef.current = null;
       if (import.meta.env.DEV && (window as any).__xbassApi === api) {
         delete (window as any).__xbassApi;
       }
     };
-  }, [selectNote]);
+  }, [clearBarHighlight, placeBarHighlight, selectNote]);
 
   useEffect(() => {
     if (import.meta.env.DEV) {
@@ -1365,19 +1517,31 @@ export default function App() {
 
   useEffect(() => {
     if (!stemMenuOpen) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (!stemMenuRef.current?.contains(event.target as Node)) setStemMenuOpen(false);
+    const onPointerDown = (event: MouseEvent) => {      if (!stemMenuRef.current?.contains(event.target as Node)) setStemMenuOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setStemMenuOpen(false);
     };
+    // Fixed coordinates go stale as soon as anything scrolls, so dismiss
+    // instead of trying to chase the trigger.
+    const onScroll = () => setStemMenuOpen(false);
     document.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
     };
   }, [stemMenuOpen]);
+
+  // The popover uses viewport coordinates captured on open; a new project or
+  // tab invalidates them, so never carry it across.
+  useEffect(() => {
+    setStemMenuOpen(false);
+  }, [jobId, railTab]);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current !== null) {
@@ -1842,6 +2006,7 @@ export default function App() {
       stopPolling();
       cancelCountIn();
       apiRef.current?.stop();
+      clearBarHighlight();
       jobIdRef.current = null;
       setJobId(null);
       setJob(null);
@@ -1861,7 +2026,7 @@ export default function App() {
       setArtistDraft("");
       localStorage.removeItem(LAST_JOB_KEY);
     },
-    [cancelCountIn, stopPolling],
+    [cancelCountIn, clearBarHighlight, stopPolling],
   );
 
   const requestTrash = useCallback(
@@ -2011,6 +2176,26 @@ export default function App() {
     setStemBarHidden(false);
   }, []);
 
+  const hideAllStems = useCallback(() => {
+    setHiddenStems(stems.map((stem) => stem.name));
+  }, [stems]);
+
+  const closeStemMenu = useCallback(() => setStemMenuOpen(false), []);
+
+  const openStemMenu = useCallback(() => {
+    const trigger = stemMenuRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    setStemMenuPos({
+      left: Math.min(
+        Math.max(8, rect.left),
+        window.innerWidth - STEM_MENU_WIDTH - 8,
+      ),
+      top: rect.bottom + 6,
+    });
+    setStemMenuOpen(true);
+  }, []);
+
   const setStemMixerVisible = useCallback(
     (visible: boolean) => {
       if (!visible) {
@@ -2088,11 +2273,13 @@ export default function App() {
   const stemMenuSummary =
     stems.length === 0
       ? "无分轨"
-      : allStemsHidden
-        ? "全部隐藏"
-        : stemHiddenCount > 0
-          ? `已隐藏 ${stemHiddenCount} 轨`
-          : "全部显示";
+      : stemBarHidden
+        ? "试听已关"
+        : allStemsHidden
+          ? "全部隐藏"
+          : stemHiddenCount > 0
+            ? `隐藏 ${stemHiddenCount} 轨`
+            : "全部显示";
   const statusMain =
     uploading && uploadPct > 0
       ? `上传中 ${uploadPct}%`
@@ -2892,16 +3079,18 @@ export default function App() {
 
                   <div className="settings-pair">
                     <div className="setting-field">
-                      <span>分轨显示</span>
+                      <span title="分轨显示与试听">分轨试听</span>
                       {stems.length > 0 ? (
                         <div className="stem-menu" ref={stemMenuRef}>
                           <button
                             type="button"
                             className={`stem-select ${stemMenuOpen ? "is-open" : ""}`}
-                            onClick={() => setStemMenuOpen((open) => !open)}
-                            aria-haspopup="listbox"
+                            onClick={() =>
+                              stemMenuOpen ? closeStemMenu() : openStemMenu()
+                            }
+                            aria-haspopup="dialog"
                             aria-expanded={stemMenuOpen}
-                            title="选择要显示的分轨"
+                            title="分轨显示与试听栏"
                           >
                             <span>{stemMenuSummary}</span>
                             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -2911,18 +3100,40 @@ export default function App() {
                           {stemMenuOpen && (
                             <div
                               className="stem-popover"
-                              role="listbox"
-                              aria-label="分轨显示"
-                              aria-multiselectable="true"
+                              role="dialog"
+                              aria-label="分轨与试听"
+                              style={{
+                                left: stemMenuPos?.left ?? 0,
+                                top: stemMenuPos?.top ?? 0,
+                              }}
                             >
+                              <div className="stem-popover-head">
+                                <span>试听栏</span>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={stemMixerVisible}
+                                  className={`stem-bar-switch ${stemMixerVisible ? "is-on" : ""}`}
+                                  title={
+                                    stemMixerVisible
+                                      ? "隐藏整条分轨试听栏"
+                                      : "显示整条分轨试听栏"
+                                  }
+                                  onClick={() =>
+                                    setStemMixerVisible(!stemMixerVisible)
+                                  }
+                                >
+                                  <i aria-hidden="true" />
+                                </button>
+                              </div>
+                              <div className="stem-popover-sep" aria-hidden="true" />
                               {stems.map((stem) => {
                                 const visible = !hiddenStems.includes(stem.name);
                                 return (
                                   <button
                                     key={stem.name}
                                     type="button"
-                                    role="option"
-                                    aria-selected={visible}
+                                    aria-pressed={visible}
                                     className={`stem-popover-item ${visible ? "" : "is-off"}`}
                                     onClick={() => toggleStemVisibility(stem.name)}
                                   >
@@ -2944,13 +3155,15 @@ export default function App() {
                                   </button>
                                 );
                               })}
-                              <button
-                                type="button"
-                                className="stem-show-all"
-                                onClick={showAllStems}
-                              >
-                                全部显示
-                              </button>
+                              <div className="stem-popover-sep" aria-hidden="true" />
+                              <div className="stem-popover-foot">
+                                <button type="button" onClick={showAllStems}>
+                                  全部显示
+                                </button>
+                                <button type="button" onClick={hideAllStems}>
+                                  全部隐藏
+                                </button>
+                              </div>
                             </div>
                           )}
                         </div>
@@ -2960,25 +3173,40 @@ export default function App() {
                     </div>
 
                     <div className="setting-field">
-                      <span>分轨试听</span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={stemMixerVisible}
-                        className={`setting-switch ${stemMixerVisible ? "is-on" : ""}`}
-                        disabled={stems.length === 0}
-                        title={stemMixerVisible ? "隐藏分轨试听栏" : "显示分轨试听栏"}
-                        onClick={() => setStemMixerVisible(!stemMixerVisible)}
+                      <span title="分轨乐谱联动">分轨乐谱联动</span>
+                      <div
+                        className="segmented setting-segmented"
+                        role="group"
+                        aria-label="分轨乐谱联动"
                       >
-                        <span>
-                          {stems.length === 0
-                            ? "无分轨"
-                            : stemMixerVisible
-                              ? "显示中"
-                              : "已隐藏"}
-                        </span>
-                        <i aria-hidden="true" />
-                      </button>
+                        <button
+                          type="button"
+                          className={stemSync === "off" ? "active" : ""}
+                          aria-pressed={stemSync === "off"}
+                          title="关闭：试听不影响谱面"
+                          onClick={() => setStemSync("off")}
+                        >
+                          关闭
+                        </button>
+                        <button
+                          type="button"
+                          className={stemSync === "scrub" ? "active" : ""}
+                          aria-pressed={stemSync === "scrub"}
+                          title="拖动定位：拖动波形才定位，播放时不跟随"
+                          onClick={() => setStemSync("scrub")}
+                        >
+                          拖动
+                        </button>
+                        <button
+                          type="button"
+                          className={stemSync === "follow" ? "active" : ""}
+                          aria-pressed={stemSync === "follow"}
+                          title="跟随播放：拖动定位，并在试听播放时逐小节跟随"
+                          onClick={() => setStemSync("follow")}
+                        >
+                          跟随
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -2994,6 +3222,8 @@ export default function App() {
               stems={stems}
               hidden={hiddenStems}
               onError={setError}
+              onSeek={handleStemSeek}
+              onTime={handleStemTime}
               onPlay={() => {
                 // Stem preview and score playback must not run together.
                 apiRef.current?.pause();

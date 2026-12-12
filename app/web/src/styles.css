@@ -1726,9 +1726,20 @@ button.danger:hover:not(:disabled) {
 
 .score-card {
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto minmax(0, 1fr);
   align-content: stretch;
   gap: 8px;
+  /* Match the flow card. Without a fixed height the settings tab (more rows)
+     grew this card and pushed the score viewer down when it was opened. */
+  height: 180px;
+}
+
+.score-card > .rail-section {
+  min-height: 0;
+  overflow-y: auto;
+  /* `overflow-y: auto` also turns the x axis into `auto`; without this a
+     narrow window shows a horizontal scrollbar inside the settings card. */
+  overflow-x: hidden;
 }
 
 .flow-head {
@@ -2089,19 +2100,94 @@ button.danger:hover:not(:disabled) {
   transform: rotate(180deg);
 }
 
+/* Fixed positioning keeps this panel out of the rail's scroll container; as an
+   absolutely positioned child it was clipped and added a vertical scrollbar.
+   Left/top are set inline from the trigger rect when it opens. */
 .stem-popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 40;
+  position: fixed;
+  z-index: 1200;
   display: grid;
   gap: 1px;
-  width: 148px;
-  padding: 5px;
+  width: 212px;
+  padding: 6px;
   border: 1px solid var(--line-strong);
   border-radius: 9px;
   background: #0b1017;
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
+}
+
+.stem-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 6px 5px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.stem-bar-switch {
+  position: relative;
+  width: 30px;
+  height: 16px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: #3a4658;
+  transition: background 0.16s ease;
+}
+
+.stem-bar-switch i {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #eef4ff;
+  transition: transform 0.16s ease;
+}
+
+.stem-bar-switch.is-on {
+  background: #2563eb;
+}
+
+.stem-bar-switch.is-on i {
+  transform: translateX(14px);
+}
+
+.stem-popover-sep {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--line);
+}
+
+.stem-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 4px 2px 0;
+  border-top: 1px solid var(--line);
+}
+
+.stem-popover-foot button {
+  padding: 3px 4px;
+  border: 0;
+  background: none;
+  color: var(--blue);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.stem-popover-foot button:last-child {
+  color: var(--muted);
+}
+
+.stem-popover-foot button:hover {
+  color: var(--blue-text);
 }
 
 .stem-popover-item {
@@ -2150,77 +2236,6 @@ button.danger:hover:not(:disabled) {
   width: 7px;
   height: 7px;
   box-shadow: none;
-}
-
-.stem-show-all {
-  margin-top: 3px;
-  padding: 6px 6px 2px;
-  border: 0;
-  border-top: 1px solid var(--line);
-  background: transparent;
-  color: var(--blue);
-  font-size: 10px;
-  font-weight: 600;
-  text-align: right;
-}
-
-.stem-show-all:hover {
-  color: #93c5fd;
-}
-
-.setting-switch {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 5px;
-  width: 100%;
-  height: 23px;
-  padding: 0 4px 0 7px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  background: #0b1118;
-  color: var(--muted);
-  font-size: 10.5px;
-  white-space: nowrap;
-}
-
-.setting-switch:disabled {
-  cursor: not-allowed;
-  opacity: 0.55;
-}
-
-.setting-switch i {
-  position: relative;
-  width: 24px;
-  height: 14px;
-  flex: 0 0 auto;
-  border-radius: 999px;
-  background: #3a4658;
-  transition: background 0.16s ease;
-}
-
-.setting-switch i::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: #eef4ff;
-  transition: transform 0.16s ease;
-}
-
-.setting-switch.is-on {
-  color: var(--text);
-}
-
-.setting-switch.is-on i {
-  background: #2563eb;
-}
-
-.setting-switch.is-on i::after {
-  transform: translateX(10px);
 }
 
 .settings-hint {
@@ -2536,7 +2551,8 @@ button.danger:hover:not(:disabled) {
 }
 
 /* Playback cursor — alphaTab only positions the elements; these give them a
-   Guitar Pro-style highlight that is readable on both paper colors. */
+   Guitar Pro-style highlight that is readable on both paper colors. Solid blue
+   is the live score player. */
 .alphaTab .at-cursor-bar {
   background: color-mix(in srgb, var(--blue) 22%, transparent);
 }
@@ -2548,6 +2564,46 @@ button.danger:hover:not(:disabled) {
 
 .alphaTab .at-selection {
   background: color-mix(in srgb, var(--blue) 16%, transparent);
+}
+
+/* While the amber stem-preview box is on screen the blue replay cursor would
+   point at a different bar; hide it so only one "current position" shows. */
+.alphaTab.has-stem-highlight .at-cursor-bar,
+.alphaTab.has-stem-highlight .at-cursor-beat {
+  opacity: 0;
+}
+
+/* Bar highlight shown when the user scrubs or follows the stem waveform. It is
+   a plain absolutely-positioned box inside the alphaTab host, positioned from
+   the rendered layout bounds so it follows page scrolling without extra math.
+   Amber + dashed keeps it distinct from the blue score playback cursor. */
+.alphaTab .xbass-bar-highlight {
+  position: absolute;
+  z-index: 900;
+  pointer-events: none;
+  border: 1.5px dashed color-mix(in srgb, var(--amber) 82%, transparent);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--amber) 16%, transparent),
+    0 6px 24px color-mix(in srgb, var(--amber) 20%, transparent);
+  opacity: 0;
+  transform: scaleY(0.94);
+}
+
+.alphaTab .xbass-bar-highlight.is-on {
+  animation: xbass-bar-highlight-in 200ms ease-out forwards;
+}
+
+@keyframes xbass-bar-highlight-in {
+  from {
+    opacity: 0;
+    transform: scaleY(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
 }
 
 .theme-toggle {
@@ -3269,6 +3325,7 @@ button.danger:hover:not(:disabled) {
 }
 
 .alphaTab {
+  position: relative;
   display: block;
   width: 100%;
   height: auto;

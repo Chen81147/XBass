@@ -188,6 +188,11 @@ E2E_PROJECT=<项目文件夹名> node scripts/editor-e2e.mjs
 同级仓库 `../xbass-mcp` 是独立的 TypeScript MCP 服务，通过 HTTP 调本后端，
 不复制流水线。它只接收本地文件，不负责下载歌曲。
 
+WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
+`%USERPROFILE%\.workbuddy\mcp.json`），条目要写绝对 Node 路径和 `XBASS_API`，
+不要假设它的 PATH 与终端一致。改完配置要在 MCP 面板批准/启用；
+`mcp-approvals.json` 的 key 是 `sha256(command|排序后的args|排序后的env键)::server名`。
+
 后端为它提供的契约（改这些会破坏 MCP，`API_VERSION` 在 `main.py` 顶部）：
 
 - `GET /api/health`：`version`、`apiVersion`、`root`、`home`、`device`、
@@ -272,10 +277,19 @@ E2E_PROJECT=<项目文件夹名> node scripts/editor-e2e.mjs
 - 前端持久化键：`xbass:lastJobId`、`xbass:theme`、`xbass:staveProfile`、`xbass:key:<jobId>`、
   `xbass:playback`（音色/节拍器/预备拍/循环/速度）、`xbass:mix:<jobId>`（分轨试听每轨音量/
   静音与当前波形轨）、`xbass:stemHidden`（隐藏的试听轨道名）、`xbass:stemBarHidden`（整条试听栏
-  是否隐藏）、`xbass:sidebarCollapsed`、
+  是否隐藏）、`xbass:stemSync`（试听联动方式 `off` / `scrub` / `follow`，默认 `follow`）、
+  `xbass:sidebarCollapsed`、
   `xbass:railCollapsed`（左侧栏/上方流程与乐谱详情折叠状态）。
 - 播放速度是顶部播放栏的 7 档下拉（0.5/0.75/1/1.25/1.5/1.75/2），存在 `xbass:playback`；
   读取旧值时先夹到 0.5–2 再吸附到最近档位。
+- 顶部信息区右侧 `.score-card` 固定 `height: 180px`（与流程卡片一致），内部
+  `.rail-section` 允许滚动并强制 `overflow-x: hidden`（`overflow-y: auto` 会把另一轴
+  也算成 auto，窄窗口会冒出横向滚动条）；设置布局必须放进这个高度
+  （第二行是 `分轨试听 | 分轨乐谱联动` 两列），否则卡片变高会把分轨条和谱面整体往下推。
+- 分轨显示和试听栏合并成同一个下拉：面板用 `position: fixed` + 打开时按触发按钮
+  `getBoundingClientRect()` 写 left/top，不能改回 `absolute`——它位于可滚动的
+  `.rail-section` 里，绝对定位会被裁切并让卡片长出竖向滚动条。面板内是「试听栏」总开关、
+  多选轨道和「全部显示/全部隐藏」。
 - alphaTab 资源由 `@coderline/alphatab-vite` 复制到
   `app/web/public/font|soundfont`，这些目录被 gitignore，不要手写或提交。
 
@@ -290,6 +304,16 @@ E2E_PROJECT=<项目文件夹名> node scripts/editor-e2e.mjs
 - 仅四线谱/标准谱切换用 `StaveProfile.Tab` / `StaveProfile.ScoreTab`。
 - alphaTex 的贝斯音色 token 必须用 `electricbassfinger` / `electricbasspick` 等有效名；
   写成 `electricbass` 会被解析成 program 0（钢琴），播放音色会完全不对。
+- 分轨波形拖动会触发 `handleStemSeek`：按 `masterBars` 的时间轴把秒数换算成小节，
+  用 `api.boundsLookup.findMasterBarByIndex()` 取 `realBounds`，在 `.alphaTab` 内绝对定位
+  `.xbass-bar-highlight`，再用 `api.uiFacade.scrollToY()` 滚动 `.viewer`。只到小节级；
+  不要改成 `api.highlightPlaybackRange()`，它会污染用户的播放区间选择。
+- 试听联动由 `xbass:stemSync` 控制：`off` 不联动，`scrub` 只在拖动时定位，`follow`
+  （默认）还通过 `StemMixer` 的 `onTime` 在播放时逐小节跟随。`handleStemTime` 只在小节
+  索引变化时滚动，否则会在 120ms 回调里反复和用户抢滚动。
+- 试听高亮是琥珀色虚线框，谱面播放光标是蓝色实心条。高亮存在时 `.alphaTab` 会加
+  `has-stem-highlight`，用 CSS 把 `.at-cursor-bar` / `.at-cursor-beat` 的 opacity 置 0，
+  避免同时出现两个“当前位置”；谱面开始播放时 `clearBarHighlight()` 会移除这个类。
 
 ## 已知限制
 

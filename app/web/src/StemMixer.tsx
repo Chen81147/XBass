@@ -29,6 +29,10 @@ type StemMixerProps = {
   hidden?: string[];
   /** Called whenever this mixer starts playback, so the score player can stop. */
   onPlay: () => void;
+  /** Called when the user seeks the preview, so the score can follow along. */
+  onSeek?: (seconds: number) => void;
+  /** Reported while the preview plays so the score can follow the progress. */
+  onTime?: (seconds: number) => void;
   /** Report failures such as being unable to reveal the project folder. */
   onError?: (message: string) => void;
 };
@@ -272,7 +276,7 @@ function StemMute({
 }
 
 const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer(
-  { jobId, stems, hidden, onPlay, onError },
+  { jobId, stems, hidden, onPlay, onSeek, onTime, onError },
   ref,
 ) {
   const [mix, setMix] = useState<MixState>(() => loadMix(jobId, stems));
@@ -305,6 +309,10 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
   const lastUiRef = useRef(0);
   const onPlayRef = useRef(onPlay);
   onPlayRef.current = onPlay;
+  const onSeekRef = useRef(onSeek);
+  onSeekRef.current = onSeek;
+  const onTimeRef = useRef(onTime);
+  onTimeRef.current = onTime;
 
   const clockName = stems[0]?.name ?? "";
   const hiddenNames = useMemo(() => new Set(hidden ?? []), [hidden]);
@@ -455,6 +463,9 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
     if (now - lastUiRef.current > 120) {
       lastUiRef.current = now;
       setDisplayTime(clock.currentTime);
+      // The score uses this to keep its bar highlight on the bar currently
+      // playing; the 120ms throttle is plenty for bar-level resolution.
+      onTimeRef.current?.(clock.currentTime);
     }
     if (!clock.paused && !clock.ended) {
       rafRef.current = requestAnimationFrame(loop);
@@ -492,6 +503,7 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
       timeRef.current = next;
       setDisplayTime(next);
       drawWave();
+      onSeekRef.current?.(next);
     },
     [drawWave],
   );
