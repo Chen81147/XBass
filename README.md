@@ -80,15 +80,30 @@ cp .env.example .env
 
 ### 启动
 
-```bash
-# 终端 1：后端
-cd app/backend
-.venv/bin/uvicorn main:app --reload --port 8000
+日常使用推荐 app 模式（只有一个端口）。改前端时要热更新，用开发模式：
 
-# 终端 2：前端
-cd app/web
-npm run dev
+```bash
+# 开发模式：后端 + Vite，一条命令，端口自动收敛
+.venv/bin/python scripts/dev.py
+
+# 只看端口占用 / 停止 / 强制重启
+.venv/bin/python scripts/dev.py --status
+.venv/bin/python scripts/dev.py --stop
+.venv/bin/python scripts/dev.py --restart
 # 打开 http://localhost:5173
+```
+
+- 后端会在 8000/8001/8002 里选一个没被别的 XBass 占用的端口（安装版常驻 8000 时用 8001），
+  并通过 `XBASS_API` 告诉 Vite 代理到哪，不会再出现"Vite 连到安装版"的错乱；
+- 两个进程的 pid 记录在 `.cache/xbass-dev/server.json`，日志在 `.cache/xbass-dev/*.log`；
+- `--status` 是只读的，能看出每个端口属于本仓库还是别的安装；
+- 想手动开两个终端也可以，Vite 的 `/api` 默认仍指向 `127.0.0.1:8000`：
+
+```bash
+# 终端 1
+cd app/backend && .venv/bin/uvicorn main:app --reload --port 8000
+# 终端 2（后端端口不是 8000 时用 XBASS_API 指过去）
+cd app/web && XBASS_API=http://127.0.0.1:8001 npm run dev
 ```
 
 ### 应用模式（独立窗口，无地址栏）
@@ -100,7 +115,7 @@ cd app/web && npm run build && cd ../..
 .venv/bin/python scripts/launch_app.py
 ```
 
-- 自动选空闲端口（优先 8000），等 `/api/health` 就绪后再开窗口；
+- 自动选空闲端口（8000 → 8001 → 8002），等 `/api/health` 就绪后再开窗口；
 - 优先使用 Chrome / Edge / Chromium 的 `--app` 模式，没有则退回默认浏览器；
 - 再次运行会复用同版本的后端；检测到同目录旧版本会先停止再重启，避免打开旧界面；
 - 关闭窗口不会结束后台服务；需要结束时用 `--stop`（有任务运行时会拒绝）；
@@ -108,7 +123,10 @@ cd app/web && npm run build && cd ../..
   状态文件丢失也能停（有任务运行时拒绝，加 `--force` 强制）。
 
 构建过 `dist` 之后，也可以直接访问 `http://127.0.0.1:8000/`；
-开发时仍用上面的 Vite `:5173` + `/api` 代理。
+开发时仍用上面的 `scripts/dev.py`（Vite `:5173` + `/api` 代理到实际后端端口）。
+
+端口约定：正式使用时整个应用只占 **一个** 端口；只有开发模式才会多一个 Vite
+`:5173`（热更新用），它由 `scripts/dev.py` 统一管理。
 
 给自己或他人分发安装包（macOS arm64 / Windows x64）见
 [`docs/PACKAGING.md`](docs/PACKAGING.md)。默认是 **slim 包**：首次启动在网页里

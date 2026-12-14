@@ -166,7 +166,7 @@ def _pick_port(preferred: int | None = None, avoid: set[int] | None = None) -> i
     avoid = avoid or set()
     if preferred is not None:
         return preferred
-    for port in (8000, 8001, 8002, 8765):
+    for port in (8000, 8001, 8002):
         if port in avoid:
             continue
         if _port_free(port):
@@ -246,6 +246,8 @@ def _scan_backends(
             ports.append(int(state["port"]))
     except (TypeError, ValueError):
         pass
+    # 8765 and 8003/8004 are never picked any more; they stay in the scan so a
+    # backend left behind by an older build can still be reused or stopped.
     for port in (8000, 8001, 8002, 8003, 8004, 8765):
         if port not in ports:
             ports.append(port)
@@ -759,6 +761,8 @@ def _stop(args: argparse.Namespace) -> int:
             ports.append(int(state["port"]))
     except (TypeError, ValueError):
         pass
+    # Same legacy scan as _scan_backends: stopping must still find backends
+    # that older builds started on 8003/8004/8765.
     for port in (8000, 8001, 8002, 8003, 8004, 8765):
         if port not in ports:
             ports.append(port)
@@ -946,6 +950,8 @@ def main() -> int:
 
     lock = _acquire_instance_lock()
     if lock is None:
+        # Another launcher is booting; wait on anything it could have picked,
+        # including ports only older builds used.
         picked = _wait_for_any(list(foreign) + [8000, 8001, 8002, 8003, 8004, 8765], 90.0)
         if picked is not None:
             return _attach(picked, args)

@@ -33,17 +33,21 @@ cp .env.example .env
 ## 启动
 
 ```bash
-# 后端
-cd app/backend
-.venv/bin/uvicorn main:app --reload --port 8000
-
-# 前端（另一个终端）
-cd app/web
-npm run dev
+# 开发模式：一条命令启停后端 + Vite，端口自动收敛
+.venv/bin/python scripts/dev.py
+.venv/bin/python scripts/dev.py --status   # 只读：每个端口属于谁
+.venv/bin/python scripts/dev.py --stop     # 只停本脚本启动的进程
+.venv/bin/python scripts/dev.py --restart
 # http://localhost:5173
 ```
 
-Vite 已把 `/api` 代理到 `http://127.0.0.1:8000`，前端不要写死后端地址。
+`scripts/dev.py` 在 8000/8001/8002 里挑一个没被别的 XBass 占用的后端端口（安装版常驻
+8000 时用 8001），通过 `XBASS_API` 传给 Vite，pid 和日志写在 `.cache/xbass-dev/`。
+手动起两个终端也可以：Vite 的 `/api` 默认指向 `127.0.0.1:8000`，可用 `XBASS_API`
+覆盖；`vite.config.ts` 在端口/后端不对时会打印警告。
+
+端口约定：正式使用（`scripts/launch_app.py` / 安装包）只占 **一个** 端口，候选
+8000→8001→8002；Vite `:5173` 只是开发期热更新。不要新增常驻端口，也不要把它写死。
 
 后端在 import 时自动加载仓库根目录 `.env`；`poc_dettato.sh` 也会 source 它。
 环境变量重点：
@@ -110,6 +114,21 @@ ffmpeg 下载到 `XBASS_HOME`；`/api/transcribe` 在组件 ready 前返回 409�
 - 纯前端样式/布局：只跑 `npm run typecheck` + `npm run build`，不跑 Playwright。
 - 涉及转录、播放、alphaTab、文件接口、任务流程：再跑对应的 Playwright 聚焦验证。
 
+## 验证与交互边界（重要）
+
+- 验证默认**无头**：Playwright 用 `headless: true` + 临时 browser context/profile，
+  断言 DOM / `window.__xbassApi` / 截图即可。不要用 `headless: false`，不要弹出窗口、
+  抢焦点或放声音；用户就在这台机器上工作。
+- 不要使用用户的 Chrome 配置 / Cookies / 已登录会话，也不要连用户的调试端口。
+- 能用非浏览器手段验证的先做：`npm run typecheck`、`npm run build`、curl 打接口、读日志。
+- 需要真实听感、需要看动画，或 headless 下复现不出来时，**停下来告诉用户**，让用户自己点；
+  不要擅自开可见窗口。
+- 不要启动/停止/占用用户已经在跑的服务：安装版后端常驻 8000，Vite 同时只跑一个；
+  不要 `kill` 不是你启动的进程。开发服务器用 `scripts/dev.py`（`--status` 只读），
+  需要额外端口时选空闲端口，用完停掉。
+- 自己起的临时服务、临时脚本、Playwright profile 用完即删（放系统临时目录，不要进仓库）；
+  不要覆盖受版本管理的截图（如 `docs/ui-editor.png`），必要时先备份再恢复。
+
 提交前至少跑：
 
 ```bash
@@ -119,7 +138,7 @@ npm run build
 
 cd "$(git rev-parse --show-toplevel)"
 app/backend/.venv/bin/python -m py_compile app/backend/main.py
-.venv/bin/python -m py_compile scripts/separate_worker.py scripts/dettato_worker.py scripts/midi_to_alphatex.py scripts/detect_tempo.py
+.venv/bin/python -m py_compile scripts/separate_worker.py scripts/dettato_worker.py scripts/midi_to_alphatex.py scripts/detect_tempo.py scripts/dev.py scripts/launch_app.py
 ```
 
 ## E2E / 单点验证
@@ -134,10 +153,11 @@ E2E_PROJECT=<项目文件夹名> node scripts/editor-e2e.mjs
 
 - `e2e.mjs` 默认上传 `data/input/norwegian-wood-30s.wav`，可用 `E2E_AUDIO` 覆盖。
 - `editor-e2e.mjs` 需要一个已完成项目，默认 `05482624`，可用 `E2E_PROJECT` 覆盖。
-- 两个脚本都把 Chrome 路径写死为 macOS 的
-  `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`，其他平台要改。
+- 两个脚本都默认无头运行，页面地址可用 `XBASS_WEB_URL` 覆盖；Chrome 路径可以用
+  `CHROME_PATH` 覆盖（默认写死 macOS 的 Google Chrome）。
 - `editor-e2e.mjs` 会覆盖 `docs/ui-editor.png`，跑完注意检查是否要恢复。
-- 没有单元测试；需要聚焦验证时，直接用 Playwright 打开页面检查 DOM / `window.__xbassApi`。
+- 没有单元测试；需要聚焦验证时，用 Playwright 检查 DOM / `window.__xbassApi`，
+  临时脚本放系统临时目录，不要留在仓库里。
 
 ## 架构与数据流
 
@@ -350,7 +370,10 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
 - `midi_to_alphatex.py` 用 `tempo.json` 的 beats/downbeats 做拍点插值和小节线对齐；
   跨小节长音用 tie 延续，不再重新起音。
 - 调式检测同时支持大调和小调；alphaTex `\ks` 用 `cmajor` / `aminor` 这类 token。
-  前端调式下拉包含 12 大调 + 12 小调。
+  生成前的下拉仍列 12 大调 + 12 小调（此时没有可用调式）；生成后的调式下拉只列
+  当前调式的 12 个调，并在选项和标题行标出原调（`job.result.sourceKey` /
+  `sourceKeyMode`；旧任务在 `requestedKey` 为空时回退到 `result.key`）。
+  `↺` 用于还原原调，原调属于另一个调式时也只能靠它回去。
 - 移调后会先丢掉超出贝斯音域的音（低于最粗空弦、高于最高弦 + 24 品），
   不再把越界音夹到 24 品；24 品的 G4 属于合法音，会保留。
 - Beat This! 的拍点从贝斯进入处才开始时（纯贝斯轨常见），`BeatGrid` 会按整小节

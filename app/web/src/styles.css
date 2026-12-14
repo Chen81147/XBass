@@ -487,6 +487,18 @@ button.primary:hover:not(:disabled) {
   color: #e8ebf2;
 }
 
+.speed-trigger .speed-label {
+  color: #4a576b;
+  font-weight: 500;
+}
+
+.speed-trigger.is-modified .speed-label,
+.speed-trigger.is-open .speed-label,
+.speed-trigger:hover:not(:disabled) .speed-label {
+  color: inherit;
+  opacity: 0.72;
+}
+
 .speed-trigger.is-modified,
 .speed-trigger.is-open {
   border-color: #2f6ff0;
@@ -1909,12 +1921,17 @@ button.danger:hover:not(:disabled) {
 
 .score-line {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.35fr);
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 0.8fr) minmax(0, 1.6fr);
   gap: 7px;
   align-items: end;
   min-width: 0;
   color: var(--muted);
   font-size: 10px;
+}
+
+/* The pending-upload key picker has no BPM/bar siblings; let it use the row. */
+.score-line > select {
+  grid-column: 1 / -1;
 }
 
 .score-stat,
@@ -1966,6 +1983,61 @@ button.danger:hover:not(:disabled) {
   outline: none;
   border-color: var(--blue);
   box-shadow: 0 0 0 3px var(--blue-ring);
+}
+
+/* The key cell carries a permanent "original key" note so scrolling away and
+   transposing in another session does not leave the user guessing. */
+.score-key > i {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.key-origin {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted-2);
+  font-size: 9px;
+  letter-spacing: 0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.key-origin.is-transposed {
+  color: var(--amber);
+}
+
+.score-key-control {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.score-key-control select {
+  flex: 1 1 auto;
+}
+
+.score-key-reset {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 22px;
+  height: 27px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: #0b1118;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.score-key-reset:hover {
+  border-color: var(--blue);
+  color: var(--text);
 }
 
 .rail-empty {
@@ -2161,6 +2233,14 @@ button.danger:hover:not(:disabled) {
   height: 1px;
   margin: 4px 2px;
   background: var(--line);
+}
+
+.stem-popover-note {
+  margin: 0;
+  padding: 5px 6px 3px;
+  color: var(--muted-2);
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 .stem-popover-foot {
@@ -3785,6 +3865,11 @@ button.danger:hover:not(:disabled) {
 :root[data-theme="light"] .song-fields input {
   border-color: #dbe3ee;
   background-color: #ffffff;
+}
+
+:root[data-theme="light"] .score-key-reset {
+  border-color: #dbe3ee;
+  background: #ffffff;
 }
 
 :root[data-theme="light"] .trash-bin:hover {

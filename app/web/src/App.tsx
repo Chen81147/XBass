@@ -61,6 +61,10 @@ type Job = {
     midi: string;
     bpm?: number | null;
     key?: string | null;
+    keyMode?: string | null;
+    sourceKey?: string | null;
+    sourceKeyMode?: string | null;
+    transposeSemitones?: number | null;
   };
 };
 
@@ -263,6 +267,24 @@ const KEY_BY_SIG_TYPE = new Map(
   KEY_OPTIONS.map((item) => [`${item.sig}:${item.mode === "minor" ? 1 : 0}`, item]),
 );
 
+function keyLabel(keyName: string): string {
+  const meta = KEY_BY_NAME.get(keyName);
+  if (!meta) return keyName;
+  return `${meta.root} ${meta.mode === "minor" ? "小调" : "大调"}`;
+}
+
+// Stats store the detected key as `root` + mode ("D" / "minor"), while the UI
+// uses ids like "D" / "Dm". Build the id without inventing a key that the list
+// cannot render.
+function keyIdFromParts(
+  root?: string | null,
+  mode?: string | null,
+): string | null {
+  if (!root) return null;
+  const id = `${root}${mode === "minor" ? "m" : ""}`;
+  return KEY_BY_NAME.has(id) ? id : null;
+}
+
 function keyDelta(from: string, to: string): number {
   const a = KEY_BY_NAME.get(from);
   const b = KEY_BY_NAME.get(to);
@@ -280,20 +302,44 @@ function keyFromScore(score: any): string {
   return KEY_BY_SIG_TYPE.get(`${sig}:${type}`)?.id ?? (type === 1 ? "Am" : "C");
 }
 
-function KeyOptions() {
+function KeyOptions({
+  mode,
+  origin,
+}: {
+  mode?: KeyMode;
+  origin?: string | null;
+}) {
+  const label = (item: KeyOption) =>
+    `${item.root} ${item.mode === "minor" ? "小调" : "大调"}${
+      item.id === origin ? "（原调）" : ""
+    }`;
+  // After a score is loaded the list only shows the 12 keys of the score's
+  // mode. Before that (pending upload) no mode is known, so both groups stay.
+  if (mode === "major" || mode === "minor") {
+    const keys = mode === "major" ? MAJOR_KEYS : MINOR_KEYS;
+    return (
+      <>
+        {keys.map((item) => (
+          <option key={item.id} value={item.id}>
+            {label(item)}
+          </option>
+        ))}
+      </>
+    );
+  }
   return (
     <>
       <optgroup label="大调">
         {MAJOR_KEYS.map((item) => (
           <option key={item.id} value={item.id}>
-            {item.root} 大调
+            {label(item)}
           </option>
         ))}
       </optgroup>
       <optgroup label="小调">
         {MINOR_KEYS.map((item) => (
           <option key={item.id} value={item.id}>
-            {item.root} 小调
+            {label(item)}
           </option>
         ))}
       </optgroup>
@@ -1215,7 +1261,9 @@ export default function App() {
   }, [cancelCountIn, countIn, countInBeat, playing, positionMs, startCountIn]);
 
   // Space anywhere on the page mirrors the transport play/pause button. Text
-  // fields and widgets that already consume Space keep their native behavior.
+  // fields keep their native behavior; focused buttons are overridden so the
+  // shortcut always means play/pause. Native selects are blurred after a mouse
+  // pick below, so Space reaches this handler again.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.code !== "Space" || event.repeat || event.isComposing) return;
@@ -1232,8 +1280,9 @@ export default function App() {
       }
       // Another capture-stage handler may already have dealt with the event.
       if (event.defaultPrevented) return;
-      const dialog = document.querySelector('[role="dialog"]');
-      if (dialog) return;
+      // Modal overlays (trash / log / confirms) own the keyboard while they are
+      // open. Non-modal menus such as the stem popover must not block playback.
+      if (document.querySelector('[aria-modal="true"]')) return;
       if (!apiRef.current?.score) return;
       event.preventDefault();
       // Capture phase: stop a focused task card / button from also acting on
@@ -1244,6 +1293,32 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [togglePlay]);
+
+  // macOS keeps focus on a native <select> after a mouse pick, so the next
+  // Space opens the option list instead of playing. Drop focus once the value
+  // was committed with the pointer; keyboard use (tab + Space) stays untouched.
+  useEffect(() => {
+    let pointerSelect: HTMLSelectElement | null = null;
+    const onPointerDown = (event: PointerEvent) => {
+      pointerSelect =
+        event.target instanceof Element
+          ? (event.target.closest("select") as HTMLSelectElement | null)
+          : null;
+    };
+    const onChange = (event: Event) => {
+      if (!(event.target instanceof HTMLSelectElement)) return;
+      if (event.target !== pointerSelect) return;
+      pointerSelect = null;
+      // The native option list is already closed when the change lands.
+      event.target.blur();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("change", onChange, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("change", onChange, true);
+    };
+  }, []);
 
   useEffect(() => () => cancelCountIn(), [cancelCountIn]);
 
@@ -2264,6 +2339,40 @@ export default function App() {
   const stages = deriveStages(job);
   const eta = job?.eta;
   const canStart = Boolean(pendingFile) && !busy;
+
+  // Where the song was in before the user started transposing. New jobs carry
+  // the detected key in stats; older auto-detected jobs used the detected key
+  // as their score key, so it doubles as the original.
+  const originalKey = (() => {
+    const detected = keyIdFromParts(
+      job?.result?.sourceKey,
+      job?.result?.sourceKeyMode,
+    );
+    if (detected) return detected;
+    if (!job || job.requestedKey) return null;
+    const scoreKey = job.result?.key ?? job.key ?? null;
+    return scoreKey && KEY_BY_NAME.has(scoreKey) ? scoreKey : null;
+  })();
+  const keyMode: KeyMode = KEY_BY_NAME.get(currentKey)?.mode ?? "major";
+  const keyShift =
+    originalKey && originalKey !== currentKey
+      ? keyDelta(originalKey, currentKey)
+      : 0;
+  const originalKeyLabel = originalKey ? keyLabel(originalKey) : "";
+  const currentKeyLabel = keyLabel(currentKey);
+  const keyHint = originalKey
+    ? keyShift !== 0
+      ? `原调 ${originalKeyLabel} · ${
+          keyShift > 0 ? `+${keyShift}` : `${keyShift}`
+        }`
+      : `原调 ${originalKeyLabel}`
+    : "";
+  const keyTitle = originalKey
+    ? `${keyHint}（当前 ${currentKeyLabel}${
+        keyShift !== 0 && stems.length > 0 ? "；分轨仍为原调" : ""
+      }）`
+    : "";
+
   const uploading = job?.stage === "upload" && job.status === "running";
   const stemHiddenCount = stems.filter((stem) =>
     hiddenStems.includes(stem.name),
@@ -2430,6 +2539,7 @@ export default function App() {
               aria-label={`播放速度 ${speedLabel(speed)}`}
               title="播放速度"
             >
+              <span className="speed-label">倍速</span>
               {speedLabel(speed)}
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path d="m6 9 6 6 6-6" />
@@ -2941,14 +3051,39 @@ export default function App() {
                           <b>{score.masterBars.length}</b>
                         </span>
                         <label className="score-key">
-                          <i>调式</i>
-                          <select
-                            value={currentKey}
-                            aria-label="调式"
-                            onChange={(e) => changeKey(e.target.value)}
-                          >
-                            <KeyOptions />
-                          </select>
+                          <i>
+                            调式
+                            {originalKey && (
+                              <span
+                                className={`key-origin ${
+                                  keyShift !== 0 ? "is-transposed" : ""
+                                }`}
+                                title={keyTitle}
+                              >
+                                {keyHint}
+                              </span>
+                            )}
+                          </i>
+                          <span className="score-key-control">
+                            <select
+                              value={currentKey}
+                              aria-label="调式"
+                              onChange={(e) => changeKey(e.target.value)}
+                            >
+                              <KeyOptions mode={keyMode} origin={originalKey} />
+                            </select>
+                            {originalKey && keyShift !== 0 && (
+                              <button
+                                type="button"
+                                className="score-key-reset"
+                                title={`还原原调 ${originalKeyLabel}`}
+                                aria-label={`还原原调 ${originalKeyLabel}`}
+                                onClick={() => changeKey(originalKey)}
+                              >
+                                ↺
+                              </button>
+                            )}
+                          </span>
                         </label>
                       </div>
                     </>
@@ -3156,6 +3291,11 @@ export default function App() {
                                 );
                               })}
                               <div className="stem-popover-sep" aria-hidden="true" />
+                              {originalKey && keyShift !== 0 && (
+                                <p className="stem-popover-note">
+                                  分轨试听保持原调 {originalKeyLabel}
+                                </p>
+                              )}
                               <div className="stem-popover-foot">
                                 <button type="button" onClick={showAllStems}>
                                   全部显示
