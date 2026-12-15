@@ -5,6 +5,8 @@
 XBass 是本地优先的音频转贝斯谱工具：用 Dettato 转录贝斯，Beat This! 检测速度，
 MIDI 转 alphaTex，在浏览器里渲染、编辑后导出 Guitar Pro 7。不需要账号，音频不出本机。
 
+[中文](README.md) | [English](README.en.md)
+
 ![概览](docs/ui-overview.png)
 
 | 处理进度 | 任务日志 |
@@ -26,6 +28,7 @@ MIDI 转 alphaTex，在浏览器里渲染、编辑后导出 Guitar Pro 7。不�
 - **调式**：自动检测原调（大调/小调）；支持 12 大调 + 12 小调整体移调
 - **浏览器编辑与播放**：标准谱 + 四线谱切换，点击音符改弦/改品、撤销、从该音试听；Logic Pro 风格走带，光标跟随，0.5–2x 变速
 - **导出**：GP7 与 PDF；编辑后的 `.gp` 回存项目目录
+- **MCP 接入**：通过独立 `xbass-mcp` 让 AI 客户端（WorkBuddy、Claude 等）调用本机 XBass 转谱
 
 ## 流水线
 
@@ -199,17 +202,55 @@ curl http://127.0.0.1:8000/api/jobs/your-song.wav
 | `GET` | `/api/setup/log` | 组件安装日志 |
 | `GET` | `/health` | 健康检查、设备、内存上限 |
 
-### MCP / 外部客户端
+### MCP（AI 客户端接入）
 
-同级仓库 [`../xbass-mcp`](../xbass-mcp) 是独立的 TypeScript MCP 服务：AI 客户端（WorkBuddy、
-Claude 等）负责下载音频，再把本地文件交给 XBass 转谱，最后通过工具拿回 GP / alphaTex。
-它只通过 HTTP 调用上面的后端接口，不复制流水线，也不需要 Python 环境。
+[MCP（Model Context Protocol）](https://modelcontextprotocol.io) 是让 AI 客户端调用外部工具的协议。
+[`xbass-mcp`](https://gitee.com/kevin95/xbass-mcp) 是独立的 Node.js MCP 服务，负责把 AI 客户端和本机
+XBass 后端接起来：AI 客户端自己获取音频，把本地文件交给 XBass 转谱，再通过工具取回 GP / alphaTex / MIDI。
+它只通过 HTTP 调用本机后端接口，不复制流水线、不需要 Python 环境，音频仍在本机处理，不会上传云端。
+
+> 使用前先启动 XBass（桌面版或开发服务均可），并准备 Node.js ≥ 18.17 和 Git。目前只发布在 Gitee，
+> 尚未发布到 npm，不要使用 `npx xbass-mcp`。
+
+快速安装：
 
 ```bash
-cd ../xbass-mcp && npm install && npm run build
-node dist/index.js doctor   # 检查后端是否可达
+git clone https://gitee.com/kevin95/xbass-mcp.git
+cd xbass-mcp
+npm install
+npm run build
+
+node dist/index.js doctor   # 检查 XBass 后端是否可达
 node dist/index.js init     # 输出 MCP 客户端配置片段
 ```
+
+`init` 会输出类似下面的 JSON（使用本机 Node 绝对路径和构建后的 `dist/index.js`；检测到运行中的
+XBass 时自动带上 `XBASS_API`）：
+
+```json
+{
+  "mcpServers": {
+    "xbass": {
+      "command": "/usr/local/bin/node",
+      "args": ["/path/to/xbass-mcp/dist/index.js"],
+      "env": { "XBASS_API": "http://127.0.0.1:8000" }
+    }
+  }
+}
+```
+
+把 JSON 合并到 AI 客户端的 MCP 配置（如 WorkBuddy 的 `~/.workbuddy/mcp.json`，Windows 为
+`%USERPROFILE%\.workbuddy\mcp.json`；Claude 等客户端用各自的配置入口），重启或刷新客户端并启用
+`xbass` 服务。未写 `XBASS_API` 时，`xbass-mcp` 会自动读取启动器状态文件并尝试常见端口；
+后端端口不固定时手动指定即可（`XBASS_API=http://127.0.0.1:<端口>`）。
+
+MCP 提供这些工具：`xbass_transcribe`（提交本地音频）、`xbass_wait`（等待完成）、
+`xbass_artifacts`（取 GP / alphaTex / MIDI 路径与质量信息）、`xbass_job` / `xbass_log` /
+`xbass_cancel` / `xbass_projects`，以及 `xbass_doctor`。典型流程是
+`xbass_transcribe → xbass_wait → xbass_artifacts`。其中 `xbass_artifacts` 会返回 `quality`
+（`ok` / `low` / `empty` / `unknown`）和 `warnings`，空谱通常意味着拿到的音频版本不对，应让 AI
+先向你展示这些提示。完整工具说明见
+[xbass-mcp README](https://gitee.com/kevin95/xbass-mcp#tools)。
 
 ## 配置
 

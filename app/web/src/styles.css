@@ -3813,6 +3813,22 @@ button.danger:hover:not(:disabled) {
   color: #243044;
 }
 
+:root[data-theme="light"] .bass-mode {
+  border-color: #e3e9f2;
+  background: #f7f9fc;
+}
+
+:root[data-theme="light"] .bass-mode-hint,
+:root[data-theme="light"] .bass-pick {
+  color: #5f6b7d;
+}
+
+:root[data-theme="light"] .bass-pick select {
+  border-color: #dbe3ee;
+  background-color: #ffffff;
+  color: #16202e;
+}
+
 :root[data-theme="light"] .badge.running,
 :root[data-theme="light"] .badge.queued {
   color: #1d4ed8;
