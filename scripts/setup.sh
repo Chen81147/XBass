@@ -28,24 +28,17 @@ else
   exit 1
 fi
 
-if [ -d vendor/muscriptor ]; then
-  uv pip install --python .venv/bin/python -e vendor/muscriptor
-else
-  echo "==> vendor/muscriptor not found; skipping optional MuScriptor"
-fi
-
 # Beat This! runs locally to detect the BPM of the original recording. It is
 # small (~77 MB checkpoint, fetched on first use) and does not upload audio.
 uv pip install --python .venv/bin/python "beat-this>=1.1,<2"
 
-# Demucs separates the uploaded mix into drums/bass/vocals/other before
-# transcription, so Dettato only hears the bass. The htdemucs weights (~80 MB)
-# are fetched from HuggingFace on first use (HF_ENDPOINT/HF_HOME apply).
+# Demucs separates the uploaded mix into stems before drum transcription so
+# Dettato only hears the isolated drum track. The htdemucs weights (~80 MB)
+# are fetched on first use (HF_ENDPOINT/HF_HOME apply).
 uv pip install --python .venv/bin/python "demucs==4.1.0"
 
-# Worker memory watchdog / process probes; the backend also lists it, but the
-# worker scripts run with this venv.
-uv pip install --python .venv/bin/python "psutil>=5.9"
+# MIDI / worker utilities: drum MIDI writing and reading, process probes.
+uv pip install --python .venv/bin/python "mido>=1.3" "psutil>=5.9"
 
 echo "==> backend venv"
 (cd app/backend && uv venv --python 3.11 && uv pip install -e .)
@@ -56,5 +49,4 @@ if [ -f app/web/package.json ]; then
 fi
 
 echo "==> done"
-echo "no-token POC: scripts/poc_dettato.sh data/input/your-song.wav"
-echo "MuScriptor:   export HF_TOKEN=hf_xxx; scripts/poc_muscriptor.sh data/input/your-song.wav"
+echo "start dev: .venv/bin/python scripts/dev.py"

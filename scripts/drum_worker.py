@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Transcribe an isolated drum stem with Dettato's drum model.
 
-The backend starts this script with the project's root `.venv` Python.  The
-bass workflow resamples to 16 kHz and deliberately skips drums; this worker
-keeps the stem at its original rate (Demucs writes 44.1 kHz) because the drum
-model reads the 7.8-20 kHz band.  Output is a GM channel-10 MIDI file plus a
-small JSON summary used by the backend and the notation converter.
+The backend starts this script with the project's root `.venv` Python. This
+worker keeps the isolated drum stem at its original rate (Demucs writes
+44.1 kHz) because the drum model reads the 7.8-20 kHz band. Output is a GM
+channel-10 MIDI file plus a small JSON summary used by the backend and the
+notation converter.
 
-Progress lines use the same ``@@XBASS@@`` prefix as the other workers.
+Progress lines use the same ``@@XDRUMER@@`` prefix as the other workers.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ import numpy as np
 
 from device_utils import pick_device
 
-PREFIX = "@@XBASS@@"
+PREFIX = "@@XDRUMER@@"
 DEFAULT_MAX_RSS_MB = 8192.0
 MIN_SOURCE_RATE = 40000
 
@@ -234,24 +234,24 @@ def write_drum_midi(path: Path, hits: list[dict[str, Any]]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="XBass Dettato drum worker")
+    parser = argparse.ArgumentParser(description="XDrumer Dettato drum worker")
     parser.add_argument("input", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", default=None)
     parser.add_argument(
         "--max-rss-mb",
         type=float,
-        default=float(os.environ.get("XBASS_MAX_WORKER_MB") or DEFAULT_MAX_RSS_MB),
+        default=float(os.environ.get("XDRUMER_MAX_WORKER_MB") or DEFAULT_MAX_RSS_MB),
     )
     parser.add_argument(
         "--chunk-seconds",
         type=float,
-        default=float(os.environ.get("XBASS_DRUM_CHUNK_SECONDS") or 0.0),
+        default=float(os.environ.get("XDRUMER_DRUM_CHUNK_SECONDS") or 0.0),
     )
     parser.add_argument(
         "--overlap-seconds",
         type=float,
-        default=float(os.environ.get("XBASS_DRUM_CHUNK_OVERLAP_SECONDS") or 0.0),
+        default=float(os.environ.get("XDRUMER_DRUM_CHUNK_OVERLAP_SECONDS") or 0.0),
     )
     args = parser.parse_args()
 

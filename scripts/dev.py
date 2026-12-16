@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Start the XBass dev servers (FastAPI + Vite) with one command.
+"""Start the XDrumer dev servers (FastAPI + Vite) with one command.
 
 Ports used to be confusing: the packaged app keeps a backend on :8000, so a
 dev backend had to move to :8001 while Vite kept proxying ``/api`` to :8000 and
 silently showed the packaged app. This script owns both processes:
 
-  * picks a backend port that no other XBass install is using;
-  * hands it to Vite through ``XBASS_API`` (``vite.config.ts`` reads it);
-  * records both pids in ``.cache/xbass-dev/server.json`` and a log per process;
+  * picks a backend port that no other XDrumer install is using;
+  * hands it to Vite through ``XDRUMER_API`` (``vite.config.ts`` reads it);
+  * records both pids in ``.cache/xdrumer-dev/server.json`` and a log per process;
   * ``--status`` is read-only, ``--stop`` only kills what it started,
     ``--restart`` force-restarts the dev pair (including a repo Vite on 5173).
 
@@ -34,13 +34,13 @@ from pathlib import Path
 from typing import Any
 
 # Sibling script: reuse the health probe / port helpers instead of duplicating
-# the "is this port another copy of XBass" logic.
+# the "is this port another copy of XDrumer" logic.
 import launch_app as launcher  # noqa: E402
 
 ROOT = launcher.ROOT
 BACKEND_DIR = launcher.BACKEND_DIR
 WEB_DIR = ROOT / "app" / "web"
-CACHE_DIR = ROOT / ".cache" / "xbass-dev"
+CACHE_DIR = ROOT / ".cache" / "xdrumer-dev"
 STATE_FILE = CACHE_DIR / "server.json"
 BACKEND_LOG = CACHE_DIR / "backend.log"
 VITE_LOG = CACHE_DIR / "vite.log"
@@ -261,7 +261,7 @@ def _status() -> int:
         if not info:
             rows.append(f"  {HOST}:{port:<5} 空闲")
             continue
-        kind = "本仓库" if _same_install(info) else "其他 XBass 安装"
+        kind = "本仓库" if _same_install(info) else "其他 XDrumer 安装"
         rows.append(
             f"  {HOST}:{port:<5} {kind}  root={info.get('root') or '?'}  "
             f"home={info.get('home') or '?'}  pid={_listener_pid(port) or '?'}"
@@ -279,7 +279,7 @@ def _status() -> int:
             f"  记录：api={state.get('api')} web={state.get('web')} "
             f"pids={state.get('backendPid')}/{state.get('vitePid')}"
         )
-    print("XBass 端口占用：")
+    print("XDrumer 端口占用：")
     print("\n".join(rows))
     return 0
 
@@ -442,7 +442,7 @@ def _start(args: argparse.Namespace) -> int:
                 str(port),
             ]
             print(f"将启动后端：{' '.join(cmd)}  (cwd={BACKEND_DIR})")
-        print(f"将启动前端：npm run dev  (cwd={WEB_DIR}, XBASS_API={api_url})")
+        print(f"将启动前端：npm run dev  (cwd={WEB_DIR}, XDRUMER_API={api_url})")
         print(f"入口：{WEB_URL}")
         return 0
 
@@ -463,7 +463,7 @@ def _start(args: argparse.Namespace) -> int:
         print(f"复用已在运行的后端：{api_url}")
     else:
         env = os.environ.copy()
-        env["XBASS_API"] = api_url
+        env["XDRUMER_API"] = api_url
         cmd = [
             _backend_python(),
             "-m",
@@ -493,7 +493,7 @@ def _start(args: argparse.Namespace) -> int:
         return 1
 
     env = os.environ.copy()
-    env["XBASS_API"] = api_url
+    env["XDRUMER_API"] = api_url
     print(f"启动前端：{WEB_URL}  （/api → {api_url}，日志 {VITE_LOG.relative_to(ROOT)}）")
     vite_proc = _spawn([npm, "run", "dev"], WEB_DIR, env, VITE_LOG)
 
@@ -519,7 +519,7 @@ def _start(args: argparse.Namespace) -> int:
     )
 
     print()
-    print(f"XBass 开发环境已就绪：{WEB_URL}")
+    print(f"XDrumer 开发环境已就绪：{WEB_URL}")
     print(f"  后端 {api_url}   前端 {WEB_URL}")
     print("  Ctrl-C 停止两端；另开终端用 --status / --stop 管理。")
 
@@ -544,7 +544,7 @@ def _start(args: argparse.Namespace) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="一条命令启动 XBass 开发环境（后端 + Vite，端口自动收敛）"
+        description="一条命令启动 XDrumer 开发环境（后端 + Vite，端口自动收敛）"
     )
     parser.add_argument("--status", action="store_true", help="只看端口占用，不动任何进程")
     parser.add_argument("--stop", action="store_true", help="停止开发环境（状态丢失时按端口清理本仓库后端）")

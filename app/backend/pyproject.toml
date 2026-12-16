@@ -1,7 +1,7 @@
 [project]
-name = "xbass-backend"
+name = "xdrumer-backend"
 version = "0.1.0"
-description = "XBass local API: audio -> bass tab"
+description = "XDrumer local API: audio -> drum score"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115",

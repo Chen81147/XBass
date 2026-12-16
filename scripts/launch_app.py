@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Open XBass in a standalone app-style browser window.
+"""Open XDrumer in a standalone app-style browser window.
 
 This is the development/portable launcher. It can:
 
-  * reuse an already-running XBass backend of the same version;
+  * reuse an already-running XDrumer backend of the same version;
   * start the backend, wait for /api/health, and serve the built frontend;
   * open Chrome/Edge with --app so there is no address bar or tab strip;
   * fall back to the default browser when no Chromium browser is installed;
@@ -43,18 +43,18 @@ def _default_home() -> Path | None:
     """Per-user data dir for a packaged build.
 
     ``--stop`` and manual ``runtime/bin/python3 scripts/launch_app.py`` runs do
-    not inherit the launcher's ``XBASS_HOME``. Without this default they looked
+    not inherit the launcher's ``XDRUMER_HOME``. Without this default they looked
     for ``server.json`` inside the app bundle, found nothing, and silently
     stopped nothing — the documented stop command lied to the user.
     """
     if not (ROOT / "runtime").is_dir():
         return None
     if platform.system() == "Darwin":
-        return Path.home() / "Library" / "Application Support" / "XBass"
+        return Path.home() / "Library" / "Application Support" / "XDrumer"
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or ""
         root = Path(base) if base else Path.home() / "AppData" / "Local"
-        return root / "XBass"
+        return root / "XDrumer"
     return None
 
 
@@ -74,15 +74,15 @@ def _app_version() -> str:
         return ""
 
 
-_HOME = (os.environ.get("XBASS_HOME") or "").strip()
+_HOME = (os.environ.get("XDRUMER_HOME") or "").strip()
 if not _HOME:
     _derived = _default_home()
     if _derived is not None:
         _HOME = str(_derived)
         # uvicorn and its workers must inherit the same data directory.
-        os.environ["XBASS_HOME"] = _HOME
+        os.environ["XDRUMER_HOME"] = _HOME
 HOME_DIR = Path(_HOME).expanduser() if _HOME else ROOT
-CACHE_DIR = HOME_DIR / "cache" / "xbass-app" if _HOME else ROOT / ".cache" / "xbass-app"
+CACHE_DIR = HOME_DIR / "cache" / "xdrumer-app" if _HOME else ROOT / ".cache" / "xdrumer-app"
 STATE_FILE = CACHE_DIR / "server.json"
 LOG_FILE = (
     (HOME_DIR / "logs" if _HOME else ROOT / "scripts" / "logs") / "app.log"
@@ -139,7 +139,7 @@ def _health(port: int) -> dict[str, Any] | None:
         data = json.loads(body)
     except Exception:  # noqa: BLE001
         return None
-    if not isinstance(data, dict) or data.get("service") != "xbass":
+    if not isinstance(data, dict) or data.get("service") != "xdrumer":
         return None
     return data
 
@@ -231,7 +231,7 @@ def _process_under_root(pid: int) -> bool:
 def _scan_backends(
     state: dict[str, Any], preferred: int | None = None
 ) -> list[tuple[int, str]]:
-    """Classify every XBass backend listening on the ports we use.
+    """Classify every XDrumer backend listening on the ports we use.
 
     ``reuse``    same install and same version → just open the existing UI.
     ``restart``  shares our user data (or is the process we started before) but
@@ -326,7 +326,7 @@ def _alert(message: str) -> None:
                 [
                     "osascript",
                     "-e",
-                    'display alert "XBass" message '
+                    'display alert "XDrumer" message '
                     + json.dumps(text, ensure_ascii=False)
                     + " as critical",
                 ],
@@ -336,7 +336,7 @@ def _alert(message: str) -> None:
         elif os.name == "nt":
             import ctypes
 
-            ctypes.windll.user32.MessageBoxW(0, text, "XBass", 0x10)
+            ctypes.windll.user32.MessageBoxW(0, text, "XDrumer", 0x10)
     except Exception:  # noqa: BLE001
         pass
 
@@ -379,7 +379,7 @@ def _wait_for_health(port: int, proc: subprocess.Popen) -> bool:
     deadline = time.time() + START_TIMEOUT
     started = time.time()
     next_report = started + 10.0
-    # ``XBass.cmd`` starts us with pythonw.exe, where sys.stdout is None.
+    # ``XDrumer.cmd`` starts us with pythonw.exe, where sys.stdout is None.
     stream = getattr(sys, "stdout", None)
     while time.time() < deadline:
         if proc.poll() is not None:
@@ -396,7 +396,7 @@ def _wait_for_health(port: int, proc: subprocess.Popen) -> bool:
 def _say(message: str) -> None:
     """Report to the terminal *and* to app.log.
 
-    ``XBass.cmd`` starts us with pythonw.exe, where ``sys.stdout`` is ``None`` and
+    ``XDrumer.cmd`` starts us with pythonw.exe, where ``sys.stdout`` is ``None`` and
     every ``print`` disappears: a user double-clicking the launcher saw "nothing
     happens" with an empty log.  Mirroring to the log makes such failures
     debuggable after the fact.
@@ -580,7 +580,7 @@ def _pid_alive(pid: int) -> bool:
 
 def _terminate_pid(pid: int, port: int) -> None:
     if os.name == "nt":
-        # ``text=True`` decodes with the locale encoding; XBass.cmd exports
+        # ``text=True`` decodes with the locale encoding; XDrumer.cmd exports
         # PYTHONUTF8=1, so the GBK output of taskkill raised UnicodeDecodeError.
         subprocess.run(
             ["taskkill", "/PID", str(pid), "/T", "/F"],
@@ -697,7 +697,7 @@ def _listener_pid(port: int) -> int | None:
     return None
 
 
-def _is_xbass_process(pid: int) -> bool:
+def _is_xdrumer_process(pid: int) -> bool:
     """Guard against killing an unrelated process that recycled our old pid."""
     try:
         import psutil
@@ -731,7 +731,7 @@ def _kill_backend(port: int, state: dict[str, Any]) -> bool:
             pid = None
     if not pid:
         return _health(port) is None
-    if _health(port) is not None and not _is_xbass_process(pid):
+    if _health(port) is not None and not _is_xdrumer_process(pid):
         return False
     _terminate_pid(pid, port)
     return _health(port) is None
@@ -771,10 +771,10 @@ def _stop(args: argparse.Namespace) -> int:
     if not live:
         if STATE_FILE.exists():
             STATE_FILE.unlink(missing_ok=True)
-        print("XBass 后台服务没有在运行。")
+        print("XDrumer 后台服务没有在运行。")
         return 0
 
-    # Never stop another copy of XBass that is running with its own data dir.
+    # Never stop another copy of XDrumer that is running with its own data dir.
     targets = _own_backends(ports)
     if not targets:
         try:
@@ -785,7 +785,7 @@ def _stop(args: argparse.Namespace) -> int:
             targets = [state_port]
         else:
             print(
-                "检测到 XBass 后台服务，但它属于另一个安装目录，未停止。"
+                "检测到 XDrumer 后台服务，但它属于另一个安装目录，未停止。"
                 f"（端口 {', '.join(str(port) for port in live)}）"
             )
             STATE_FILE.unlink(missing_ok=True)
@@ -807,21 +807,21 @@ def _stop(args: argparse.Namespace) -> int:
         if not pid:
             print(f"端口 {port} 被占用，但查不到进程 pid，未能停止。")
             return 1
-        if not _is_xbass_process(pid):
+        if not _is_xdrumer_process(pid):
             print(f"端口 {port} 被其他程序占用（pid {pid}），未停止。")
             return 1
         _terminate_pid(pid, port)
         if _health(port) is not None:
             print(f"停止失败：{_base(port)} 仍有响应。")
             return 1
-        print(f"已停止 XBass 后台服务（端口 {port}）。")
+        print(f"已停止 XDrumer 后台服务（端口 {port}）。")
     STATE_FILE.unlink(missing_ok=True)
     return 0
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Open XBass in an app-style browser window."
+        description="Open XDrumer in an app-style browser window."
     )
     parser.add_argument(
         "--url",
@@ -842,7 +842,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--stop",
         action="store_true",
-        help="stop the running XBass backend (any port it uses)",
+        help="stop the running XDrumer backend (any port it uses)",
     )
     parser.add_argument(
         "--force",
@@ -930,7 +930,7 @@ def main() -> int:
     restart = next((port for port, kind in found if kind == "restart"), None)
     foreign = {port for port, kind in found if kind == "foreign"}
     if args.port is not None and args.port in foreign:
-        print(f"端口 {args.port} 被另一个 XBass 实例占用，未打扰它。")
+        print(f"端口 {args.port} 被另一个 XDrumer 实例占用，未打扰它。")
         return 1
     if (
         args.port is not None
@@ -955,8 +955,8 @@ def main() -> int:
         picked = _wait_for_any(list(foreign) + [8000, 8001, 8002, 8003, 8004, 8765], 90.0)
         if picked is not None:
             return _attach(picked, args)
-        _say("另一个 XBass 启动器正在启动后台服务，请稍后重试。")
-        _alert("另一个 XBass 启动器正在启动，请稍后重试。")
+        _say("另一个 XDrumer 启动器正在启动后台服务，请稍后重试。")
+        _alert("另一个 XDrumer 启动器正在启动，请稍后重试。")
         return 1
 
     if restart is not None:
@@ -967,7 +967,7 @@ def main() -> int:
         else:
             port = restart
 
-    _say(f"启动 XBass 后端：{_base(port)}")
+    _say(f"启动 XDrumer 后端：{_base(port)}")
     models = _ensure_models()
     if models is not None:
         os.environ["HF_HOME"] = str(models)
@@ -981,13 +981,13 @@ def main() -> int:
         # Another process may have grabbed the port while we were booting.
         raced = _health(port)
         if raced is not None:
-            _say(f"端口 {port} 已被另一个 XBass 实例接管，改为复用它。")
+            _say(f"端口 {port} 已被另一个 XDrumer 实例接管，改为复用它。")
             return _attach(port, args)
         _say(
             f"后端启动失败：等待 {int(START_TIMEOUT)}s 仍未就绪"
             f"（pid={proc.pid}, rc={proc.poll()}）。日志末尾：\n" + _log_tail()
         )
-        _alert("XBass 启动失败。\n\n" + _log_tail(12))
+        _alert("XDrumer 启动失败。\n\n" + _log_tail(12))
         try:
             proc.terminate()
         except Exception:  # noqa: BLE001
@@ -1003,7 +1003,7 @@ def main() -> int:
     else:
         print("后端已启动，但前端页面未找到。")
         print("请先运行 `cd app/web && npm run build`。")
-        _alert("前端页面缺失，请重新安装 XBass。")
+        _alert("前端页面缺失，请重新安装 XDrumer。")
         _terminate_pid(proc.pid, port)
         return 1
 

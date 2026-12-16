@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download the model weights XBass needs, and materialize a portable cache.
+"""Download the model weights XDrumer needs, and materialize a portable cache.
 
 The release build bundles a Hugging Face cache so the installed app never needs
 the network. HF stores snapshots as symlinks into ``blobs/``; Windows zip files
@@ -20,12 +20,9 @@ import os
 import shutil
 from pathlib import Path
 
-# Repos used by the pipeline. MuScriptor/assets only needs the Beat This!
+# Repos used by XDrumer. MuScriptor/assets only needs the Beat This!
 # checkpoint; the other repos are small snapshots.
 REPOS: dict[str, list[str] | None] = {
-    "kobimusic/dettato": None,
-    "kobimusic/dettato-evidence": None,
-    "kobimusic/dettato-grouper": None,
     "kobimusic/dettato-drums": None,
     "adefossez/HTDemucs": None,
     "MuScriptor/assets": ["beat_this-final0.ckpt"],
@@ -94,7 +91,7 @@ def materialize(src: Path, dest: Path) -> int:
 
     (dest / "CACHEDIR.TAG").write_text(
         "Signature: 8a477f597d28d172789f06886806bc55\n"
-        "# This file is a cache directory tag created by XBass.\n",
+        "# This file is a cache directory tag created by XDrumer.\n",
         encoding="utf-8",
     )
     return copied

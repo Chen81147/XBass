@@ -41,7 +41,7 @@ export type StemMixerHandle = {
   pause: () => void;
 };
 
-const MIX_KEY_PREFIX = "xbass:mix:";
+const MIX_KEY_PREFIX = "xdrumer:mix:";
 const WAVE_BUCKETS = 1400;
 const WAVE_COLOR = "#3b82f6";
 const WAVE_IDLE = "rgba(148, 163, 184, 0.34)";
@@ -58,15 +58,16 @@ function defaultMix(stems: StemTrack[]): MixState {
   const hasSeparated = stems.some((stem) => stem.name !== "original");
   const tracks: Record<string, TrackPref> = {};
   for (const stem of stems) {
-    // The four separated stems already sum to the original mix, so leaving the
-    // original on top of them doubles the loudness. Mute it by default.
+    // The isolated drum stem is the main listening reference; keep the
+    // original available in the strip but muted by default so the two tracks
+    // do not double the loudness when played together.
     tracks[stem.name] = {
       volume: 100,
       muted: stem.name === "original" && hasSeparated,
     };
   }
   const selected =
-    stems.find((stem) => stem.name === "bass")?.name ?? stems[0]?.name ?? "";
+    stems.find((stem) => stem.name === "drums")?.name ?? stems[0]?.name ?? "";
   return { selected, tracks };
 }
 
@@ -114,10 +115,7 @@ function formatTime(value: number): string {
 
 export const STEM_COLORS: Record<string, string> = {
   original: "#94a3b8",
-  bass: "#3b82f6",
   drums: "#f59e0b",
-  vocals: "#ec4899",
-  other: "#22c55e",
 };
 
 function computePeaks(buffer: AudioBuffer, buckets: number): Float32Array {
@@ -143,7 +141,7 @@ function computePeaks(buffer: AudioBuffer, buckets: number): Float32Array {
     }
     peaks[bucket] = peak;
   }
-  // Normalise each track to its own loudest peak so quiet stems (e.g. bass)
+  // Normalise each track to its own loudest peak so quiet stems (e.g. drums)
   // still read as a waveform instead of a near-flat line. Cap the boost so
   // silence does not turn into noise.
   let max = 0;
@@ -566,7 +564,7 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
     if (visibleStems.length === 0) return;
     if (visibleStems.some((stem) => stem.name === selected)) return;
     const next =
-      visibleStems.find((stem) => stem.name === "bass") ?? visibleStems[0];
+      visibleStems.find((stem) => stem.name === "drums") ?? visibleStems[0];
     setMix((current) =>
       current.selected === next.name
         ? current

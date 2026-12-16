@@ -750,62 +750,6 @@ button.primary:hover:not(:disabled) {
   margin-top: 1px;
 }
 
-.input-mode {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.input-mode-label {
-  font-size: 10px;
-  color: var(--muted-2);
-  white-space: nowrap;
-}
-
-.input-mode-switch {
-  flex: 1;
-  padding: 2px;
-  box-shadow: none;
-  backdrop-filter: none;
-}
-
-.input-mode-switch button {
-  flex: 1;
-  padding: 5px 6px;
-  font-size: 11px;
-}
-
-.bass-mode {
-  display: grid;
-  gap: 8px;
-  margin-top: 8px;
-  padding: 10px 11px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: #0c1118;
-}
-
-.bass-mode-hint {
-  margin: 0;
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.45;
-}
-
-.bass-pick {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.bass-pick select {
-  flex: 1;
-  min-width: 0;
-}
-
 /* ------------------------------------------------------------------ status */
 
 .status {
@@ -2650,6 +2594,13 @@ button.danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--blue) 16%, transparent);
 }
 
+/* Before the user starts playback, alphaTab still places the cursor on bar 1;
+   hide that idle marker so a loaded score reads like a printed page. */
+.alphaTab:not(.has-played) .at-cursor-bar,
+.alphaTab:not(.has-played) .at-cursor-beat {
+  opacity: 0;
+}
+
 /* While the amber stem-preview box is on screen the blue replay cursor would
    point at a different bar; hide it so only one "current position" shows. */
 .alphaTab.has-stem-highlight .at-cursor-bar,
@@ -2661,7 +2612,7 @@ button.danger:hover:not(:disabled) {
    a plain absolutely-positioned box inside the alphaTab host, positioned from
    the rendered layout bounds so it follows page scrolling without extra math.
    Amber + dashed keeps it distinct from the blue score playback cursor. */
-.alphaTab .xbass-bar-highlight {
+.alphaTab .xdrumer-bar-highlight {
   position: absolute;
   z-index: 900;
   pointer-events: none;
@@ -2675,11 +2626,11 @@ button.danger:hover:not(:disabled) {
   transform: scaleY(0.94);
 }
 
-.alphaTab .xbass-bar-highlight.is-on {
-  animation: xbass-bar-highlight-in 200ms ease-out forwards;
+.alphaTab .xdrumer-bar-highlight.is-on {
+  animation: xdrumer-bar-highlight-in 200ms ease-out forwards;
 }
 
-@keyframes xbass-bar-highlight-in {
+@keyframes xdrumer-bar-highlight-in {
   from {
     opacity: 0;
     transform: scaleY(0.94);
@@ -3952,22 +3903,6 @@ button.danger:hover:not(:disabled) {
 :root[data-theme="light"] .dropzone-title,
 :root[data-theme="light"] .recent-title {
   color: #243044;
-}
-
-:root[data-theme="light"] .bass-mode {
-  border-color: #e3e9f2;
-  background: #f7f9fc;
-}
-
-:root[data-theme="light"] .bass-mode-hint,
-:root[data-theme="light"] .bass-pick {
-  color: #5f6b7d;
-}
-
-:root[data-theme="light"] .bass-pick select {
-  border-color: #dbe3ee;
-  background-color: #ffffff;
-  color: #16202e;
 }
 
 :root[data-theme="light"] .badge.running,

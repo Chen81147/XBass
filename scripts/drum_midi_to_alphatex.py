@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""Convert a General MIDI drum MIDI file into read-only alphaTex percussion.
+"""Convert a General MIDI drum MIDI file into a publication-style drum score.
 
-The bass converter assumes a monophonic pitched instrument.  Drums are a
-different notation problem: several pieces hit at once, every piece maps to a
-fixed percussion articulation, and hits are quantized straight onto a 16th
-grid aligned with Beat This! downbeats.  Triplets/swing are intentionally not
-interpreted in this first version.
+The notation follows standard drum-kit publishing conventions:
+
+* neutral clef, 4/4, 16th-note quantization (no triplets/swing in this version);
+* two independent voices:
+  - upper voice (hands): cymbals, hi-hat, snare, toms and percussion, stems up;
+  - lower voice (feet): kick drum and hi-hat pedal, stems down;
+* each voice gets its own durations, rests, ties-by-rhythm and beat beaming;
+* empty bars are written as a whole-bar rest;
+* no automatic dynamics, accents, ghost notes or ornaments are inferred from
+  model confidence: the score only encodes the recognized drum hits.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import mido
-
-from midi_to_alphatex import BeatGrid, _tex_string, tempo_map, tick_to_seconds
 
 # GM drum key -> alphaTab built-in articulation name (``\articulation defaults``).
 # Keys 27-34 are percussion effects alphaTab's default kit does not define;
@@ -82,6 +87,7 @@ DRUM_ARTICULATIONS: dict[int, str] = {
 DRUM_NAMES_ZH: dict[int, str] = {
     35: "底鼓",
     36: "底鼓",
+    37: "军鼓边击",
     38: "军鼓",
     39: "拍手",
     40: "军鼓",
@@ -106,12 +112,143 @@ DRUM_NAMES_ZH: dict[int, str] = {
     59: "叮叮镲镲边",
 }
 
+# Feet are notated in the lower voice with stems down; everything else belongs
+# to the upper (hands) voice with stems up.
+FOOT_PITCHES = frozenset({35, 36, 44})
+
+BAR_SLOTS = 16  # 4/4 on a 16th grid
+BEAT_SLOTS = 4  # four 16th notes per quarter note
+
 
 @dataclass
 class DrumHit:
     start: float
     pitch: int
     velocity: int
+
+
+# --------------------------------------------------------------------------- MIDI timing
+
+
+def tempo_map(mid: mido.MidiFile) -> list[tuple[int, int]]:
+    """(absolute tick, microseconds per beat) for every tempo change."""
+    events: list[tuple[int, int]] = []
+    tick = 0
+    for msg in mido.merge_tracks(mid.tracks):
+        tick += msg.time
+        if msg.type == "set_tempo":
+            events.append((tick, msg.tempo))
+    if not events:
+        events = [(0, 500000)]
+    return events
+
+
+def tick_to_seconds(tick: int, ticks_per_beat: int, tempos: list[tuple[int, int]]) -> float:
+    seconds = 0.0
+    last_tick = 0
+    tempo = tempos[0][1]
+    for change_tick, new_tempo in tempos:
+        if change_tick >= tick:
+            break
+        seconds += mido.tick2second(change_tick - last_tick, ticks_per_beat, tempo)
+        last_tick = change_tick
+        tempo = new_tempo
+    seconds += mido.tick2second(tick - last_tick, ticks_per_beat, tempo)
+    return seconds
+
+
+class BeatGrid:
+    """Map seconds to beat positions on a regularised beat grid.
+
+    Beat This! timestamps follow the performance, but they can contain extra
+    half-beat entries. Detected beats are folded onto integer beat slots,
+    missing slots are interpolated, and the first downbeat anchors bar lines to
+    the recording. ``position`` can be negative for pickup hits; the builder
+    prepends whole empty bars so they still land before bar 1.
+    """
+
+    def __init__(self, tempo: dict | None, hits: list[DrumHit], bpm: float):
+        tempo = tempo or {}
+        self.period = float(
+            tempo.get("beatPeriod") or (60.0 / bpm if bpm else 0.5)
+        )
+        raw_beats = [float(x) for x in (tempo.get("beats") or [])]
+        raw_downbeats = [float(x) for x in (tempo.get("downbeats") or [])]
+        earliest = min((hit.start for hit in hits), default=0.0)
+
+        anchor = raw_downbeats[0] if raw_downbeats else (
+            raw_beats[0] if raw_beats else earliest
+        )
+        # Extend the detected bar grid backwards to t=0 so an intro without
+        # detected beats becomes leading empty measures instead of vanishing.
+        if (raw_beats or raw_downbeats) and self.period > 0 and anchor > 0:
+            bar_span = self.period * 4.0
+            anchor -= math.floor(anchor / bar_span) * bar_span
+        self.anchor = anchor
+
+        self.beat_times: list[float] = []
+        self.beat_indices: list[int] = []
+        self.folded = 0
+        self.filled = 0
+        if len(raw_beats) < 2 or self.period <= 0:
+            return
+
+        slots: dict[int, float] = {}
+        for t in raw_beats:
+            slot = round((t - anchor) / self.period)
+            expected = anchor + slot * self.period
+            current = slots.get(slot)
+            if current is None or abs(t - expected) < abs(current - expected):
+                slots[slot] = t
+        keys = sorted(slots)
+        self.folded = len(raw_beats) - len(keys)
+        self.filled = (keys[-1] - keys[0] + 1) - len(keys)
+        if len(keys) < 2:
+            return
+
+        times: list[float] = []
+        indices: list[int] = []
+        for left, right in zip(keys, keys[1:]):
+            start, end = slots[left], slots[right]
+            span = right - left
+            for slot in range(left, right):
+                times.append(start + (end - start) * (slot - left) / span)
+                indices.append(slot)
+        times.append(slots[keys[-1]])
+        indices.append(keys[-1])
+
+        clean_times: list[float] = []
+        clean_indices: list[int] = []
+        for slot, t in zip(indices, times):
+            if clean_times and t <= clean_times[-1]:
+                continue
+            clean_times.append(t)
+            clean_indices.append(slot)
+        if len(clean_times) >= 2:
+            self.beat_times = clean_times
+            self.beat_indices = clean_indices
+
+    def position(self, t: float) -> float:
+        if not self.beat_times:
+            return (t - self.anchor) / self.period
+
+        i = bisect.bisect_right(self.beat_times, t) - 1
+        if i < 0:
+            return self.beat_indices[0] + (t - self.beat_times[0]) / self.period
+        if i >= len(self.beat_times) - 1:
+            return self.beat_indices[-1] + (t - self.beat_times[-1]) / self.period
+        start = self.beat_times[i]
+        span = self.beat_times[i + 1] - start
+        if span <= 0:
+            return float(self.beat_indices[i])
+        return self.beat_indices[i] + (t - start) / span
+
+
+def _tex_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+# --------------------------------------------------------------------------- input / quantization
 
 
 def parse_drum_hits(path: Path) -> list[DrumHit]:
@@ -137,9 +274,11 @@ def parse_drum_hits(path: Path) -> list[DrumHit]:
     return sorted(hits, key=lambda hit: (hit.start, hit.pitch))
 
 
-def build_grid(tempo: dict | None, hits: list[DrumHit], bpm: float) -> dict[int, dict[str, DrumHit]]:
+def build_grid(
+    tempo: dict | None, hits: list[DrumHit], bpm: float
+) -> dict[str, object]:
     """Quantize hits to 16th slots and group simultaneous hits per articulation."""
-    grid = BeatGrid(tempo, hits, bpm)  # type: ignore[arg-type] - only needs .start
+    grid = BeatGrid(tempo, hits, bpm)
     raw: list[tuple[int, DrumHit, str]] = []
     dropped = 0
     for hit in hits:
@@ -152,16 +291,14 @@ def build_grid(tempo: dict | None, hits: list[DrumHit], bpm: float) -> dict[int,
 
     if raw:
         min_slot = min(item[0] for item in raw)
-        lead = max(0, -(min_slot // 16)) * 16  # ceil to whole bars
+        lead = max(0, -(min_slot // BAR_SLOTS)) * BAR_SLOTS
     else:
         lead = 0
 
     grouped: dict[int, dict[str, DrumHit]] = {}
-    dropped = 0
     collisions = 0
     for slot, hit, name in raw:
-        slot += lead
-        bucket = grouped.setdefault(slot, {})
+        bucket = grouped.setdefault(slot + lead, {})
         previous = bucket.get(name)
         if previous is None:
             bucket[name] = hit
@@ -169,7 +306,94 @@ def build_grid(tempo: dict | None, hits: list[DrumHit], bpm: float) -> dict[int,
             collisions += 1
             if hit.velocity > previous.velocity:
                 bucket[name] = hit
-    return {"grouped": grouped, "dropped": dropped, "collisions": collisions, "grid": grid}
+    return {
+        "grouped": grouped,
+        "dropped": dropped,
+        "collisions": collisions,
+        "grid": grid,
+    }
+
+
+# --------------------------------------------------------------------------- notation
+
+
+# Duration in 16th-note slots -> (alphaTex duration token, dotted flag).
+_REST_DURATION: dict[int, tuple[str, bool]] = {
+    1: (":16", False),
+    2: (":8", False),
+    3: (":8", True),
+    4: (":4", False),
+}
+
+
+def _beat_token(
+    duration_slots: int,
+    names: list[str] | None,
+) -> str:
+    """One alphaTex beat: either a chord/single note or a rest."""
+    duration, dotted = _REST_DURATION[duration_slots]
+    content = "r" if not names else (
+        names[0] if len(names) == 1 else "(" + " ".join(names) + ")"
+    )
+    dot = "{d}" if dotted else ""
+    return f"{duration} {content}{dot}"
+
+
+def _voice_start(names: list[str]) -> list[str]:
+    """Order simultaneous articulations consistently (low staff line first)."""
+    return sorted(names)
+
+
+def _bar_events(
+    slots: dict[int, list[str]],
+) -> list[str]:
+    """Build one bar of a single voice with independent beats and rests."""
+    if not slots:
+        return [":1 r"]
+
+    tokens: list[str] = []
+    for beat in range(4):
+        base = beat * BEAT_SLOTS
+        positions = sorted(p for p in slots if base <= p < base + BEAT_SLOTS)
+        if not positions:
+            tokens.append(":4 r")
+            continue
+        offset = 0
+        while offset < BEAT_SLOTS:
+            absolute = base + offset
+            if absolute in slots:
+                following = [p for p in positions if p > absolute]
+                next_offset = (following[0] - base) if following else BEAT_SLOTS
+                length = next_offset - offset
+                tokens.append(_beat_token(length, _voice_start(slots[absolute])))
+                offset = next_offset
+            else:
+                following = [p for p in positions if p >= absolute]
+                next_offset = (following[0] - base) if following else BEAT_SLOTS
+                length = next_offset - offset
+                tokens.append(_beat_token(length, None))
+                offset = next_offset
+    return tokens
+
+
+def _split_slots(
+    grouped: dict[int, dict[str, DrumHit]], total_bars: int
+) -> tuple[list[dict[int, list[str]]], list[dict[int, list[str]]]]:
+    """Split quantized hits into per-bar hand (upper) and foot (lower) voices."""
+    hands: list[dict[int, list[str]]] = [{} for _ in range(total_bars)]
+    feet: list[dict[int, list[str]]] = [{} for _ in range(total_bars)]
+    for slot, bucket in grouped.items():
+        bar = slot // BAR_SLOTS
+        if bar < 0 or bar >= total_bars:
+            continue
+        rel = slot % BAR_SLOTS
+        for hit in bucket.values():
+            name = DRUM_ARTICULATIONS[hit.pitch]
+            target = feet if hit.pitch in FOOT_PITCHES else hands
+            names = target[bar].setdefault(rel, [])
+            if name not in names:
+                names.append(name)
+    return hands, feet
 
 
 def to_alphatex(
@@ -179,32 +403,34 @@ def to_alphatex(
     artist: str,
     total_bars: int,
 ) -> str:
+    hands, feet = _split_slots(grouped, total_bars)
     lines = [
         f'\\title "{_tex_string(title)}"',
         f'\\artist "{_tex_string(artist)}"',
         f"\\tempo {bpm:.0f}",
+        "\\defaultsystemslayout 4",
+        "\\defaultbarnumberdisplay firstofsystem",
         "\\ts (4 4)",
-        '\\track "Drums" { instrument percussion }',
+        '\\track "Drums"',
+        "\\instrument percussion",
         "\\clef neutral",
         "\\articulation defaults",
-        ":16",
+        "\\hidedynamics",
+        "\\voice",
     ]
     for bar in range(total_bars):
-        tokens: list[str] = []
-        for slot in range(bar * 16, bar * 16 + 16):
-            bucket = grouped.get(slot)
-            if not bucket:
-                tokens.append("r")
-                continue
-            ordered = sorted(bucket.values(), key=lambda hit: (hit.pitch, hit.velocity))
-            names = [DRUM_ARTICULATIONS[hit.pitch] for hit in ordered]
-            tokens.append(names[0] if len(names) == 1 else f"({' '.join(names)})")
-        lines.append(" ".join(tokens) + " |")
+        lines.append(" ".join(_bar_events(hands[bar])) + " |")
+    lines.append("\\voice")
+    for bar in range(total_bars):
+        lines.append(" ".join(_bar_events(feet[bar])) + " |")
     return "\n".join(lines) + "\n"
 
 
+# --------------------------------------------------------------------------- CLI
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="XBass drum MIDI -> alphaTex")
+    ap = argparse.ArgumentParser(description="XDrumer drum MIDI -> alphaTex")
     ap.add_argument("midi", type=Path)
     ap.add_argument("-o", "--output", type=Path, default=None)
     ap.add_argument("--title", default="Untitled")
@@ -243,16 +469,22 @@ def main() -> None:
 
     emitted = sum(len(bucket) for bucket in grouped.values())
     last_slot = max(grouped, default=-1)
-    total_bars = max(1, last_slot // 16 + 1) if last_slot >= 0 else 1
+    total_bars = max(1, last_slot // BAR_SLOTS + 1) if last_slot >= 0 else 1
     tex = to_alphatex(grouped, bpm, args.title, args.artist, total_bars)
 
     by_pitch: dict[int, int] = {}
     by_articulation: dict[str, int] = {}
+    hands_hits = 0
+    feet_hits = 0
     for bucket in grouped.values():
         for hit in bucket.values():
             by_pitch[hit.pitch] = by_pitch.get(hit.pitch, 0) + 1
             name = DRUM_ARTICULATIONS[hit.pitch]
             by_articulation[name] = by_articulation.get(name, 0) + 1
+            if hit.pitch in FOOT_PITCHES:
+                feet_hits += 1
+            else:
+                hands_hits += 1
 
     stats = {
         "notes": emitted,
@@ -262,13 +494,19 @@ def main() -> None:
         "droppedUnsupported": dropped,
         "mergedCollisions": collisions,
         "empty": emitted == 0,
+        "handsHits": hands_hits,
+        "feetHits": feet_hits,
+        "voices": 2,
+        "barsPerSystem": 4,
         "composition": [
             {
                 "pitch": pitch,
                 "label": DRUM_NAMES_ZH.get(pitch, f"GM {pitch}"),
                 "hits": count,
             }
-            for pitch, count in sorted(by_pitch.items(), key=lambda item: (-item[1], item[0]))
+            for pitch, count in sorted(
+                by_pitch.items(), key=lambda item: (-item[1], item[0])
+            )
         ],
         "articulations": by_articulation,
         "beatGrid": {"folded": grid.folded, "filled": grid.filled},

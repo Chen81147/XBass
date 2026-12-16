@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Download and install the optional runtime components for packaged XBass.
+"""Download and install the optional runtime components for packaged XDrumer.
 
 The slim release ships only the Python runtime, the web UI and the core
 backend.  Torch, the separation/transcription models, Node and ffmpeg are
-installed into the per-user ``XBASS_HOME`` directory on first launch.
+installed into the per-user ``XDRUMER_HOME`` directory on first launch.
 
-Source checkouts keep using ``.venv`` and are not affected: when ``XBASS_HOME``
+Source checkouts keep using ``.venv`` and are not affected: when ``XDRUMER_HOME``
 is unset this module reports ``packaged = False`` and ``ready = True``.
 """
 
@@ -30,9 +30,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
-HOME = Path(os.environ.get("XBASS_HOME") or ROOT).expanduser()
+HOME = Path(os.environ.get("XDRUMER_HOME") or ROOT).expanduser()
 PYTHON_DIR = HOME / "python"
-PYTHON_MARKER = PYTHON_DIR / ".xbass-ready"
+PYTHON_MARKER = PYTHON_DIR / ".xdrumer-ready"
 BIN_DIR = HOME / "bin"
 MODELS = HOME / "models" / "huggingface"
 CACHE = HOME / "cache" / "downloads"
@@ -40,14 +40,14 @@ PIP_TMP = HOME / "cache" / "pip-tmp"
 STATE_FILE = HOME / "components.json"
 LOG_FILE = HOME / "logs" / "setup.log"
 
-USER_AGENT = "XBass/0.2 (+https://gitee.com/)"
+USER_AGENT = "XDrumer/0.2 (+https://gitee.com/)"
 
 DEFAULT_PIP_INDEX = "https://mirrors.ustc.edu.cn/pypi/simple"
 FALLBACK_PIP_INDEX = "https://pypi.org/simple"
 # Domestic PyPI mirrors, fastest first.  Measured from the same machine that
 # reported a frozen first-run install: Aliyun served wheels at ~120 KB/s while
 # USTC / TUNA / Huawei / Tencent served the identical files at 12–30 MB/s.
-# ``XBASS_PIP_INDEX`` still wins; the rest are retry fallbacks in this order.
+# ``XDRUMER_PIP_INDEX`` still wins; the rest are retry fallbacks in this order.
 # The official index is only a last resort (abroad it is the fast one, in China
 # it is usually the slowest), so it must stay out of the normal retry shortlist.
 CN_PIP_INDEXES = [
@@ -58,7 +58,7 @@ CN_PIP_INDEXES = [
     "https://mirrors.aliyun.com/pypi/simple",
 ]
 PIP_INDEXES = CN_PIP_INDEXES + [FALLBACK_PIP_INDEX]
-VERIFY_TOKEN = "xbass-components-ok"
+VERIFY_TOKEN = "xdrumer-components-ok"
 
 # Model and Node archives are fetched over several Range requests at once: the
 # mirrors throttle a single connection enough that the 280MB model download
@@ -69,7 +69,7 @@ MIN_SEGMENT_BYTES = 3 * 1024 * 1024
 
 
 def _download_threads() -> int:
-    raw = (os.environ.get("XBASS_DOWNLOAD_THREADS") or "").strip()
+    raw = (os.environ.get("XDRUMER_DOWNLOAD_THREADS") or "").strip()
     try:
         value = int(raw) if raw else 8
     except ValueError:
@@ -88,7 +88,7 @@ def _no_window() -> dict[str, Any]:
 
 
 def packaged_mode() -> bool:
-    return bool((os.environ.get("XBASS_HOME") or "").strip())
+    return bool((os.environ.get("XDRUMER_HOME") or "").strip())
 
 
 def target_key() -> str:
@@ -101,60 +101,11 @@ def target_key() -> str:
     return f"{system.lower()}-{machine}"
 
 
-# Pinned model snapshots.  The hashes are the SHA256 of the materialized files,
-# matching what ``scripts/fetch_models.py --materialize`` produces.
+# Pinned model snapshots.  XDrumer only needs the drum transcription model
+# (kobimusic/dettato-drums), Demucs and Beat This!. The hashes are the SHA256
+# of the materialized files, matching what
+# ``scripts/fetch_models.py --materialize`` produces.
 MODEL_REPOS: list[dict[str, Any]] = [
-    {
-        "name": "models--kobimusic--dettato",
-        "repo": "kobimusic/dettato",
-        "revision": "a0d1e354d282c4ed458b83b287065587979b053e",
-        "files": [
-            {
-                "path": "config.json",
-                "size": 915,
-                "sha256": "d56621d0485d9372c96a5a49279217bed7848b3a6c0290af44caf9f63facb0ff",
-            },
-            {
-                "path": "model.safetensors",
-                "size": 61227952,
-                "sha256": "696d22c5341c6e3df1bdb5670cb7945b65aa36f06811dfa5dfe73dc06cd53be5",
-            },
-        ],
-    },
-    {
-        "name": "models--kobimusic--dettato-evidence",
-        "repo": "kobimusic/dettato-evidence",
-        "revision": "5633f28ee330a48bc31bdd3f9f98bb1a71206141",
-        "files": [
-            {
-                "path": "config.json",
-                "size": 251,
-                "sha256": "5052292c6442556ffc86a849842b227f8a78a31580caa69b63057b2462c769cd",
-            },
-            {
-                "path": "model.safetensors",
-                "size": 19731388,
-                "sha256": "25f06767a6ad72a9d409701b11ae500bd54622b3d7ddde8dd51152a148a3833a",
-            },
-        ],
-    },
-    {
-        "name": "models--kobimusic--dettato-grouper",
-        "repo": "kobimusic/dettato-grouper",
-        "revision": "5a94cea2329f53228d7bcf1fd6a9f8d9778cc75b",
-        "files": [
-            {
-                "path": "config.json",
-                "size": 2229,
-                "sha256": "025e37426753b3b6b648d905d004bad94d4bce49f81511d7125fc37dd468e667",
-            },
-            {
-                "path": "model.safetensors",
-                "size": 11603972,
-                "sha256": "4d46f18dc59201d4392b5ee31a3e0640ea89268cf1fa7b8b087dcd910193e07c",
-            },
-        ],
-    },
     {
         "name": "models--kobimusic--dettato-drums",
         "repo": "kobimusic/dettato-drums",
@@ -254,10 +205,10 @@ TORCH_TARGETS = {
     "win-x64:cuda": {
         "packages": ["torch==2.15.0+cu132", "torchaudio==2.11.0"],
         # Official index first: the 2.1 GB CUDA wheel came down at ~1 MB/s there
-        # while the Aliyun mirror peaked at ~130 KB/s.  ``XBASS_TORCH_MIRROR``
+        # while the Aliyun mirror peaked at ~130 KB/s.  ``XDRUMER_TORCH_MIRROR``
         # still wins when it is set.
         "find_links": [
-            os.environ.get("XBASS_TORCH_MIRROR", "https://download.pytorch.org/whl/cu132"),
+            os.environ.get("XDRUMER_TORCH_MIRROR", "https://download.pytorch.org/whl/cu132"),
             "https://mirrors.aliyun.com/pytorch-wheels/cu132",
         ],
     },
@@ -554,7 +505,7 @@ def gpu_info() -> dict[str, Any]:
 
 
 def detect_profile() -> str:
-    override = (os.environ.get("XBASS_COMPONENT_PROFILE") or "").strip()
+    override = (os.environ.get("XDRUMER_COMPONENT_PROFILE") or "").strip()
     if override in PROFILE_INFO:
         return override
     if platform.system() == "Darwin":
@@ -602,7 +553,7 @@ def _component_status() -> list[dict[str, Any]]:
             "ready": python_component_ready(),
             "bytes": 0,
         },
-        {"key": "models", "label": "分轨、转录与测速模型", "ready": model_ready(), "bytes": MODEL_BYTES},
+        {"key": "models", "label": "分轨、鼓点识别与测速模型", "ready": model_ready(), "bytes": MODEL_BYTES},
         {
             "key": "node",
             "label": "GP 导出组件 (Node)",
@@ -1069,13 +1020,13 @@ def _pip_install(
     cmd += packages
     env = os.environ.copy()
     env["PIP_INDEX_URL"] = index_url or os.environ.get(
-        "XBASS_PIP_INDEX", DEFAULT_PIP_INDEX
+        "XDRUMER_PIP_INDEX", DEFAULT_PIP_INDEX
     )
     env.setdefault("PIP_CACHE_DIR", str(HOME / "cache" / "pip"))
     env.setdefault("PIP_NO_INPUT", "1")
     env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
-    # Keep pip's download scratch dir inside XBASS_HOME: it is the only place
+    # Keep pip's download scratch dir inside XDRUMER_HOME: it is the only place
     # that grows in real time, so the progress watcher can read it.
     shutil.rmtree(PIP_TMP, ignore_errors=True)
     PIP_TMP.mkdir(parents=True, exist_ok=True)
@@ -1161,12 +1112,12 @@ def _pip_install(
             word in detail
             for word in ("ConnectionError", "Timeout", "timed out", "SSL", "ProxyError")
         ):
-            hint = "\n（网络连接失败，请检查代理/VPN 或设置 XBASS_PIP_INDEX 后重试）"
+            hint = "\n（网络连接失败，请检查代理/VPN 或设置 XDRUMER_PIP_INDEX 后重试）"
         raise RuntimeError(f"pip 安装失败（退出码 {code}）{hint}\n{detail}")
 
 
 def _pip_indexes() -> list[str]:
-    primary = (os.environ.get("XBASS_PIP_INDEX") or "").strip() or DEFAULT_PIP_INDEX
+    primary = (os.environ.get("XDRUMER_PIP_INDEX") or "").strip() or DEFAULT_PIP_INDEX
     indexes = [primary]
     for fallback in PIP_INDEXES:
         if fallback not in indexes:
@@ -1391,7 +1342,7 @@ def _install_models(progress: Progress, cancel: threading.Event, log: Log) -> No
         _write_ref(repo, MODELS)
     (MODELS / "CACHEDIR.TAG").write_text(
         "Signature: 8a477f597d28d172789f06886806bc55\n"
-        "# This file is a cache directory tag created by XBass.\n",
+        "# This file is a cache directory tag created by XDrumer.\n",
         "utf-8",
     )
 

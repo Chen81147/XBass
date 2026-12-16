@@ -5,7 +5,6 @@
  *   - upload data/input/norwegian-wood-30s.wav
  *   - wait for the job to finish
  *   - check that alphaTab rendered something
- *   - screenshot to docs/ui-poc.png
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -15,7 +14,7 @@ import { chromium } from "playwright-core";
 const CHROME =
   process.env.CHROME_PATH ||
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const URL = process.env.XBASS_WEB_URL || "http://127.0.0.1:5173/";
+const URL = process.env.XDRUMER_WEB_URL || "http://localhost:5173/";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const AUDIO =
   process.env.E2E_AUDIO || path.join(ROOT, "data/input/norwegian-wood-30s.wav");

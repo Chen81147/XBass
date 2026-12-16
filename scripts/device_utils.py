@@ -1,7 +1,7 @@
-"""Pick the best available torch device for XBass workers.
+"""Pick the best available torch device for XDrumer workers.
 
 Kept in ``scripts/`` because the workers are started as plain files by the
-backend. ``XBASS_DEVICE`` still wins when it is set, so a slow or broken GPU
+backend. ``XDRUMER_DEVICE`` still wins when it is set, so a slow or broken GPU
 can be forced back to CPU without editing code.
 """
 
@@ -19,7 +19,7 @@ def pick_device(*, respect_env: bool = True) -> str:
     are installed. Any failure falls back to CPU instead of breaking a job.
     """
     if respect_env:
-        override = (os.environ.get("XBASS_DEVICE") or "").strip()
+        override = (os.environ.get("XDRUMER_DEVICE") or "").strip()
         if override:
             return override
 

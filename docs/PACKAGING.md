@@ -1,6 +1,6 @@
-# 打包说明（XBass 分发包）
+# 打包说明（XDrumer 分发包）
 
-目标：给不懂编程的用户一个“安装后双击即用”的 XBass。默认发布 **slim 包**：
+目标：给不懂编程的用户一个“安装后双击即用”的 XDrumer。默认发布 **slim 包**：
 只带 Python 运行时、后端核心依赖和前端，推理引擎、模型、ffmpeg、Node 在首次
 启动时由网页向导下载到用户目录。界面用本机 Chrome/Edge 的 `--app` 模式打开为
 独立窗口，找不到时退回默认浏览器。
@@ -8,8 +8,8 @@
 当前支持：
 
 - **macOS Apple Silicon（arm64）**：`.app` + `.zip` + `.dmg`（最低 macOS 14，
-  torch 2.15 的 arm64 wheel 要求）
-- **Windows x64**：`.zip`（双击 `XBass.cmd` 启动；exe 安装包以后再补）
+  torch 2.15 的 arm64 wheel 要求），App 名 `XDrumer.app`，Bundle ID `com.xdrumer.desktop`
+- **Windows x64**：`.zip`（双击 `XDrumer.cmd` 启动；exe 安装包以后再补）
 
 不做代码签名/公证：macOS 首次需要右键 → 打开；Windows 会弹 SmartScreen，
 点“更多信息 → 仍要运行”。只支持 4/4、16 分网格，和开发版行为一致。
@@ -22,7 +22,7 @@
 | 后端核心依赖 | 内置 | 内置 |
 | torch / torchaudio | 首次启动下载 | 内置 |
 | Demucs / Beat This! / 音频库 | 首次启动下载 | 内置 |
-| 模型缓存 | 首次启动下载（约 278MB） | 内置（约 278MB） |
+| 模型缓存 | 首次启动下载（约 185MB） | 内置（约 185MB） |
 | Node / ffmpeg | 首次启动下载 | 内置 |
 | 首次启动联网 | 必须 | 不需要 |
 | 典型产物 | mac zip 41MB / dmg 69MB / win zip 36MB | 数百 MB 到 2.4GB |
@@ -37,7 +37,7 @@ Gitee 普通仓库限制单附件 100MB、总量 1GB，所以默认只发布 sli
 ## 产物布局
 
 ```text
-XBass/
+XDrumer/
   runtime/                 python-build-standalone 3.11
   app/backend/main.py      FastAPI
   app/web/dist/            已构建前端（含首次启动向导）
@@ -52,13 +52,13 @@ XBass/
   runtime/.../site-packages/torch 等完整依赖
 ```
 
-分发包设置 `XBASS_HOME` 后，作品、日志、模型缓存和首次启动下载的组件都放到用户目录：
+分发包设置 `XDRUMER_HOME` 后，作品、日志、模型缓存和首次启动下载的组件都放到用户目录：
 
-- macOS：`~/Library/Application Support/XBass`
-- Windows：`%LOCALAPPDATA%\XBass`
+- macOS：`~/Library/Application Support/XDrumer`
+- Windows：`%LOCALAPPDATA%\XDrumer`
 
 ```text
-XBASS_HOME/
+XDRUMER_HOME/
   python/                  pip --target 安装的推理依赖
   bin/                     node、ffmpeg
   models/huggingface/      模型缓存
@@ -86,7 +86,7 @@ python-build-standalone、npmmirror Node、阿里云 PyTorch wheels），在别�
 可以用环境变量覆盖：
 
 ```bash
-XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
+XDRUMER_PBS_MIRROR=... XDRUMER_NODE_MIRROR=... XDRUMER_TORCH_MIRROR=... \
   .venv/bin/python scripts/release.py --variant offline --target win-x64 --formats zip
 ```
 
@@ -103,9 +103,9 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
 
 产物在 `dist-release/`：
 
-- `XBass-<version>-mac-arm64.zip` / `.dmg`（slim）
-- `XBass-<version>-win-x64.zip`（slim）
-- `XBass-<version>-mac-arm64-mps.zip` / `XBass-<version>-win-x64-cuda.zip`（offline）
+- `XDrumer-<version>-mac-arm64.zip` / `.dmg`（slim）
+- `XDrumer-<version>-win-x64.zip`（slim）
+- `XDrumer-<version>-mac-arm64-mps.zip` / `XDrumer-<version>-win-x64-cuda.zip`（offline）
 - `manifest-<target>-<variant>.json`、`SHA256SUMS-<target>-<variant>.txt`
 
 `--keep-work` 保留中间目录，方便排查。`--version 1.0.3` 可覆盖版本号（默认取
@@ -117,17 +117,23 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
 `/api/setup/status|start|cancel|log` 驱动，前端 `SetupGate` 在主界面之前展示：
 
 1. 检查磁盘空间
-2. `pip --target XBASS_HOME/python` 用**一条命令**安装 torch、torchaudio、Demucs、
+2. `pip --target XDRUMER_HOME/python` 用**一条命令**安装 torch、torchaudio、Demucs、
    Beat This!、numpy/scipy、音频库（拆成两次会被 pip 重新解析并覆盖 torch，见下）
 3. 从 HF 镜像下载固定 revision 的模型文件（逐个 SHA256 校验）
-4. 下载 Node 和 ffmpeg 到 `XBASS_HOME/bin`
-5. 导入校验后标记 ready
+4. 下载 Node 和 ffmpeg 到 `XDRUMER_HOME/bin`
+5. 导入校验后标记 ready（`python/.xdrumer-ready`）
+
+模型仓库只有三项：
+
+- `kobimusic/dettato-drums`：Dettato 鼓识别模型
+- `adefossez/HTDemucs`：Demucs `htdemucs` 权重
+- `MuScriptor/assets`：Beat This! checkpoint
 
 关键行为：
 
 - 安装前 `/api/transcribe` 返回 409，前端也不会挂载上传界面。
-- 组件缺失时后端自动把 `XBASS_HOME/python` 加入 `PYTHONPATH`，
-  把 `XBASS_HOME/bin` 加入 `PATH`；worker 直接复用包内解释器。
+- 组件缺失时后端自动把 `XDRUMER_HOME/python` 加入 `PYTHONPATH`，
+  把 `XDRUMER_HOME/bin` 加入 `PATH`；worker 直接复用包内解释器。
 - 安装完成不重启后端，`_refresh_runtime()` 重新解析 Python、Node、ffmpeg 和设备。
 - 中途关闭后，下次启动会跳过已完成的包/模型/工具继续安装。
 - macOS 固定 `mps`；Windows 用 `nvidia-smi -L` 判断有没有可用 GPU：
@@ -144,7 +150,7 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
   CRLF，拼出的快照路径带 `\r\n`，本地缓存永远命中不了；worker 又设了 `HF_HUB_OFFLINE=1`，
   于是每次任务都在转录阶段抛 `LocalEntryNotFoundError`（分轨已经成功，看起来很莫名其妙）。
   `model_ready()` 里带一步 `_repair_refs()`，老安装不用重装即可自愈。
-- **`pythonw.exe` 下 `sys.stdout` / `sys.stderr` 是 `None`**：`XBass.cmd` 用 `start` 启动
+- **`pythonw.exe` 下 `sys.stdout` / `sys.stderr` 是 `None`**：`XDrumer.cmd` 用 `start` 启动
   `launch_app.py`，任何 `.isatty()` 调用都会抛 `AttributeError` 把启动器静默打死
   （没有控制台、没有日志、窗口也不出现）。用 `_tty()` / `getattr(sys, "stdout", None)`
   判断，并把关键信息用 `_say()` 同时写进 `logs/app.log`。
@@ -154,7 +160,7 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
 - 首次解压后立刻双击启动是「冷启动」：Windows Defender 要实时扫描 `runtime/` 的
   4800+ 个文件，实测后端就绪要 90 秒以上（第二次 2–5 秒）。`launch_app.START_TIMEOUT`
   是 240 秒，别按 mac 上的体感再调小。
-- pip 阶段把 `TEMP` 指到 `XBASS_HOME/cache/pip-tmp`，按该目录增长上报已下载字节和
+- pip 阶段把 `TEMP` 指到 `XDRUMER_HOME/cache/pip-tmp`，按该目录增长上报已下载字节和
   速率（pip 先下到临时文件，`--target` 和 HTTP 缓存都要等全部下载完才动，
   只看它们会让界面长时间停在 8%）。失败会带最后 25 行输出，并按
   中科大 → 清华 → 华为 → 腾讯 换源重试，最后才用官方 pypi.org 兜底
@@ -163,7 +169,7 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
   同一个 wheel 在 2026-12 实测：阿里云约 120 KB/s，中科大/清华/华为/腾讯 12–30 MB/s，
   所以默认源不是阿里云。
 - 大于 8MB 的模型/Node 下载先发 `Range: bytes=0-0` 探测，服务器支持 206 时用
-  8 个线程分段并发下载（`XBASS_DOWNLOAD_THREADS` 可调），进度按单文件聚合；
+  8 个线程分段并发下载（`XDRUMER_DOWNLOAD_THREADS` 可调），进度按单文件聚合；
   不支持或失败自动回退单流。模型、Node、ffmpeg 依次下载，一次只显示一个组件的
   字节进度和速率。
 - 安装后校验会记录 `torch.__version__` / `torch.cuda.is_available()`；
@@ -171,13 +177,13 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
 - 旧版本已经放在用户目录的模型缓存会被识别并复用。
 - 离线包同样带这些接口，只是 `ready` 一开始就是 true。
 
-首次下载量（2026-12 打包时测得）：
+首次下载量（2026-12 打包时测得，模型精简后略有浮动）：
 
 | Profile | 组件 | 下载量 |
 | --- | --- | ---: |
-| macOS arm64 | torch 138MB + 依赖 60MB + 模型 278MB + node 50MB + ffmpeg 23MB | 约 550MB |
-| Windows CPU | torch 127MB + 依赖 80MB + 模型 278MB + node 36MB + ffmpeg 39MB | 约 560MB |
-| Windows CUDA | CUDA torch 2.0GB + 依赖 80MB + 模型 278MB + node 36MB + ffmpeg 39MB | 约 2.4GB |
+| macOS arm64 | torch 138MB + 依赖 60MB + 模型约 185MB + node 50MB + ffmpeg 23MB | 约 460MB |
+| Windows CPU | torch 127MB + 依赖 80MB + 模型约 185MB + node 36MB + ffmpeg 39MB | 约 470MB |
+| Windows CUDA | CUDA torch 2.0GB + 依赖 80MB + 模型约 185MB + node 36MB + ffmpeg 39MB | 约 2.4GB |
 
 ### 模型
 
@@ -198,21 +204,21 @@ SHA256），下载源默认 `https://hf-mirror.com`，可用 `HF_ENDPOINT` / `HF
 
 ### macOS 细节
 
-- 构建脚本会渲染图标、生成 `.app`、`codesign --sign -` 做 ad-hoc 签名。
-- slim 首次启动在网页里下载组件到 `~/Library/Application Support/XBass`，
+- 构建脚本会渲染图标（XD glyph）、生成 `.app`、`codesign --sign -` 做 ad-hoc 签名。
+- slim 首次启动在网页里下载组件到 `~/Library/Application Support/XDrumer`，
   之后完全离线。
 - 彻底退出后台服务（`--force` 跳过运行中任务检查）：
 
 ```bash
-"/Applications/XBass.app/Contents/MacOS/XBass" --stop --force
+"/Applications/XDrumer.app/Contents/MacOS/XDrumer" --stop --force
 # 状态文件丢失时兜底：
 lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
 ```
 
-  必须走 app 内的 `Contents/MacOS/XBass` 启动器：它会 export `XBASS_HOME`。
-  直接调 `Resources/runtime/bin/python3 ... --stop` 而不设 `XBASS_HOME` 会去
+  必须走 app 内的 `Contents/MacOS/XDrumer` 启动器：它会 export `XDRUMER_HOME`。
+  直接调 `Resources/runtime/bin/python3 ... --stop` 而不设 `XDRUMER_HOME` 会去
   app 包内找 `server.json`，打印“没有在运行”却什么都没停。
-  `launch_app.py` 现在在打包形态下会自解析默认 `XBASS_HOME`，`--stop` 也会用
+  `launch_app.py` 现在在打包形态下会自解析默认 `XDRUMER_HOME`，`--stop` 也会用
   `lsof` 按端口找监听进程并校验 cmdline，所以删掉 `server.json` 也能停。
 - 覆盖安装后旧后台仍占着 8000 时，新启动器会把同 root/同 home 但版本不同的
   实例判定为 `restart`，先停掉再起新进程；不同 home 的实例视为 `foreign`，不打扰。
@@ -223,11 +229,11 @@ lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
 
 - 在 macOS 上用 `uv --python-platform x86_64-pc-windows-msvc` 组装。
 - slim 不再内置 CUDA torch；首次启动检测到 NVIDIA 时下载 CUDA 版（约 2.4GB），
-  也可以选 CPU 兼容模式（约 560MB）。
+  也可以选 CPU 兼容模式（约 470MB）。
 - CUDA wheel 自带运行时 DLL，不依赖本机 CUDA Toolkit；驱动不满足时
   `scripts/device_utils.py` 自动退回 CPU。
 - 后端用 `pythonw.exe` 启动，worker 子进程带 `CREATE_NO_WINDOW`，不会闪黑框。
-- 包内带 `XBass-stop.cmd`：双击执行 `runtime\python.exe scripts\launch_app.py
+- 包内带 `XDrumer-stop.cmd`：双击执行 `runtime\python.exe scripts\launch_app.py
   --stop --force`。**升级前必须先停服务**：运行中的 `runtime\python.exe` /
   `pythonw.exe` 被占用，直接解压覆盖会报“进程已存在 / 文件被占用”。
   `使用说明.txt` 第 6–7 条已写上这个顺序。
@@ -245,16 +251,16 @@ lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
 
 | 变量 | 作用 |
 | --- | --- |
-| `XBASS_HOME` | 作品、日志、组件和模型缓存的根目录；设置后进入打包模式 |
-| `XBASS_PYTHON` | 覆盖 worker 的 Python（默认包内解释器） |
-| `XBASS_BIN` | 覆盖 worker 可执行文件目录 |
-| `XBASS_NODE` | 覆盖 node 路径 |
-| `XBASS_FFMPEG` | 覆盖 ffmpeg 路径 |
-| `XBASS_COMPONENT_PROFILE` | 强制首次安装使用 `mps` / `cpu` / `cuda` |
-| `XBASS_PIP_INDEX` | 覆盖组件安装使用的 PyPI 镜像（默认中科大） |
-| `XBASS_DOWNLOAD_THREADS` | 大文件分段下载线程数，默认 8，范围 1–16 |
-| `XBASS_TORCH_MIRROR` | 覆盖 Windows CUDA wheel 索引 |
-| `XBASS_DEVICE` | `mps` / `cuda` / `cpu` |
+| `XDRUMER_HOME` | 作品、日志、组件和模型缓存的根目录；设置后进入打包模式 |
+| `XDRUMER_PYTHON` | 覆盖 worker 的 Python（默认包内解释器） |
+| `XDRUMER_BIN` | 覆盖 worker 可执行文件目录 |
+| `XDRUMER_NODE` | 覆盖 node 路径 |
+| `XDRUMER_FFMPEG` | 覆盖 ffmpeg 路径 |
+| `XDRUMER_COMPONENT_PROFILE` | 强制首次安装使用 `mps` / `cpu` / `cuda` |
+| `XDRUMER_PIP_INDEX` | 覆盖组件安装使用的 PyPI 镜像（默认中科大） |
+| `XDRUMER_DOWNLOAD_THREADS` | 大文件分段下载线程数，默认 8，范围 1–16 |
+| `XDRUMER_TORCH_MIRROR` | 覆盖 Windows CUDA wheel 索引 |
+| `XDRUMER_DEVICE` | `mps` / `cuda` / `cpu` |
 | `HF_ENDPOINT` / `HF_TOKEN` | 模型下载镜像和授权 token |
 | `HF_HOME` | 模型缓存目录（启动器会指向用户目录） |
 | `HF_HUB_OFFLINE` | 离线包设为 `1` 可确保不联网 |
@@ -275,19 +281,19 @@ macOS slim（每次构建自动执行）：
 
 macOS offline 额外执行：
 
-5. 离线加载 Dettato / HTDemucs / Beat This!
-6. 包内 node 能导出 GP7
+5. 离线加载 HTDemucs / Dettato 鼓模型（`DrumTranscriber.from_pretrained`）/ Beat This!
+6. 包内 node 能导出 GP7（含双声部鼓谱 smoke alphaTex）
 
 手工补充（发布前）：
 
 ```bash
-XBASS_HOME=/tmp/xbass-smoke \
-  /Applications/XBass.app/Contents/Resources/runtime/bin/python3 \
-  /Applications/XBass.app/Contents/Resources/scripts/launch_app.py --dry-run
+XDRUMER_HOME=/tmp/xdrumer-smoke \
+  /Applications/XDrumer.app/Contents/Resources/runtime/bin/python3 \
+  /Applications/XDrumer.app/Contents/Resources/scripts/launch_app.py --dry-run
 ```
 
 然后在干净用户目录里完整跑首次安装（至少 macOS 一次、Windows CPU/CUDA 各一次），
-再跑一首 30 秒样例，检查分轨试听、谱面播放、GP 下载、m4a 上传和「已有贝斯轨」模式。
+再跑一首 30 秒样例，检查原曲/鼓轨试听、谱面播放、GP 下载、PDF 导出和 m4a 上传。
 
 ## 已知限制
 
@@ -295,7 +301,7 @@ XBASS_HOME=/tmp/xbass-smoke \
 - 首次启动必须联网；没有离线组件包导入入口（后续可加）。
 - 无签名/公证；Windows 只有 zip，没有 exe 安装器。
 - 无自动更新；升级 = 覆盖安装，用户作品和已下载组件保留。
-- 用旧安装器（≤0.2.0，两次 pip）装过 CUDA 的机器，`XBASS_HOME/python` 里其实是
+- 用旧安装器（≤0.2.0，两次 pip）装过 CUDA 的机器，`XDRUMER_HOME/python` 里其实是
   索引上的 CPU 版 torch：需要先 `python scripts/components.py --reset`（或删掉
-  `XBASS_HOME/python` 和 `components.json`）再重装，才会真正用上 GPU。
+  `XDRUMER_HOME/python` 和 `components.json`）再重装，才会真正用上 GPU。
 - 单任务串行，长音频分段处理；三连音/摇摆未支持。

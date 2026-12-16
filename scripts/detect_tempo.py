@@ -5,7 +5,7 @@ Usage:
   .venv/bin/python scripts/detect_tempo.py song.mp3 -o tempo.json
 
 The model checkpoint is loaded from, in order:
-  1. --checkpoint / XBASS_BEAT_CHECKPOINT (local path or URL)
+  1. --checkpoint / XDRUMER_BEAT_CHECKPOINT (local path or URL)
   2. the Hugging Face cache (MuScriptor/assets, honoring HF_ENDPOINT)
   3. Beat This!'s official download name ("final0")
 
@@ -73,7 +73,7 @@ def resolve_checkpoint(explicit: str | None) -> str:
     """Return a local checkpoint path, downloading once if necessary."""
     candidates = [
         explicit,
-        os.environ.get("XBASS_BEAT_CHECKPOINT"),
+        os.environ.get("XDRUMER_BEAT_CHECKPOINT"),
         str(Path.home() / ".cache" / "torch" / "hub" / "checkpoints" / "beat_this-final0.ckpt"),
     ]
     for candidate in candidates:
@@ -168,7 +168,7 @@ def main() -> int:
     parser.add_argument(
         "--max-seconds",
         type=float,
-        default=float(os.environ.get("XBASS_BEAT_MAX_SECONDS") or 0.0),
+        default=float(os.environ.get("XDRUMER_BEAT_MAX_SECONDS") or 0.0),
         help="analyze only the first N seconds (0 = whole track)",
     )
     args = parser.parse_args()

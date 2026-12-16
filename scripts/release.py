@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Build portable XBass distributions (zip / dmg / exe).
+"""Build portable XDrumer distributions (zip / dmg / exe).
 
 Two payload variants share the same layout::
 
-    XBass/
+    XDrumer/
       runtime/            bundled CPython (+ all packages in offline builds)
       bin/                node + ffmpeg              (offline only)
       models/huggingface/ offline model cache        (offline only)
@@ -13,7 +13,7 @@ Two payload variants share the same layout::
 
 ``slim`` (default) ships only the Python runtime, the core backend deps and
 the web UI.  Torch, Demucs, Dettato weights, Node and ffmpeg are downloaded
-into ``XBASS_HOME`` on first launch by ``scripts/components.py``.  ``offline``
+into ``XDRUMER_HOME`` on first launch by ``scripts/components.py``.  ``offline``
 keeps everything bundled for no-network installs.
 
 Examples (run with the pipeline venv):
@@ -55,10 +55,10 @@ IMAGEIO_FFMPEG = "0.8.2"
 # carry the same python-build-standalone builds; override with env vars when
 # building elsewhere.
 PBS_MIRROR = os.environ.get(
-    "XBASS_PBS_MIRROR",
+    "XDRUMER_PBS_MIRROR",
     "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone",
 )
-NODE_MIRROR = os.environ.get("XBASS_NODE_MIRROR", "https://npmmirror.com/mirrors/node")
+NODE_MIRROR = os.environ.get("XDRUMER_NODE_MIRROR", "https://npmmirror.com/mirrors/node")
 TORCH_MAC = "2.15.0"
 TORCHAUDIO_MAC = "2.11.1"
 # One Windows package: CUDA wheels that fall back to CPU when no usable GPU or
@@ -69,7 +69,7 @@ TORCHAUDIO_WIN = "2.11.0"
 # Aliyun mirrors the PyTorch wheel index; the official download.pytorch.org
 # host is ~300KB/s from this network.
 TORCH_WIN_INDEX = os.environ.get(
-    "XBASS_TORCH_MIRROR", "https://mirrors.aliyun.com/pytorch-wheels/cu132"
+    "XDRUMER_TORCH_MIRROR", "https://mirrors.aliyun.com/pytorch-wheels/cu132"
 )
 PYPI_MIRROR = "https://mirrors.aliyun.com/pypi/simple"
 
@@ -104,9 +104,9 @@ SCRIPTS = [
     "device_utils.py",
     "detect_device.py",
     "detect_tempo.py",
-    "dettato_worker.py",
+    "drum_worker.py",
+    "drum_midi_to_alphatex.py",
     "separate_worker.py",
-    "midi_to_alphatex.py",
 ]
 
 PBS_ASSETS = {
@@ -364,7 +364,7 @@ def prepare_frontend(payload: Path, variant: str = "slim") -> None:
 
 
 def assemble_payload(target: str, build_version: str, variant: str = "slim") -> Path:
-    payload = WORK / target / "XBass"
+    payload = WORK / target / "XDrumer"
     shutil.rmtree(payload, ignore_errors=True)
     payload.mkdir(parents=True)
 
@@ -401,14 +401,14 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>XBass</string>
-  <key>CFBundleDisplayName</key><string>XBass</string>
-  <key>CFBundleIdentifier</key><string>com.xbass.desktop</string>
+  <key>CFBundleName</key><string>XDrumer</string>
+  <key>CFBundleDisplayName</key><string>XDrumer</string>
+  <key>CFBundleIdentifier</key><string>com.xdrumer.desktop</string>
   <key>CFBundleVersion</key><string>{version}</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleExecutable</key><string>XBass</string>
-  <key>CFBundleIconFile</key><string>XBass</string>
+  <key>CFBundleExecutable</key><string>XDrumer</string>
+  <key>CFBundleIconFile</key><string>XDrumer</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><true/>
@@ -419,7 +419,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 MAC_LAUNCHER = """#!/bin/sh
 set -eu
 RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
-export XBASS_HOME="${XBASS_HOME:-$HOME/Library/Application Support/XBass}"
+export XDRUMER_HOME="${XDRUMER_HOME:-$HOME/Library/Application Support/XDrumer}"
 export PATH="$RES/bin:$PATH"
 export PYTHONUTF8=1
 exec "$RES/runtime/bin/python3" "$RES/scripts/launch_app.py" "$@"
@@ -437,7 +437,7 @@ body{display:flex;align-items:center;justify-content:center}
   <rect width="64" height="64" rx="14" fill="url(#g)"/>
   <text x="32" y="42" text-anchor="middle"
         font-family="ui-sans-serif, system-ui, sans-serif"
-        font-size="26" font-weight="800" fill="#fff">XB</text>
+        font-size="26" font-weight="800" fill="#fff">XD</text>
 </svg></body></html>
 """
 
@@ -465,7 +465,7 @@ def make_icns(work: Path) -> Path:
     else:
         raise SystemExit("Google Chrome is required to render the app icon")
 
-    iconset = work / "XBass.iconset"
+    iconset = work / "XDrumer.iconset"
     shutil.rmtree(iconset, ignore_errors=True)
     iconset.mkdir()
     for size in (16, 32, 64, 128, 256, 512):
@@ -483,13 +483,13 @@ def make_icns(work: Path) -> Path:
                 ],
                 env={**os.environ, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
             )
-    icns = work / "XBass.icns"
+    icns = work / "XDrumer.icns"
     run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)])
     return icns
 
 
 def make_app(payload: Path, build_version: str) -> Path:
-    app = WORK / "mac-arm64" / "XBass.app"
+    app = WORK / "mac-arm64" / "XDrumer.app"
     shutil.rmtree(app, ignore_errors=True)
     contents = app / "Contents"
     macos = contents / "MacOS"
@@ -497,7 +497,7 @@ def make_app(payload: Path, build_version: str) -> Path:
     (contents / "Info.plist").write_text(
         INFO_PLIST.format(version=build_version), encoding="utf-8"
     )
-    launcher = macos / "XBass"
+    launcher = macos / "XDrumer"
     launcher.write_text(MAC_LAUNCHER, encoding="utf-8")
     launcher.chmod(0o755)
     icns = make_icns(WORK / "mac-arm64")
@@ -507,7 +507,7 @@ def make_app(payload: Path, build_version: str) -> Path:
     if resources.exists():
         shutil.rmtree(resources)
     shutil.move(str(payload), str(resources))
-    shutil.copy2(icns, resources / "XBass.icns")
+    shutil.copy2(icns, resources / "XDrumer.icns")
     return app
 
 
@@ -525,7 +525,7 @@ def sign_app(app: Path) -> None:
 WIN_LAUNCHER = """@echo off
 setlocal
 set "ROOT=%~dp0"
-if "%XBASS_HOME%"=="" set "XBASS_HOME=%LOCALAPPDATA%\\XBass"
+if "%XDRUMER_HOME%"=="" set "XDRUMER_HOME=%LOCALAPPDATA%\\XDrumer"
 set "PATH=%ROOT%bin;%PATH%"
 set "PYTHONUTF8=1"
 start "" "%ROOT%runtime\\pythonw.exe" "%ROOT%scripts\\launch_app.py"
@@ -534,7 +534,7 @@ start "" "%ROOT%runtime\\pythonw.exe" "%ROOT%scripts\\launch_app.py"
 WIN_DEBUG = """@echo off
 setlocal
 set "ROOT=%~dp0"
-if "%XBASS_HOME%"=="" set "XBASS_HOME=%LOCALAPPDATA%\\XBass"
+if "%XDRUMER_HOME%"=="" set "XDRUMER_HOME=%LOCALAPPDATA%\\XDrumer"
 set "PATH=%ROOT%bin;%PATH%"
 set "PYTHONUTF8=1"
 "%ROOT%runtime\\python.exe" "%ROOT%scripts\\launch_app.py"
@@ -547,46 +547,46 @@ pause
 WIN_STOP = """@echo off
 setlocal
 set "ROOT=%~dp0"
-if "%XBASS_HOME%"=="" set "XBASS_HOME=%LOCALAPPDATA%\\XBass"
+if "%XDRUMER_HOME%"=="" set "XDRUMER_HOME=%LOCALAPPDATA%\\XDrumer"
 set "PATH=%ROOT%bin;%PATH%"
 set "PYTHONUTF8=1"
 "%ROOT%runtime\\python.exe" "%ROOT%scripts\\launch_app.py" --stop --force
 pause
 """
 
-README_WIN = """XBass 使用说明
+README_WIN = """XDrumer 使用说明
 ================
 
 1. 解压整个文件夹到可写位置（桌面、文档都可以），不要放在 C:\\Program Files。
-2. 双击 XBass.cmd 启动；浏览器会打开一个没有地址栏的 XBass 窗口。
+2. 双击 XDrumer.cmd 启动；浏览器会打开一个没有地址栏的 XDrumer 窗口。
 3. 首次启动需要在网页里安装运行组件：
-   · CPU 模式约下载 550MB，NVIDIA CUDA 模式约 2.6GB；
+   · CPU 模式约下载 470MB，NVIDIA CUDA 模式约 2.4GB；
    · 检测到 NVIDIA 显卡时默认选中 CUDA，可手动切到 CPU；
    · 安装期间保持联网，完成后即可离线使用。
 4. 如果 Windows 提示“已保护你的电脑”，点“更多信息 → 仍要运行”。
-5. 作品和日志在 %LOCALAPPDATA%\\XBass，重新解压或升级不会删除。
-6. 关闭窗口不会结束后台服务；需要彻底退出时双击 XBass-stop.cmd。
-7. 升级：先双击 XBass-stop.cmd 停止后台服务，再把新版本解压覆盖到同一目录。
+5. 作品和日志在 %LOCALAPPDATA%\\XDrumer，重新解压或升级不会删除。
+6. 关闭窗口不会结束后台服务；需要彻底退出时双击 XDrumer-stop.cmd。
+7. 升级：先双击 XDrumer-stop.cmd 停止后台服务，再把新版本解压覆盖到同一目录。
    正在运行的 python.exe 无法被覆盖，直接覆盖会报“进程已存在 / 文件被占用”。
-   从 0.2.0 或更早版本升级时旧目录还没有 XBass-stop.cmd，
+   从 0.2.0 或更早版本升级时旧目录还没有 XDrumer-stop.cmd，
    请先在任务管理器结束 pythonw.exe / python.exe，再覆盖解压。
 
-如果双击没有反应，运行 XBass-debug.cmd，把窗口里的错误发给我们。
+如果双击没有反应，运行 XDrumer-debug.cmd，把窗口里的错误发给我们。
 """
 
-README_MAC = """XBass 使用说明
+README_MAC = """XDrumer 使用说明
 ================
 
-1. 把 XBass 拖进 Applications（或任意可写文件夹）。
-2. 第一次打开：右键 XBass → 打开 → 再点“打开”。
+1. 把 XDrumer 拖进 Applications（或任意可写文件夹）。
+2. 第一次打开：右键 XDrumer → 打开 → 再点“打开”。
    未签名应用直接双击会被 macOS 拦住，这是正常现象。
-3. 浏览器会打开一个没有地址栏的 XBass 窗口。
-4. 首次启动需要在网页里安装运行组件（约下载 550MB），
+3. 浏览器会打开一个没有地址栏的 XDrumer 窗口。
+4. 首次启动需要在网页里安装运行组件（约下载 460MB），
    安装期间保持联网，完成后即可离线使用。
-5. 作品和日志在 ~/Library/Application Support/XBass，卸载不会删除。
+5. 作品和日志在 ~/Library/Application Support/XDrumer，卸载不会删除。
 6. 关闭窗口不会结束后台服务；需要彻底退出时运行：
 
-   "/Applications/XBass.app/Contents/MacOS/XBass" --stop --force
+   "/Applications/XDrumer.app/Contents/MacOS/XDrumer" --stop --force
 
    如果仍然提示服务在运行（例如手动启动过），用：
 
@@ -671,7 +671,7 @@ def make_dmg(app: Path, dest: Path) -> None:
     staging = WORK / "mac-arm64" / "dmg"
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
-    shutil.move(str(app), str(staging / "XBass.app"))
+    shutil.move(str(app), str(staging / "XDrumer.app"))
     (staging / "Applications").symlink_to("/Applications")
     (staging / "使用说明.txt").write_text(README_MAC, encoding="utf-8")
     log(f"dmg {dest.name}")
@@ -680,7 +680,7 @@ def make_dmg(app: Path, dest: Path) -> None:
             "hdiutil",
             "create",
             "-volname",
-            "XBass",
+            "XDrumer",
             "-srcfolder",
             str(staging),
             "-ov",
@@ -706,7 +706,7 @@ def write_manifest(
     target: str, gpu: str, artifacts: list[Path], build_version: str, variant: str = "slim"
 ) -> None:
     manifest = {
-        "name": "XBass",
+        "name": "XDrumer",
         "version": build_version,
         "target": target,
         "variant": variant,
@@ -773,7 +773,7 @@ def smoke_mac(payload: Path, variant: str = "slim") -> None:
     shutil.rmtree(home, ignore_errors=True)
     home.mkdir(parents=True)
     env = os.environ.copy()
-    env["XBASS_HOME"] = str(home)
+    env["XDRUMER_HOME"] = str(home)
     if variant == "offline":
         env["HF_HOME"] = str(payload / "models" / "huggingface")
         env["HF_HUB_OFFLINE"] = "1"
@@ -822,7 +822,7 @@ def smoke_mac(payload: Path, variant: str = "slim") -> None:
             if not status.get("packaged"):
                 raise SystemExit("slim build did not report packaged mode")
             if status.get("ready"):
-                raise SystemExit("empty XBASS_HOME should need first-run setup")
+                raise SystemExit("empty XDRUMER_HOME should need first-run setup")
             code = (
                 "import fastapi, uvicorn, mido, psutil;"
                 "print('core-ok')"
@@ -837,8 +837,8 @@ def smoke_mac(payload: Path, variant: str = "slim") -> None:
                     "get_model('htdemucs'); print('ok')"
                 ),
                 "dettato": (
-                    "from dettato.pipeline import Dettato; "
-                    "Dettato.from_pretrained('cpu'); print('ok')"
+                    "from dettato.drums import DrumTranscriber; "
+                    "DrumTranscriber.from_pretrained('cpu'); print('ok')"
                 ),
                 "beat": (
                     "import sys; sys.path.insert(0, 'scripts'); "
@@ -860,8 +860,18 @@ def smoke_mac(payload: Path, variant: str = "slim") -> None:
 
             tex = home / "smoke.alphatex"
             tex.write_text(
-                '\\title "Smoke" \\artist "XBass" . \\tempo 120 \\ts 4 4 \\ks cmajor\n'
-                ":4 0.6 3.3 8.3 8.3\n",
+                '\\title "Smoke"\n'
+                '\\artist "XDrumer"\n'
+                "\\tempo 120\n"
+                "\\ts (4 4)\n"
+                '\\track "Drums"\n'
+                "\\instrument percussion\n"
+                "\\clef neutral\n"
+                "\\articulation defaults\n"
+                "\\voice\n"
+                ":4 KickHit SnareHit |\n"
+                "\\voice\n"
+                ":4 KickHit |\n",
                 encoding="utf-8",
             )
             gp = home / "smoke.gp"
@@ -928,7 +938,7 @@ def build(target: str, formats: list[str], build_version: str, variant: str = "s
             # Build the .app first so the zip contains the real bundle.
             app = make_app(payload, build_version)
             sign_app(app)
-            zip_path = OUT / f"XBass-{build_version}-mac-arm64{suffix}.zip"
+            zip_path = OUT / f"XDrumer-{build_version}-mac-arm64{suffix}.zip"
             log(f"zip {zip_path.name}")
             run(
                 [
@@ -944,21 +954,21 @@ def build(target: str, formats: list[str], build_version: str, variant: str = "s
             )
             artifacts.append(zip_path)
         if "dmg" in formats:
-            app = WORK / "mac-arm64" / "XBass.app"
+            app = WORK / "mac-arm64" / "XDrumer.app"
             if not app.exists():
                 app = make_app(payload, build_version)
                 sign_app(app)
-            dmg_path = OUT / f"XBass-{build_version}-mac-arm64{suffix}.dmg"
+            dmg_path = OUT / f"XDrumer-{build_version}-mac-arm64{suffix}.dmg"
             make_dmg(app, dmg_path)
             artifacts.append(dmg_path)
     else:
-        (payload / "XBass.cmd").write_text(WIN_LAUNCHER, encoding="utf-8")
-        (payload / "XBass-debug.cmd").write_text(WIN_DEBUG, encoding="utf-8")
-        (payload / "XBass-stop.cmd").write_text(WIN_STOP, encoding="utf-8")
+        (payload / "XDrumer.cmd").write_text(WIN_LAUNCHER, encoding="utf-8")
+        (payload / "XDrumer-debug.cmd").write_text(WIN_DEBUG, encoding="utf-8")
+        (payload / "XDrumer-stop.cmd").write_text(WIN_STOP, encoding="utf-8")
         (payload / "使用说明.txt").write_text(README_WIN, encoding="utf-8")
         verify_windows_payload(payload, variant)
         if "zip" in formats:
-            zip_path = OUT / f"XBass-{build_version}-win-x64{suffix}.zip"
+            zip_path = OUT / f"XDrumer-{build_version}-win-x64{suffix}.zip"
             zip_tree(payload, zip_path, delete_after=True)
             artifacts.append(zip_path)
         if "exe" in formats:
@@ -998,7 +1008,7 @@ def main() -> int:
     args = parser.parse_args()
     build_version = args.version or version()
     formats = [part.strip() for part in args.formats.split(",") if part.strip()]
-    log(f"XBass {build_version} -> {args.target} {args.variant} {formats}")
+    log(f"XDrumer {build_version} -> {args.target} {args.variant} {formats}")
     try:
         build(args.target, formats, build_version, args.variant)
     finally:

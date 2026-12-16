@@ -58,7 +58,7 @@ type SetupStatus = {
 const PHASES: Record<string, string> = {
   check: "检查系统与磁盘空间",
   python: "准备 Python 运行环境",
-  models: "下载分轨、转录、测速模型",
+  models: "下载分轨、鼓点识别、测速模型",
   tools: "安装 ffmpeg 与 Node",
   verify: "校验安装结果",
   ready: "准备完成",
@@ -197,7 +197,7 @@ export default function SetupGate() {
       <div className="setup-shell">
         <div className="setup-card setup-loading">
           <div className="setup-spinner" aria-hidden="true" />
-          <p>{error ? `无法连接 XBass 后端：${error}` : "正在检查运行组件…"}</p>
+          <p>{error ? `无法连接 XDrumer 后端：${error}` : "正在检查运行组件…"}</p>
           {error ? (
             <button onClick={() => void load()}>重试</button>
           ) : null}
@@ -240,9 +240,9 @@ export default function SetupGate() {
       <div className="setup-card">
         <header className="setup-head">
           <div className="setup-brand">
-            <span className="setup-logo">XB</span>
+            <span className="setup-logo">XD</span>
             <div>
-              <h1>欢迎使用 XBass</h1>
+              <h1>欢迎使用 XDrumer</h1>
               <p>首次启动需要准备本地运行组件，音频始终留在本机。</p>
             </div>
           </div>

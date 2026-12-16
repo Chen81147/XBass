@@ -2,8 +2,8 @@
 """Separate a mix into stems with Demucs.
 
 The FastAPI backend starts this script with the project's root `.venv` Python.
-Like ``dettato_worker.py`` it prints progress as JSON lines prefixed with
-``@@XBASS@@`` so the backend can update the job and the browser.
+It prints progress as JSON lines prefixed with ``@@XDRUMER@@`` so the backend
+can update the job and the browser.
 
 Why a worker instead of ``demucs`` CLI: the CLI wants torchaudio for decoding,
 which in turn wants TorchCodec (not installed). We decode with libsndfile,
@@ -13,10 +13,8 @@ watchdog.
 
 Output (inside ``--out``):
 
-    bass.wav     mono 16-bit, the stem that Dettato transcribes
-    drums.mp3    stereo 192 kbps, preview only
-    vocals.mp3
-    other.mp3
+    drums.wav    stereo 16-bit, the stem that Dettato transcribes
+    drums.mp3    stereo 192 kbps, preview
     separation.json   model, device, timings, file sizes, peak memory
 """
 
@@ -37,10 +35,9 @@ import numpy as np
 
 from device_utils import pick_device
 
-PREFIX = "@@XBASS@@"
+PREFIX = "@@XDRUMER@@"
 DEFAULT_MAX_RSS_MB = 8192.0
 MP3_BITRATE = 192
-PREVIEW_STEMS = ("drums", "vocals", "other")
 
 # Demucs fetches its checkpoints through huggingface_hub. The backend already
 # sets this default for every worker; do it here too so running the script by
@@ -306,12 +303,12 @@ def run_model(mix: np.ndarray, rate: int, model_name: str, device: str, overlap:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="XBass Demucs separation worker")
+    parser = argparse.ArgumentParser(description="XDrumer Demucs separation worker")
     parser.add_argument("input", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     # The old "precision" tier (htdemucs_ft) is gone. Map stale configs back to
     # htdemucs instead of failing argparse, matching the backend's behaviour.
-    env_model = (os.environ.get("XBASS_SEPARATOR_MODEL") or "htdemucs").strip()
+    env_model = (os.environ.get("XDRUMER_SEPARATOR_MODEL") or "htdemucs").strip()
     if env_model not in {"htdemucs"}:
         env_model = "htdemucs"
     parser.add_argument(
@@ -323,19 +320,19 @@ def main() -> int:
     parser.add_argument(
         "--overlap",
         type=float,
-        default=float(os.environ.get("XBASS_SEPARATOR_OVERLAP") or 0.25),
+        default=float(os.environ.get("XDRUMER_SEPARATOR_OVERLAP") or 0.25),
     )
     parser.add_argument(
         "--shifts",
         type=int,
-        default=int(os.environ.get("XBASS_SEPARATOR_SHIFTS") or 1),
+        default=int(os.environ.get("XDRUMER_SEPARATOR_SHIFTS") or 1),
     )
     parser.add_argument(
         "--max-rss-mb",
         type=float,
         default=float(
-            os.environ.get("XBASS_SEPARATE_MAX_MB")
-            or os.environ.get("XBASS_MAX_WORKER_MB")
+            os.environ.get("XDRUMER_SEPARATE_MAX_MB")
+            or os.environ.get("XDRUMER_MAX_WORKER_MB")
             or DEFAULT_MAX_RSS_MB
         ),
     )
@@ -377,25 +374,21 @@ def main() -> int:
     del mix
 
     progress.stage(0.92, "写出分轨文件", force=True)
+    if "drums" not in stems:
+        raise RuntimeError(f"Demucs 没有输出 drums 轨（模型 {args.model}）")
     files: dict[str, dict[str, Any]] = {}
-    for name in ("bass",) + PREVIEW_STEMS:
-        if name not in stems:
-            raise RuntimeError(f"Demucs 没有输出 {name} 轨（模型 {args.model}）")
-        wav = stems[name]
-        if name == "bass":
-            path = out_dir / "bass.wav"
-            save_wav(path, wav, out_rate, mono=True)
-        else:
-            path = out_dir / f"{name}.mp3"
-            save_mp3(path, wav, out_rate)
-        files[name] = {
-            "name": name,
-            "file": path.name,
-            "bytes": path.stat().st_size,
-            "channels": 1 if name == "bass" else int(min(2, wav.shape[0])),
-            "kbps": None if name == "bass" else MP3_BITRATE,
-        }
-        progress.stage(0.92 + 0.06 * len(files) / 4, f"写出 {path.name}", force=True)
+    wav = stems["drums"]
+    save_wav(out_dir / "drums.wav", wav, out_rate)
+    path = out_dir / "drums.mp3"
+    save_mp3(path, wav, out_rate)
+    files["drums"] = {
+        "name": "drums",
+        "file": path.name,
+        "bytes": path.stat().st_size,
+        "channels": int(min(2, wav.shape[0])),
+        "kbps": MP3_BITRATE,
+    }
+    progress.stage(0.98, f"写出 {path.name}", force=True)
     del stems
 
     elapsed = time.time() - started
@@ -410,7 +403,7 @@ def main() -> int:
         "elapsed": round(elapsed, 1),
         "peakMemoryMB": peak,
         "files": files,
-        "stems": ["bass", *PREVIEW_STEMS],
+        "stems": ["drums"],
     }
     (out_dir / "separation.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8"
