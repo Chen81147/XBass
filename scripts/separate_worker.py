@@ -15,6 +15,9 @@ Output (inside ``--out``):
 
     drums.wav    stereo 16-bit, the stem that Dettato transcribes
     drums.mp3    stereo 192 kbps, preview
+    bass.mp3     stereo 192 kbps, preview
+    vocals.mp3   stereo 192 kbps, preview
+    other.mp3    stereo 192 kbps, preview
     separation.json   model, device, timings, file sizes, peak memory
 """
 
@@ -38,6 +41,9 @@ from device_utils import pick_device
 PREFIX = "@@XDRUMER@@"
 DEFAULT_MAX_RSS_MB = 8192.0
 MP3_BITRATE = 192
+# Every separated stem is available for preview/listening; drums additionally
+# keeps a lossless WAV because Dettato transcribes from it.
+PREVIEW_STEMS = ("drums", "bass", "vocals", "other")
 
 # Demucs fetches its checkpoints through huggingface_hub. The backend already
 # sets this default for every worker; do it here too so running the script by
@@ -374,22 +380,31 @@ def main() -> int:
     del mix
 
     progress.stage(0.92, "写出分轨文件", force=True)
-    if "drums" not in stems:
-        raise RuntimeError(f"Demucs 没有输出 drums 轨（模型 {args.model}）")
+    missing = [name for name in PREVIEW_STEMS if name not in stems]
+    if missing:
+        raise RuntimeError(
+            f"Demucs 没有输出 {', '.join(missing)} 轨（模型 {args.model}）"
+        )
     files: dict[str, dict[str, Any]] = {}
-    wav = stems["drums"]
-    save_wav(out_dir / "drums.wav", wav, out_rate)
-    path = out_dir / "drums.mp3"
-    save_mp3(path, wav, out_rate)
-    files["drums"] = {
-        "name": "drums",
-        "file": path.name,
-        "bytes": path.stat().st_size,
-        "channels": int(min(2, wav.shape[0])),
-        "kbps": MP3_BITRATE,
-    }
-    progress.stage(0.98, f"写出 {path.name}", force=True)
-    del stems
+    drums_wav = stems["drums"]
+    save_wav(out_dir / "drums.wav", drums_wav, out_rate)
+    for index, name in enumerate(PREVIEW_STEMS):
+        wav = stems[name]
+        path = out_dir / f"{name}.mp3"
+        save_mp3(path, wav, out_rate)
+        files[name] = {
+            "name": name,
+            "file": path.name,
+            "bytes": path.stat().st_size,
+            "channels": int(min(2, wav.shape[0])),
+            "kbps": MP3_BITRATE,
+        }
+        progress.stage(
+            0.93 + 0.045 * (index + 1) / len(PREVIEW_STEMS),
+            f"写出 {path.name}",
+            force=True,
+        )
+    del stems, drums_wav
 
     elapsed = time.time() - started
     summary = {
@@ -403,7 +418,7 @@ def main() -> int:
         "elapsed": round(elapsed, 1),
         "peakMemoryMB": peak,
         "files": files,
-        "stems": ["drums"],
+        "stems": list(PREVIEW_STEMS),
     }
     (out_dir / "separation.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8"

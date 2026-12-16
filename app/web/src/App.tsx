@@ -70,6 +70,12 @@ type Job = {
     notes?: number | null;
     bars?: number | null;
     droppedUnsupported?: number | null;
+    droppedAuxiliary?: number | null;
+    drumKit?: {
+      recommended?: string;
+      label?: string;
+      reason?: string;
+    } | null;
     empty?: boolean | null;
     composition?: Array<{ pitch: number; label: string; hits: number }> | null;
   };
@@ -85,6 +91,89 @@ const STEM_BAR_KEY = "xdrumer:stemBarHidden";
 const STEM_SYNC_KEY = "xdrumer:stemSync";
 const STEM_MENU_WIDTH = 212;
 const PLAYBACK_VERSION = 3;
+const DRUM_KIT_KEY_PREFIX = "xdrumer:drumKit:";
+
+type DrumKitId = "standard" | "room" | "jazz" | "brush";
+type DrumKitPref = "auto" | DrumKitId;
+
+// The bundled SONiVOX SoundFont has four GM drum kits on bank 128. alphaTab
+// selects the percussion preset by the track's MIDI program (Channel 10).
+const DRUM_KITS: ReadonlyArray<{
+  id: DrumKitId;
+  label: string;
+  zh: string;
+}> = [
+  { id: "standard", label: "Standard", zh: "标准" },
+  { id: "room", label: "Room", zh: "房间" },
+  { id: "jazz", label: "Jazz", zh: "爵士" },
+  { id: "brush", label: "Brush", zh: "刷奏" },
+];
+
+const DRUM_KIT_PROGRAMS: Record<DrumKitId, number> = {
+  standard: 0,
+  room: 8,
+  jazz: 32,
+  brush: 40,
+};
+
+function asDrumKitId(value: unknown): DrumKitId | null {
+  return value === "standard" || value === "room" || value === "jazz" || value === "brush"
+    ? value
+    : null;
+}
+
+function loadDrumKitPref(jobId: string | null): DrumKitPref {
+  if (!jobId) return "auto";
+  try {
+    const raw = localStorage.getItem(`${DRUM_KIT_KEY_PREFIX}${jobId}`);
+    if (raw === "auto") return "auto";
+    return asDrumKitId(raw) ?? "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+function recommendedDrumKit(job: Job | null | undefined): DrumKitId {
+  return asDrumKitId(job?.result?.drumKit?.recommended) ?? "standard";
+}
+
+function resolveDrumKit(pref: DrumKitPref, job: Job | null | undefined): DrumKitId {
+  return pref === "auto" ? recommendedDrumKit(job) : pref;
+}
+
+function drumKitOption(id: DrumKitId) {
+  return DRUM_KITS.find((kit) => kit.id === id) ?? DRUM_KITS[0];
+}
+
+// alphaTex emits `\instrument percussion` on the first beat, which leaves an
+// explicit MIDI program automation (25) in the model. The MIDI generator writes
+// both `track.playbackInfo.program` and that automation at tick 0, and the
+// later automation wins. Apply the chosen kit to both places before loading the
+// generated MIDI.
+function applyDrumKitProgram(score: any, program: number): boolean {
+  let changed = false;
+  for (const track of score?.tracks ?? []) {
+    if (track.playbackInfo && track.playbackInfo.program !== program) {
+      track.playbackInfo.program = program;
+      changed = true;
+    }
+    for (const staff of track.staves ?? []) {
+      for (const bar of staff.bars ?? []) {
+        for (const voice of bar.voices ?? []) {
+          for (const beat of voice.beats ?? []) {
+            for (const automation of beat.automations ?? []) {
+              if (automation.type === 2 && automation.value !== program) {
+                automation.value = program;
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
 
 // How the stem preview relates to the score: no link at all, locate only when
 // the user scrubs the waveform, or also follow the audio while it plays.
@@ -674,6 +763,7 @@ export default function App() {
   const loadingScoreRef = useRef(false);
   const scoreRequestRef = useRef(0);
   const stemMixerRef = useRef<StemMixerHandle | null>(null);
+  const drumKitPrefRef = useRef<DrumKitPref>("auto");
 
   const [jobId, setJobId] = useState<string | null>(null);
   const [job, setJob] = useState<Job | null>(null);
@@ -737,6 +827,7 @@ export default function App() {
   const [railTab, setRailTab] = useState<"score" | "settings">("score");
   const [titleDraft, setTitleDraft] = useState("");
   const [artistDraft, setArtistDraft] = useState("");
+  const [drumKitPref, setDrumKitPref] = useState<DrumKitPref>("auto");
   const [theme, setTheme] = useState<"dark" | "light">(() =>
     document.documentElement.dataset.theme === "light" ? "light" : "dark",
   );
@@ -995,7 +1086,7 @@ export default function App() {
   }, [clearBarHighlight, stemSync]);
 
   // Stems live in the project directory, not in job.json: fetch them once the
-  // job is done. Only original + drums are returned by the backend.
+  // job is done. The backend exposes the original plus every separated stem.
   useEffect(() => {
     if (!jobId || job?.status !== "done") {
       setStems([]);
@@ -1074,7 +1165,10 @@ export default function App() {
       // The score is engraved as four bars per system, and alphaTab's default
       // Forte dynamic must not show up as an inferred marking.
       s.defaultSystemsLayout = 4;
+      const kitProgram =
+        DRUM_KIT_PROGRAMS[resolveDrumKit(drumKitPrefRef.current, currentJob)];
       for (const track of s.tracks ?? []) track.defaultSystemsLayout = 4;
+      applyDrumKitProgram(s, kitProgram);
       if (s.stylesheet) {
         s.stylesheet.barNumberDisplay = 0;
         s.stylesheet.hideDynamics = true;
@@ -1384,6 +1478,9 @@ export default function App() {
       setScoreLoadError(null);
       jobIdRef.current = id;
       setJobId(id);
+      const kitPref = loadDrumKitPref(id);
+      drumKitPrefRef.current = kitPref;
+      setDrumKitPref(kitPref);
       setError(null);
       setLogOpen(false);
       setLogText("");
@@ -1443,6 +1540,8 @@ export default function App() {
       setJobId(null);
       jobRef.current = null;
       jobIdRef.current = null;
+      drumKitPrefRef.current = "auto";
+      setDrumKitPref("auto");
       localStorage.removeItem(LAST_JOB_KEY);
       setScore(null);
       setPositionMs(0);
@@ -1521,6 +1620,9 @@ export default function App() {
         setPendingFile(null);
         setJobId(data.jobId);
         jobIdRef.current = data.jobId;
+        const kitPref = loadDrumKitPref(data.jobId);
+        drumKitPrefRef.current = kitPref;
+        setDrumKitPref(kitPref);
         localStorage.setItem(LAST_JOB_KEY, data.jobId);
         void refreshRecent();
         pollJob(data.jobId);
@@ -1662,6 +1764,30 @@ export default function App() {
       // Metadata is best-effort; the current score is already saved.
     }
   }, [artistDraft, refreshRecent, titleDraft]);
+
+  const changeDrumKit = useCallback((value: string) => {
+    const next: DrumKitPref = value === "auto" ? "auto" : (asDrumKitId(value) ?? "auto");
+    drumKitPrefRef.current = next;
+    setDrumKitPref(next);
+    const id = jobIdRef.current;
+    if (id) {
+      try {
+        localStorage.setItem(`${DRUM_KIT_KEY_PREFIX}${id}`, next);
+      } catch {
+        // Storage is best-effort.
+      }
+    }
+    const api = apiRef.current;
+    if (!api?.score || !loadedScoreRef.current) return;
+    const program = DRUM_KIT_PROGRAMS[resolveDrumKit(next, jobRef.current)];
+    if (!applyDrumKitProgram(api.score, program)) return;
+    api.pause();
+    try {
+      api.loadMidiForScore();
+    } catch {
+      // The player may not be ready yet; the next play uses the updated score.
+    }
+  }, []);
 
   const clearCurrentJob = useCallback(
     (id: string) => {
@@ -2589,6 +2715,32 @@ export default function App() {
                           跟随
                         </button>
                       </div>
+                    </div>
+                  </div>
+                  <div className="settings-pair">
+                    <div className="setting-field is-wide">
+                      <span title="试听播放使用的鼓组音色">鼓组音色</span>
+                      <select
+                        value={drumKitPref}
+                        disabled={!score}
+                        aria-label="鼓组音色"
+                        title="自动按鼓点节奏与力度匹配；手动选择仅影响试听音色"
+                        onChange={(event) => changeDrumKit(event.target.value)}
+                      >
+                        <option value="auto">
+                          自动 · 推荐 {drumKitOption(recommendedDrumKit(job)).label}
+                        </option>
+                        {DRUM_KITS.map((kit) => (
+                          <option key={kit.id} value={kit.id}>
+                            {kit.label} · {kit.zh}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="muted settings-hint kit-hint">
+                        {drumKitPref === "auto"
+                          ? job?.result?.drumKit?.reason || "按鼓点节奏与力度自动匹配鼓组"
+                          : `当前 ${drumKitOption(resolveDrumKit(drumKitPref, job)).label} · 手动切换试听音色`}
+                      </p>
                     </div>
                   </div>
                 </div>

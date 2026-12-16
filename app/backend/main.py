@@ -1163,13 +1163,16 @@ def _run_stream(
 # --------------------------------------------------------------------------- stems
 
 
-# Only the original mix and the isolated drum stem are offered for preview in
-# XDrumer; Demucs still separates the other stems internally for transcription.
+# Every Demucs stem is exposed for preview and per-track mixing, alongside the
+# uploaded original mix for A/B listening.
 STEM_LABELS: dict[str, str] = {
     "original": "原曲",
     "drums": "鼓轨",
+    "bass": "贝斯",
+    "vocals": "人声",
+    "other": "其他",
 }
-STEM_ORDER = ("original", "drums")
+STEM_ORDER = ("original", "drums", "bass", "vocals", "other")
 AUDIO_MEDIA_TYPES = {
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
@@ -1605,7 +1608,15 @@ def run_job(
                 + json.dumps(
                     {
                         k: stats.get(k)
-                        for k in ("notes", "bars", "bpm", "droppedUnsupported", "empty")
+                        for k in (
+                            "notes",
+                            "bars",
+                            "bpm",
+                            "droppedUnsupported",
+                            "droppedAuxiliary",
+                            "drumKit",
+                            "empty",
+                        )
                     },
                     ensure_ascii=False,
                 )
@@ -1630,6 +1641,8 @@ def run_job(
                 progress=98,
                 detail="写入 .gp 文件",
             )
+            drum_kit = stats.get("drumKit") if isinstance(stats.get("drumKit"), dict) else {}
+            recommended_kit = str(drum_kit.get("recommended") or "standard")
             _run_stream(
                 job_id,
                 [
@@ -1637,6 +1650,8 @@ def run_job(
                     str(ROOT / "app" / "web" / "scripts" / "alphatex-to-gp7.mjs"),
                     str(tex),
                     str(gp),
+                    "--kit",
+                    recommended_kit,
                 ],
                 cwd=ROOT / "app" / "web",
                 jlog=jlog,
@@ -1673,6 +1688,8 @@ def run_job(
                     "notes": stats.get("notes"),
                     "bars": stats.get("bars"),
                     "droppedUnsupported": stats.get("droppedUnsupported"),
+                    "droppedAuxiliary": stats.get("droppedAuxiliary"),
+                    "drumKit": stats.get("drumKit"),
                     "empty": stats.get("empty"),
                     "model": stats.get("model"),
                     "composition": stats.get("composition"),

@@ -26,8 +26,10 @@ from pathlib import Path
 import mido
 
 # GM drum key -> alphaTab built-in articulation name (``\articulation defaults``).
-# Keys 27-34 are percussion effects alphaTab's default kit does not define;
-# they are counted as unsupported and left out of the score.
+# Only the core acoustic drum kit is engraved. Auxiliary/latin percussion
+# (tambourine, cabasa, maracas, shakers, cowbell, timbales, ...) is discarded
+# from the score: Dettato tends to predict those classes for hi-hat/cymbal
+# bleed, and alphaTab scatters them across the staff with huge ledger lines.
 DRUM_ARTICULATIONS: dict[int, str] = {
     35: "KickHit",
     36: "KickHit2",
@@ -48,40 +50,9 @@ DRUM_ARTICULATIONS: dict[int, str] = {
     51: "Ridemiddle",
     52: "Chinahit",
     53: "Ridebell",
-    54: "Tambourinehit",
     55: "Splashhit",
-    56: "Cowbellmediumhit",
     57: "Crashmediumhit",
-    58: "Vibraslaphit",
     59: "Rideedge",
-    60: "HandHit",
-    61: "HandSlap",
-    62: "Congahighmute",
-    63: "Congahighhit",
-    64: "Congalowhit",
-    65: "Timbalehighhit",
-    66: "Timbalelowhit",
-    67: "Agogohighhit",
-    68: "Agogotowhit",
-    69: "Cabasahit",
-    70: "LeftMaracahit",
-    71: "Whistlehighhit",
-    72: "Whistlelowhit",
-    73: "Guirohit",
-    74: "Guiroscrapreturn",
-    75: "Claveshit",
-    76: "Woodblockhighhit",
-    77: "Woodblocklowhit",
-    78: "Cuicamute",
-    79: "Cuicaopen",
-    80: "Trianglehit",
-    81: "Trianglehit",
-    82: "Shakerhit",
-    83: "JingleBellhit",
-    84: "BellTreehit",
-    85: "Castanetshit",
-    86: "Surdohit",
-    87: "Surdomute",
 }
 
 DRUM_NAMES_ZH: dict[int, str] = {
@@ -110,6 +81,52 @@ DRUM_NAMES_ZH: dict[int, str] = {
     57: "强音镲",
     58: "响环",
     59: "叮叮镲镲边",
+    60: "高音邦戈",
+    61: "低音邦戈",
+    62: "高音康加（闷）",
+    63: "高音康加",
+    64: "低音康加",
+    65: "高音天巴",
+    66: "低音天巴",
+    67: "高音阿狗狗",
+    68: "低音阿狗狗",
+    69: "Cabasa",
+    70: "Maraca",
+    71: "高音哨",
+    72: "低音哨",
+    73: "Guiro",
+    74: "Guiro 刮奏",
+    75: "Claves",
+    76: "高音木鱼",
+    77: "低音木鱼",
+    78: "Cuica（闷）",
+    79: "Cuica（开）",
+    80: "三角铁",
+    81: "三角铁（开）",
+    82: "Shaker",
+    83: "Jingle Bell",
+    84: "Bell Tree",
+    85: "响板",
+    86: "Surdo（闷）",
+    87: "Surdo（开）",
+}
+
+# Drum families used to pick a playback kit automatically from the recognized
+# performance (the score itself is identical for all kits).
+KIT_ROLES: dict[str, frozenset[int]] = {
+    "kick": frozenset({35, 36}),
+    "snare": frozenset({37, 38, 39, 40}),
+    "hat": frozenset({42, 44, 46}),
+    "ride": frozenset({51, 52, 53, 59}),
+    "crash": frozenset({49, 55, 57}),
+    "tom": frozenset({41, 43, 45, 47, 48, 50}),
+}
+
+DRUM_KIT_LABELS: dict[str, str] = {
+    "standard": "Standard",
+    "room": "Room",
+    "jazz": "Jazz",
+    "brush": "Brush",
 }
 
 # Feet are notated in the lower voice with stems down; everything else belongs
@@ -281,10 +298,16 @@ def build_grid(
     grid = BeatGrid(tempo, hits, bpm)
     raw: list[tuple[int, DrumHit, str]] = []
     dropped = 0
+    dropped_auxiliary = 0
+    dropped_by_pitch: dict[int, int] = {}
     for hit in hits:
         name = DRUM_ARTICULATIONS.get(hit.pitch)
         if not name:
-            dropped += 1
+            if 27 <= hit.pitch <= 87:
+                dropped_auxiliary += 1
+            else:
+                dropped += 1
+            dropped_by_pitch[hit.pitch] = dropped_by_pitch.get(hit.pitch, 0) + 1
             continue
         slot = int(round(grid.position(hit.start) * 4))
         raw.append((slot, hit, name))
@@ -309,8 +332,79 @@ def build_grid(
     return {
         "grouped": grouped,
         "dropped": dropped,
+        "dropped_auxiliary": dropped_auxiliary,
+        "dropped_by_pitch": dropped_by_pitch,
         "collisions": collisions,
         "grid": grid,
+    }
+
+
+# --------------------------------------------------------------------------- drum kits
+
+
+def recommend_drum_kit(
+    grouped: dict[int, dict[str, DrumHit]], total_bars: int, bpm: float
+) -> dict[str, object]:
+    """Pick a fitting GM playback kit from the recognized drum performance.
+
+    The heuristic looks at tempo, note density, average velocity and which
+    families of the kit carry the groove. It only chooses the playback timbre:
+    the engraved drum positions and rhythms never depend on this choice.
+    """
+    hits = [hit for bucket in grouped.values() for hit in bucket.values()]
+    total = len(hits)
+    bars = max(1, total_bars)
+    if total == 0:
+        return {
+            "recommended": "standard",
+            "label": DRUM_KIT_LABELS["standard"],
+            "reason": "没有套鼓鼓点，使用标准鼓组",
+            "metrics": {"hits": 0, "perBar": 0.0, "avgVelocity": 0.0},
+        }
+
+    avg_velocity = sum(hit.velocity for hit in hits) / total
+    density = total / bars
+    counts = {role: 0 for role in KIT_ROLES}
+    for hit in hits:
+        for role, pitches in KIT_ROLES.items():
+            if hit.pitch in pitches:
+                counts[role] += 1
+                break
+    ratios = {role: count / total for role, count in counts.items()}
+
+    kit = "standard"
+    reason = "节奏型和力度适中，适合标准鼓组"
+    if avg_velocity <= 68.0 and density <= 8.0:
+        kit = "brush"
+        reason = "力度轻柔、鼓点较稀疏，适合 Brush 刷奏鼓组"
+    elif ratios["ride"] >= 0.22 and ratios["kick"] <= 0.18:
+        kit = "jazz"
+        reason = "叮叮镲占比高、底鼓克制，适合 Jazz 爵士鼓组"
+    elif (
+        avg_velocity >= 84.0
+        and density >= 10.0
+        and (ratios["kick"] + ratios["snare"]) >= 0.40
+    ):
+        kit = "room"
+        reason = "鼓点密集、军鼓与底鼓突出，适合 Room 房间鼓组"
+
+    metrics = {
+        "hits": total,
+        "perBar": round(density, 2),
+        "bpm": round(float(bpm), 2),
+        "avgVelocity": round(avg_velocity, 1),
+        "kickRatio": round(ratios["kick"], 3),
+        "snareRatio": round(ratios["snare"], 3),
+        "hatRatio": round(ratios["hat"], 3),
+        "rideRatio": round(ratios["ride"], 3),
+        "crashRatio": round(ratios["crash"], 3),
+        "tomRatio": round(ratios["tom"], 3),
+    }
+    return {
+        "recommended": kit,
+        "label": DRUM_KIT_LABELS[kit],
+        "reason": reason,
+        "metrics": metrics,
     }
 
 
@@ -465,6 +559,8 @@ def main() -> None:
     grouped: dict[int, dict[str, DrumHit]] = built["grouped"]  # type: ignore[assignment]
     grid: BeatGrid = built["grid"]  # type: ignore[assignment]
     dropped: int = built["dropped"]  # type: ignore[assignment]
+    dropped_auxiliary: int = built["dropped_auxiliary"]  # type: ignore[assignment]
+    dropped_by_pitch: dict[int, int] = built["dropped_by_pitch"]  # type: ignore[assignment]
     collisions: int = built["collisions"]  # type: ignore[assignment]
 
     emitted = sum(len(bucket) for bucket in grouped.values())
@@ -486,14 +582,27 @@ def main() -> None:
             else:
                 hands_hits += 1
 
+    drum_kit = recommend_drum_kit(grouped, total_bars, bpm)
     stats = {
         "notes": emitted,
         "bars": total_bars,
         "bpm": round(bpm, 2),
         "sourceHits": len(hits),
         "droppedUnsupported": dropped,
+        "droppedAuxiliary": dropped_auxiliary,
+        "droppedPitches": [
+            {
+                "pitch": pitch,
+                "label": DRUM_NAMES_ZH.get(pitch, f"GM {pitch}"),
+                "hits": count,
+            }
+            for pitch, count in sorted(
+                dropped_by_pitch.items(), key=lambda item: (-item[1], item[0])
+            )
+        ],
         "mergedCollisions": collisions,
         "empty": emitted == 0,
+        "drumKit": drum_kit,
         "handsHits": hands_hits,
         "feetHits": feet_hits,
         "voices": 2,
@@ -523,7 +632,8 @@ def main() -> None:
         args.output.write_text(tex, encoding="utf-8")
         print(
             f"wrote {args.output} ({emitted} hits, {total_bars} bars, {bpm:.1f} BPM, "
-            f"dropped unsupported={dropped})"
+            f"dropped unsupported={dropped}, auxiliary={dropped_auxiliary}, "
+            f"kit={drum_kit['recommended']})"
         )
     else:
         print(tex)

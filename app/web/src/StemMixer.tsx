@@ -116,6 +116,9 @@ function formatTime(value: number): string {
 export const STEM_COLORS: Record<string, string> = {
   original: "#94a3b8",
   drums: "#f59e0b",
+  bass: "#3b82f6",
+  vocals: "#ec4899",
+  other: "#22c55e",
 };
 
 function computePeaks(buffer: AudioBuffer, buckets: number): Float32Array {

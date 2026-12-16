@@ -17,7 +17,11 @@ Beat This! 在原曲上检测 BPM，把鼓点量化并排成出版级双声部�
   按拍连梁；空小节为全小节休止；每行 4 小节、小节号、标题/作者/速度齐全。
   不根据模型置信度自动添加重音、力度或装饰音
 - **分轨失败明确报错**：鼓谱只依赖鼓轨，所以分轨失败时任务直接失败并提示原因，不回退整首混音
-- **分轨试听**：只展示「原曲」和「鼓轨」两条试听轨，可调音量/静音、与谱面联动
+- **分轨试听**：展示原曲与分离出的鼓轨/贝斯/人声/其他 5 条轨道，可调音量/静音/隐藏、切换波形轨并与谱面联动
+- **标准套鼓谱面**：只记标准套鼓（底鼓/军鼓/踩镲/通鼓/镲片）；Dettato 误检的铃鼓、
+  Cabasa、Maraca、Shaker 等辅助打击乐直接丢弃并写入统计，不挤入谱面
+- **4 套鼓组音色**：内置 Standard / Room / Jazz / Brush，按鼓点密度、力度和鼓件占比自动推荐，
+  也可在设置里手动切换试听音色
 - **只读浏览器体验**：alphaTab 渲染与播放、循环、0.5–2x 变速、节拍器、预备拍；
   可修改歌曲名/作者并随 GP 保存，鼓谱本身保持只读
 - **导出**：GP7 和 A4 分页 PDF；修改后的 GP 回存为 `drums.edited.gp`
@@ -28,20 +32,21 @@ Beat This! 在原曲上检测 BPM，把鼓点量化并排成出版级双声部�
 
 ```text
 音频
-  → Demucs 分轨（仅保留鼓轨用于转录，默认 htdemucs）
-  → drums.wav（+ 192 kbps drums.mp3 与原曲硬链接供试听）
+  → Demucs 分轨（htdemucs，保留全部 4 条分轨供试听）
+  → drums.wav（供 Dettato）+ drums/bass/vocals/other 192 kbps 预览 + 原曲硬链接
   → Dettato 鼓模型（长音频自动分段 + 边界去重）
   → drums.mid
   → Beat This!（在原始音频上检测 BPM / beats / downbeats）
   → scripts/drum_midi_to_alphatex.py（16 分量化 + 拍点对齐 + 双声部出版级鼓谱）
-  → drums.alphatex
-  → app/web/scripts/alphatex-to-gp7.mjs → drums.gp（GP7）
+  → drums.alphatex + drums.stats.json（含推荐鼓组）
+  → app/web/scripts/alphatex-to-gp7.mjs → drums.gp（GP7，写入推荐鼓组）
   → alphaTab 浏览器只读渲染 / 播放 / GP 或 PDF 导出
 ```
 
 分轨（`scripts/separate_worker.py`）：
 
-- 只做一次 Demucs 推理，产出 `stems/drums.wav`（立体声 16-bit）和 `stems/drums.mp3` 试听预览
+- 只做一次 Demucs 推理，产出 `stems/drums.wav`（立体声 16-bit，供转录）以及
+  `drums.mp3`、`bass.mp3`、`vocals.mp3`、`other.mp3`（192 kbps 试听预览）
 - 固定 `htdemucs`，MPS 报错时自动回退 CPU
 - 分轨失败不会回退整首混音，任务以 `error` 结束并给出明确提示
 
@@ -53,7 +58,12 @@ Beat This! 在原曲上检测 BPM，把鼓点量化并排成出版级双声部�
 记谱（`scripts/drum_midi_to_alphatex.py`）：
 
 - 按 Beat This! 的 beats/downbeats 把鼓点量化到 4/4 的 16 分槽
-- GM 35/36（底鼓）与 44（踩镲踏板）归下声部；其余鼓件归上声部
+- 只保留标准套鼓音高（35–53、55、57、59）；GM 35/36（底鼓）与 44（踩镲踏板）归下声部，
+  其余套鼓归上声部；54/56/58 与 60–87 等辅助打击乐丢弃并计入 `droppedAuxiliary`，
+  原始 MIDI 与 `drums.stats.json` 的丢弃分布保持可查
+- 根据鼓点密度、平均力度、底鼓/军鼓/叮叮镲占比推荐 `standard` / `room` / `jazz` / `brush`，
+  写入 `drumKit`；其中叮叮镲占比高且底鼓克制偏 Jazz，力度轻柔且稀疏偏 Brush，
+  密集且底鼓/军鼓突出偏 Room，其余 Standard
 - alphaTab / GP7 使用内置默认鼓件 articulation 表，和弦、附点、休止、连梁由 alphaTex
   声部语法生成；默认隐藏力度记号，不推断额外演奏法
 
@@ -205,7 +215,7 @@ curl http://127.0.0.1:8000/api/jobs/your-song.wav
 | `GET` | `/api/projects/{id}/midi` | 鼓 MIDI |
 | `GET` | `/api/projects/{id}/stats` | 鼓谱统计（鼓点/小节/鼓件分布/丢弃数等） |
 | `PUT` | `/api/projects/{id}/meta` | 保存歌曲名 / 作者 |
-| `GET` | `/api/projects/{id}/stems` | 可试听音轨（仅 `original` / `drums`） |
+| `GET` | `/api/projects/{id}/stems` | 可试听音轨（`original` / `drums` / `bass` / `vocals` / `other`） |
 | `GET` | `/api/projects/{id}/stems/{name}` | 试听音频（支持 Range） |
 | `POST` | `/api/projects/{id}/reveal` | 在系统文件管理器中打开分轨目录 |
 | `GET` | `/api/projects/{id}` | 项目文件列表 |
@@ -252,7 +262,7 @@ xbass/                        仓库目录名可能仍保留旧名
 │   └── web/                  Vite + React + alphaTab
 │       ├── src/App.tsx       只读鼓谱界面与 __xdrumerApi 测试钩子
 │       ├── src/Setup.tsx     首次启动组件安装向导
-│       ├── src/StemMixer.tsx 原曲/鼓轨试听
+│       ├── src/StemMixer.tsx 原曲 + 4 条分轨试听/混音
 │       ├── src/styles.css
 │       └── public/           favicon + alphaTab 生成资源（font/soundfont 不提交）
 ├── scripts/
@@ -281,10 +291,11 @@ xbass/                        仓库目录名可能仍保留旧名
 任务目录：`data/output/projects/<jobId>/`
 
 - `job.json` / `job.log`
-- `stems/drums.wav`、`stems/drums.mp3`、`stems/original.<ext>`、`stems/separation.json`
+- `stems/drums.wav`（转录用）、`stems/drums.mp3`、`stems/bass.mp3`、`stems/vocals.mp3`、
+  `stems/other.mp3`、`stems/original.<ext>`、`stems/separation.json`
 - `tempo.json`
 - `drums.mid`
-- `drums.stats.json`
+- `drums.stats.json`（含 `composition`、`droppedAuxiliary`、`droppedPitches`、`drumKit`）
 - `drums.alphatex`
 - `drums.gp`
 - `drums.edited.gp`（浏览器修改歌名/作者后回存）
@@ -324,6 +335,7 @@ cd app/web && node scripts/e2e.mjs
 5. 分轨固定本地 `htdemucs`；分轨失败直接报错，没有整首混音回退
 6. 长音频分段识别可能带来轻微边界差异；分段太短或歌太安静时可能产生空谱或少量误检
 7. 没有手动力度/重音/装饰音编辑，也不会根据模型置信度自动添加这些记号
+8. 只记标准套鼓；辅助/拉丁打击乐（铃鼓、Cabasa、Maraca、Shaker 等）默认丢弃，不折叠到其他鼓件
 
 ## 许可与致谢
 

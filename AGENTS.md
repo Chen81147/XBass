@@ -80,7 +80,7 @@ cp .env.example .env
 .venv/bin/python scripts/launch_app.py
 .venv/bin/python scripts/launch_app.py --stop
 
-# 只跑分轨（产出 drums.wav + drums.mp3 + separation.json）
+# 只跑分轨（产出 drums.wav + drums/bass/vocals/other.mp3 + separation.json）
 .venv/bin/python scripts/separate_worker.py audio.mp3 --out data/output/stems --model htdemucs
 
 # 只跑鼓点识别（产出 drums.mid + drums.json）
@@ -94,9 +94,9 @@ cp .env.example .env
   --title "Song" --artist "Artist" --bpm 120 --tempo-json tempo.json \
   --stats-json drums.stats.json
 
-# alphaTex -> GP7（从 app/web 运行，路径相对 app/web）
+# alphaTex -> GP7（从 app/web 运行，路径相对 app/web；--kit 可省略，默认 standard）
 cd app/web
-npm run gp7 -- ../../data/output/drums.alphatex ../../data/output/drums.gp
+npm run gp7 -- ../../data/output/drums.alphatex ../../data/output/drums.gp --kit room
 ```
 
 发布包（产物在 `dist-release/`，细节见 `docs/PACKAGING.md`）：
@@ -167,25 +167,26 @@ node scripts/e2e.mjs
 ```text
 上传
   → separate_worker.py（根 .venv，Demucs 分轨，默认 htdemucs）
-  → stems/drums.wav + stems/drums.mp3 + stems/original.<ext> + separation.json
+  → stems/drums.wav + drums/bass/vocals/other.mp3 + stems/original.<ext> + separation.json
   → drum_worker.py（根 .venv，Dettato 鼓模型，长音频分段 + 去重 + 内存看门狗）
   → drums.mid
   → detect_tempo.py（Beat This! 在原曲上检测 BPM / beats / downbeats）
   → tempo.json
   → drum_midi_to_alphatex.py（16 分量化 + 拍点对齐 + 双声部出版级鼓谱）
   → drums.alphatex + drums.stats.json
-  → node app/web/scripts/alphatex-to-gp7.mjs
+  → node app/web/scripts/alphatex-to-gp7.mjs --kit <recommended>
   → drums.gp
 ```
 
 任务目录：`data/output/projects/<jobId>/`
 
 - `job.json` / `job.log`
-- `stems/drums.wav`（立体声 16-bit）、`stems/drums.mp3`、`stems/original.<ext>`、
-  `stems/separation.json`
+- `stems/drums.wav`（立体声 16-bit，转录用）、`stems/drums.mp3`、`stems/bass.mp3`、
+  `stems/vocals.mp3`、`stems/other.mp3`、`stems/original.<ext>`、`stems/separation.json`
 - `tempo.json`（若测速失败可能没有）
 - `drums.mid`
-- `drums.stats.json`（鼓点/小节/鼓件分布/丢弃统计/`composition`/`empty`）
+- `drums.stats.json`（鼓点/小节/鼓件分布/丢弃统计/`composition`/`droppedAuxiliary`/
+  `droppedPitches`/`drumKit`/`empty`）
 - `drums.alphatex`
 - `drums.gp`
 - `drums.edited.gp`（浏览器修改歌名/作者后回存）
@@ -204,7 +205,9 @@ node scripts/e2e.mjs
 - `scripts/drum_midi_to_alphatex.py` 负责出版级双声部鼓谱：
   - 中性谱号、4/4、16 分网格（`--tempo-json` 的 beats/downbeats 用于插值和对齐小节线，
     没有则用 `--bpm` 或 120）。
-  - 上声部（hands）：踩镲/镲片/军鼓/通鼓/打击乐，符干朝上。
+  - 只保留标准套鼓 GM 音高（35–53、55、57、59）；54/56/58 与 60–87 等辅助/拉丁打击乐
+    直接丢弃并计入 `droppedAuxiliary`/`droppedPitches`（原始 `drums.mid` 不动）。
+  - 上声部（hands）：踩镲/镲片/军鼓/通鼓，符干朝上。
   - 下声部（feet）：只含 GM 35/36（底鼓）和 44（踩镲踏板），符干朝下。
   - 同拍多鼓件写和弦 `(A B)`；每个声部独立时值和休止；每小节按 4 个 16 分槽一拍构建，
     不使用 alphaTex 的 `:8.` / `r.` 附点写法，必须用 `{d}` / `{dd}`，全小节休止用 `:1 r`。
@@ -262,12 +265,22 @@ node scripts/e2e.mjs
   - `DELETE /api/trash`：清空垃圾桶，物理删除所有逻辑删除任务。
   - `DELETE /api/projects/{id}`：物理删除单个项目，UI 不再直接使用。
 - 运行中/排队中的任务不能删除。
-- 分轨试听接口：`GET /api/projects/{id}/stems` 返回可用轨道（只允许 `original` / `drums`），
+- 分轨试听接口：`GET /api/projects/{id}/stems` 返回可用轨道
+  （只允许 `original` / `drums` / `bass` / `vocals` / `other`），
   `GET /api/projects/{id}/stems/{name}` 走白名单 + `FileResponse` Range，浏览器可拖动进度。
   没有 `stems/` 目录的项目返回空列表，前端隐藏试听条。
   `POST /api/projects/{id}/reveal` 在系统文件管理器中打开分轨目录 `stems/`（macOS `open`）。
 - `stems/original.<ext>` 是指向 `data/input/` 上传文件的硬链接（失败才复制），不额外占空间。
 - 分轨试听和谱面播放共用扬声器：播放按钮 / 试听条会互相暂停。
+- 分轨混音默认静音 `original`、其余 4 条分离轨 100%；默认选中 `drums` 波形。
+- 鼓组音色：`sonivox.sf2` bank 128 有 4 套鼓组（Standard 0 / Room 8 / Jazz 32 / Brush 40），
+  由 `drum_midi_to_alphatex.py` 的 `recommend_drum_kit` 写入 `stats.drumKit.recommended`；
+  前端设置下拉按 `drumKitPref`（`xdrumer:drumKit:<jobId>`，值 `auto|standard|room|jazz|brush`）
+  切换试听音色。alphaTex 的 `\instrument percussion` 会在第一拍生成 program 25 的
+  instrument automation，alphaTab 解析时也会把打击乐 track program 重置为 0；切鼓组必须
+  同时改 `track.playbackInfo.program` 和所有 type=2 的 `beat.automations` 的 value，
+  再调用 `api.loadMidiForScore()`（见 `applyDrumKitProgram`），否则 MIDI 里仍被 25 覆盖。
+  `alphatex-to-gp7.mjs --kit` 同样同时写两者，GPIF 的 `<MIDI><Program>` 才带推荐鼓组。
 - 流程栏固定 5 个节点：分轨 → 鼓点识别 → 检测 BPM → 鼓谱记谱 → 生成 GP 文件。
 - 前端只读鼓谱：`staveProfile` 固定 `Score`（值 2），不能提供弦/品/移调编辑。
   谱面静止时 `.at-cursor-bar` / `.at-cursor-beat` 必须隐藏：`.alphaTab:not(.has-played)` 的 CSS
@@ -281,6 +294,7 @@ node scripts/e2e.mjs
   （节拍器/预备拍/循环/速度）、`xdrumer:mix:<jobId>`（分轨试听每轨音量/静音与当前波形轨）、
   `xdrumer:stemHidden`（隐藏的试听轨道名）、`xdrumer:stemBarHidden`（整条试听栏是否隐藏）、
   `xdrumer:stemSync`（试听联动 `off` / `scrub` / `follow`，默认 `follow`）、
+  `xdrumer:drumKit:<jobId>`（鼓组 `auto|standard|room|jazz|brush`，默认 `auto`）、
   `xdrumer:sidebarCollapsed`、`xdrumer:railCollapsed`。
 - 播放速度是顶部播放栏的 7 档下拉（0.5/0.75/1/1.25/1.5/1.75/2），存在 `xdrumer:playback`；
   读取旧值时先夹到 0.5–2 再吸附到最近档位。

@@ -2023,6 +2023,16 @@ button.danger:hover:not(:disabled) {
   line-height: 1.2;
 }
 
+.setting-field.is-wide {
+  grid-column: 1 / -1;
+}
+
+.setting-field .kit-hint {
+  margin-top: 1px;
+  color: var(--muted-2);
+  font-size: 9px;
+}
+
 .setting-field select {
   appearance: none;
   width: 100%;
