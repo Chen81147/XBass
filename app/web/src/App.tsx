@@ -17,10 +17,38 @@ type StageInfo = {
   fraction?: number;
 };
 
+type DrumTaskStatus = "idle" | "queued" | "running" | "done" | "error" | "cancelled";
+
+type DrumTask = {
+  status: DrumTaskStatus;
+  progress?: number;
+  detail?: string;
+  error?: string | null;
+  available?: boolean;
+  cancelRequested?: boolean;
+  elapsed?: number;
+  stats?: {
+    notes?: number;
+    bars?: number;
+    bpm?: number;
+    droppedUnsupported?: number;
+    empty?: boolean;
+    model?: string;
+    elapsed?: number;
+    composition?: Array<{ pitch: number; label: string; hits: number }>;
+  } | null;
+  gpUrl?: string;
+  alphatexUrl?: string;
+  midiUrl?: string;
+};
+
 type Job = {
   id?: string;
   status: JobStatus;
   title?: string;
+  artist?: string;
+  metaEditedAt?: number;
+  drum?: DrumTask | null;
   message?: string;
   stage?: string;
   stageLabel?: string;
@@ -79,6 +107,7 @@ type StemInfo = {
 };
 
 const LAST_JOB_KEY = "xbass:lastJobId";
+const SCORE_KEY_PREFIX = "xbass:score:";
 const THEME_KEY = "xbass:theme";
 const KEY_PREFIX = "xbass:key:";
 const STAVE_KEY = "xbass:staveProfile";
@@ -204,6 +233,42 @@ const NOTE_HIGHLIGHT_ELEMENTS = [
   alphaTab.model.NoteSubElement.GuitarTabFretNumber,
   alphaTab.model.NoteSubElement.GuitarTabEffects,
 ];
+
+type NoteHighlight = {
+  note: any;
+  hadStyle: boolean;
+  colors: Map<number, any>;
+};
+
+function clearNoteHighlight(highlight: NoteHighlight | null) {
+  if (!highlight) return;
+  const style = highlight.note?.style;
+  if (style?.colors) {
+    for (const [element, color] of highlight.colors) {
+      if (color == null) style.colors.delete(element);
+      else style.colors.set(element, color);
+    }
+    if (!highlight.hadStyle && style.colors.size === 0) {
+      highlight.note.style = undefined;
+    }
+  }
+}
+
+function applyNoteHighlight(note: any): NoteHighlight {
+  // NoteStyle is optional in alphaTab; create it when the imported score
+  // has none so the selected note can be highlighted without throwing.
+  const hadStyle = Boolean(note.style);
+  if (!note.style) note.style = new alphaTab.model.NoteStyle();
+  const colors = new Map<number, any>();
+  for (const element of NOTE_HIGHLIGHT_ELEMENTS) {
+    colors.set(
+      element,
+      note.style.colors.has(element) ? note.style.colors.get(element) : null,
+    );
+    note.style.colors.set(element, NOTE_HIGHLIGHT_COLOR);
+  }
+  return { note, hadStyle, colors };
+}
 
 function playCountInClick(
   context: AudioContext,
@@ -351,6 +416,70 @@ function keyStorage(jobId: string): string {
   return `${KEY_PREFIX}${jobId}`;
 }
 
+type ScoreId = "bass" | "drums";
+
+type SelectedLocator = {
+  track: number;
+  staff: number;
+  bar: number;
+  voice: number;
+  beat: number;
+  note: number;
+};
+
+type ScoreSession = {
+  positionMs: number;
+  scrollTop: number;
+  looping: boolean;
+  selected: SelectedLocator | null;
+};
+
+function locateNote(score: any, note: any): SelectedLocator | null {
+  if (!score || !note) return null;
+  const tracks: any[] = score.tracks ?? [];
+  for (let track = 0; track < tracks.length; track += 1) {
+    const staves: any[] = tracks[track]?.staves ?? [];
+    for (let staff = 0; staff < staves.length; staff += 1) {
+      const bars: any[] = staves[staff]?.bars ?? [];
+      for (let bar = 0; bar < bars.length; bar += 1) {
+        const voices: any[] = bars[bar]?.voices ?? [];
+        for (let voice = 0; voice < voices.length; voice += 1) {
+          const beats: any[] = voices[voice]?.beats ?? [];
+          for (let beat = 0; beat < beats.length; beat += 1) {
+            const notes: any[] = beats[beat]?.notes ?? [];
+            for (let noteIndex = 0; noteIndex < notes.length; noteIndex += 1) {
+              if (notes[noteIndex] === note) {
+                return { track, staff, bar, voice, beat, note: noteIndex };
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function findLocatedNote(score: any, locator: SelectedLocator | null): any {
+  if (!score || !locator) return null;
+  return (
+    score.tracks?.[locator.track]?.staves?.[locator.staff]?.bars?.[locator.bar]
+      ?.voices?.[locator.voice]?.beats?.[locator.beat]?.notes?.[locator.note] ?? null
+  );
+}
+
+function scoreStorage(jobId: string): string {
+  return `${SCORE_KEY_PREFIX}${jobId}`;
+}
+
+function savedScoreChoice(jobId: string): ScoreId {
+  try {
+    return localStorage.getItem(scoreStorage(jobId)) === "drums" ? "drums" : "bass";
+  } catch {
+    return "bass";
+  }
+}
+
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
 function noteName(midi: number): string {
@@ -359,6 +488,14 @@ function noteName(midi: number): string {
 
 function isActiveJob(item?: Job | null): boolean {
   return item?.status === "running" || item?.status === "queued";
+}
+
+function isDrumActive(item?: Job | null): boolean {
+  return item?.drum?.status === "running" || item?.drum?.status === "queued";
+}
+
+function isJobBusy(item?: Job | null): boolean {
+  return isActiveJob(item) || isDrumActive(item);
 }
 
 function hexColor(value: string): any {
@@ -402,6 +539,13 @@ function applyStaveMode(api: any, mode: StaveMode) {
     mode === "tab"
       ? alphaTab.TabRhythmMode.ShowWithBars
       : alphaTab.TabRhythmMode.Automatic;
+}
+
+function applyDrumStaveMode(api: any) {
+  // Drums render on the percussion standard staff only; the bass tab/score
+  // preference never applies to them.
+  api.settings.display.staveProfile = alphaTab.StaveProfile.Score;
+  api.settings.notation.rhythmMode = alphaTab.TabRhythmMode.Automatic;
 }
 
 function applyScoreColors(api: any, mode: "dark" | "light") {
@@ -931,12 +1075,34 @@ export default function App() {
   const countInTimersRef = useRef<number[]>([]);
   const countInAudioRef = useRef<AudioContext | null>(null);
   const countInTokenRef = useRef(0);
+  const activeScoreRef = useRef<ScoreId>("bass");
+  const loadedScoreRef = useRef<ScoreId | null>(null);
+  const loadingScoreRef = useRef<ScoreId | null>(null);
+  const scoreRequestRef = useRef(0);
+  const scoreSessionsRef = useRef<Record<ScoreId, ScoreSession | null>>({
+    bass: null,
+    drums: null,
+  });
+  const pendingRestoreRef = useRef<{
+    scoreId: ScoreId;
+    positionMs: number;
+    scrollTop: number;
+    positionApplied: boolean;
+    expiresAt: number;
+  } | null>(null);
+  const staveModeRef = useRef<StaveMode>("scoreTab");
+  const initialLoopingRef = useRef(loadPlaybackPrefs().looping);
 
   const [jobId, setJobId] = useState<string | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [recentJobs, setRecentJobs] = useState<Job[]>([]);
   const [trashJobs, setTrashJobs] = useState<Job[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [activeScore, setActiveScore] = useState<ScoreId>("bass");
+  const [scoreLoading, setScoreLoading] = useState(false);
+  const [scoreLoadError, setScoreLoadError] = useState<string | null>(null);
+  const [drumActionError, setDrumActionError] = useState<string | null>(null);
+  const [drumActionBusy, setDrumActionBusy] = useState(false);
   const [score, setScore] = useState<any>(null);
   const [selected, setSelected] = useState<any>(null);
   const [fret, setFret] = useState(0);
@@ -1023,9 +1189,10 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    staveModeRef.current = staveMode;
     localStorage.setItem(STAVE_KEY, staveMode);
     const api = apiRef.current;
-    if (!api) return;
+    if (!api || activeScoreRef.current === "drums") return;
     applyStaveMode(api, staveMode);
     try {
       api.updateSettings();
@@ -1047,40 +1214,14 @@ export default function App() {
     if (!NOTE_EDITOR_ENABLED) return;
     const api = apiRef.current;
     if (selectedRef.current !== note) {
-      const previous = highlightRef.current;
-      if (previous) {
-        const style = previous.note?.style;
-        if (style?.colors) {
-          for (const [element, color] of previous.colors) {
-            if (color == null) style.colors.delete(element);
-            else style.colors.set(element, color);
-          }
-          if (!previous.hadStyle && style.colors.size === 0) {
-            previous.note.style = undefined;
-          }
-        }
-        highlightRef.current = null;
-      }
-
-      // NoteStyle is optional in alphaTab; create it when the imported score
-      // has none so the selected note can be highlighted without throwing.
-      const hadStyle = Boolean(note.style);
-      if (!note.style) note.style = new alphaTab.model.NoteStyle();
-      const colors = new Map<number, any>();
-      for (const element of NOTE_HIGHLIGHT_ELEMENTS) {
-        colors.set(
-          element,
-          note.style.colors.has(element) ? note.style.colors.get(element) : null,
-        );
-        note.style.colors.set(element, NOTE_HIGHLIGHT_COLOR);
-      }
-      highlightRef.current = { note, hadStyle, colors };
+      clearNoteHighlight(highlightRef.current);
+      highlightRef.current = applyNoteHighlight(note);
     }
     selectedRef.current = note;
     setSelected(note);
-    setRailTab("note");
-    setFret(note.fret);
-    setString(note.string);
+    if (activeScoreRef.current !== "drums") setRailTab("note");
+    setFret(note.fret ?? 0);
+    setString(note.string ?? 1);
     api?.render();
   }, []);
 
@@ -1141,7 +1282,13 @@ export default function App() {
   const syncScoreToSeconds = useCallback(
     (seconds: number) => {
       const api = apiRef.current;
-      if (!api?.score) return;
+      if (
+        !api?.score ||
+        !loadedScoreRef.current ||
+        loadedScoreRef.current !== activeScoreRef.current
+      ) {
+        return;
+      }
       const index = barIndexAtMs(api.score, Math.max(0, seconds * 1000));
       barSyncRef.current = index;
       placeBarHighlight(api, index, true);
@@ -1176,7 +1323,13 @@ export default function App() {
     (seconds: number) => {
       if (stemSync !== "follow") return;
       const api = apiRef.current;
-      if (!api?.score) return;
+      if (
+        !api?.score ||
+        !loadedScoreRef.current ||
+        loadedScoreRef.current !== activeScoreRef.current
+      ) {
+        return;
+      }
       // Only move when the bar actually changes, otherwise the forced scroll
       // fights the user and burns frames at the 120ms callback rate.
       const index = barIndexAtMs(api.score, Math.max(0, seconds * 1000));
@@ -1188,7 +1341,13 @@ export default function App() {
 
   const startCountIn = useCallback(() => {
     const api = apiRef.current;
-    if (!api?.score) return;
+    if (
+      !api?.score ||
+      !loadedScoreRef.current ||
+      loadedScoreRef.current !== activeScoreRef.current
+    ) {
+      return;
+    }
     cancelCountIn();
     // The stem preview and the score player share the speakers.
     stemMixerRef.current?.pause();
@@ -1242,7 +1401,13 @@ export default function App() {
 
   const togglePlay = useCallback(() => {
     const api = apiRef.current;
-    if (!api?.score) return;
+    if (
+      !api?.score ||
+      !loadedScoreRef.current ||
+      loadedScoreRef.current !== activeScoreRef.current
+    ) {
+      return;
+    }
     if (countInBeat > 0) {
       cancelCountIn();
       return;
@@ -1283,7 +1448,13 @@ export default function App() {
       // Modal overlays (trash / log / confirms) own the keyboard while they are
       // open. Non-modal menus such as the stem popover must not block playback.
       if (document.querySelector('[aria-modal="true"]')) return;
-      if (!apiRef.current?.score) return;
+      if (
+        !apiRef.current?.score ||
+        !loadedScoreRef.current ||
+        loadedScoreRef.current !== activeScoreRef.current
+      ) {
+        return;
+      }
       event.preventDefault();
       // Capture phase: stop a focused task card / button from also acting on
       // Space, so the shortcut always means play/pause.
@@ -1418,41 +1589,88 @@ export default function App() {
     applyScoreColors(api, document.documentElement.dataset.theme === "light" ? "light" : "dark");
 
     api.scoreLoaded.on((s: any) => {
+      const loadedScoreId = loadingScoreRef.current;
+      // A newer switch may have started while the old GP was still decoding.
+      if (!loadedScoreId || loadedScoreId !== activeScoreRef.current) return;
+      const isDrums = loadedScoreId === "drums";
       // A new score invalidates any bar highlight from the previous project.
       clearBarHighlight();
-      // The score is loaded before the player generates its MIDI, so applying
-      // the saved timbre here is enough for playback to pick it up.
-      const tracks: any[] = s.tracks ?? [];
-      if (tracks.length > 0) {
-        // Remember the score's own timbre so "跟随乐谱" can restore it.
-        timbreBaseRef.current = captureTimbreBase(s);
-        if (timbreRef.current !== "auto") {
-          const program = Number(timbreRef.current);
-          if (Number.isFinite(program)) applyTimbreToScore(s, program);
+      // Shared title/artist edits are stored on the job so both scores agree.
+      const currentJob = jobRef.current;
+      if (currentJob?.metaEditedAt) {
+        if (typeof currentJob.title === "string") s.title = currentJob.title;
+        if (typeof currentJob.artist === "string") s.artist = currentJob.artist;
+      }
+      if (!isDrums) {
+        // The score is loaded before the player generates its MIDI, so applying
+        // the saved timbre here is enough for playback to pick it up.
+        const tracks: any[] = s.tracks ?? [];
+        if (tracks.length > 0) {
+          // Remember the score's own timbre so "跟随乐谱" can restore it.
+          timbreBaseRef.current = captureTimbreBase(s);
+          if (timbreRef.current !== "auto") {
+            const program = Number(timbreRef.current);
+            if (Number.isFinite(program)) applyTimbreToScore(s, program);
+          }
         }
+        // Treat the loaded score as the source of truth for the key so that an
+        // already-transposed edited GP is not shifted twice on reload.
+        const baseKey = keyFromScore(s);
+        const savedKey = jobIdRef.current
+          ? localStorage.getItem(keyStorage(jobIdRef.current))
+          : null;
+        const targetKey = savedKey && KEY_BY_NAME.has(savedKey) ? savedKey : baseKey;
+        if (targetKey !== baseKey) {
+          transposeScore(s, keyDelta(baseKey, targetKey));
+        }
+        applyKeySignature(s, targetKey);
+        currentKeyRef.current = targetKey;
+        setCurrentKey(targetKey);
+        applyStaveMode(api, staveModeRef.current);
+      } else {
+        applyDrumStaveMode(api);
       }
-      // Treat the loaded score as the source of truth for the key so that an
-      // already-transposed edited GP is not shifted twice on reload.
-      const baseKey = keyFromScore(s);
-      const savedKey = jobIdRef.current
-        ? localStorage.getItem(keyStorage(jobIdRef.current))
-        : null;
-      const targetKey = savedKey && KEY_BY_NAME.has(savedKey) ? savedKey : baseKey;
-      if (targetKey !== baseKey) {
-        transposeScore(s, keyDelta(baseKey, targetKey));
-      }
-      applyKeySignature(s, targetKey);
       // The settings-level value is not always copied into the loaded score;
       // set it on the score itself so every bar gets a number like Guitar Pro.
       s.stylesheet.barNumberDisplay = 0;
       if (s.stylesheet.scoreConfig) s.stylesheet.scoreConfig.barNumber = 0;
       if (s.stylesheet.tabConfig) s.stylesheet.tabConfig.barNumber = 0;
-      currentKeyRef.current = targetKey;
-      setCurrentKey(targetKey);
-      setPositionMs(0);
+      const session = scoreSessionsRef.current[loadedScoreId] ?? {
+        positionMs: 0,
+        scrollTop: 0,
+        looping: initialLoopingRef.current,
+        selected: null,
+      };
+      scoreSessionsRef.current[loadedScoreId] = session;
+      pendingRestoreRef.current = {
+        scoreId: loadedScoreId,
+        positionMs: session.positionMs,
+        scrollTop: session.scrollTop,
+        positionApplied: false,
+        expiresAt: Date.now() + 1600,
+      };
+      api.isLooping = session.looping;
+      setLooping(session.looping);
+      loadedScoreRef.current = loadedScoreId;
+      loadingScoreRef.current = null;
+      setScoreLoading(false);
+      setScoreLoadError(null);
+      setPositionMs(session.positionMs);
       setDurationMs(scoreDurationMs(s));
       setTitleDraft(s.title ?? "");
       setArtistDraft(s.artist ?? "");
+      const restoredNote = findLocatedNote(s, session.selected);
+      if (restoredNote) {
+        highlightRef.current = applyNoteHighlight(restoredNote);
+        selectedRef.current = restoredNote;
+        setSelected(restoredNote);
+        setFret(restoredNote.fret ?? 0);
+        setString(restoredNote.string ?? 1);
+      } else {
+        highlightRef.current = null;
+        selectedRef.current = null;
+        setSelected(null);
+      }
       setScore(s);
       // The renderer may briefly use its default (dark-theme) glyph colors when
       // a new score replaces the old one. Re-apply the current palette right
@@ -1466,13 +1684,36 @@ export default function App() {
       } catch {
         // Settings can only be refreshed once the renderer is ready.
       }
+      const restoreScroll = () => {
+        const restore = pendingRestoreRef.current;
+        if (
+          restore?.scoreId === loadedScoreId &&
+          activeScoreRef.current === loadedScoreId &&
+          loadedScoreRef.current === loadedScoreId &&
+          viewerRef.current
+        ) {
+          viewerRef.current.scrollTop = restore.scrollTop;
+        }
+      };
       window.requestAnimationFrame(() => {
         try {
           api.render();
         } catch {
           // The renderer may still be shutting down; the next load retries.
         }
+        restoreScroll();
       });
+      // Fonts and lazy layout chunks can grow the score after the first frame;
+      // re-apply the saved scroll position a few times while the load settles.
+      for (const delay of [80, 220, 450, 800]) {
+        window.setTimeout(restoreScroll, delay);
+      }
+      window.setTimeout(() => {
+        const restore = pendingRestoreRef.current;
+        if (restore?.scoreId === loadedScoreId && Date.now() >= restore.expiresAt) {
+          pendingRestoreRef.current = null;
+        }
+      }, 1700);
     });
     api.playerStateChanged.on((args: any) => {
       const isPlaying = args.state === alphaTab.synth.PlayerState.Playing;
@@ -1498,6 +1739,28 @@ export default function App() {
     api.renderFinished.on(() => {
       const pending = barSyncRef.current;
       if (pending != null) placeBarHighlight(api, pending, false);
+      const restore = pendingRestoreRef.current;
+      if (
+        restore &&
+        restore.scoreId === activeScoreRef.current &&
+        loadedScoreRef.current === restore.scoreId
+      ) {
+        if (!restore.positionApplied) {
+          try {
+            api.timePosition = Math.max(0, restore.positionMs);
+            setPositionMs(Math.max(0, restore.positionMs));
+            restore.positionApplied = true;
+          } catch {
+            // The player may still be preparing the new MIDI.
+          }
+        }
+        if (viewerRef.current) {
+          viewerRef.current.scrollTop = restore.scrollTop;
+        }
+        if (Date.now() >= restore.expiresAt) {
+          pendingRestoreRef.current = null;
+        }
+      }
     });
 
     return () => {
@@ -1666,15 +1929,246 @@ export default function App() {
     }
   }, [logText]);
 
-  const loadProject = useCallback(async (id: string) => {
-    const res = await fetch(`/api/projects/${id}/gp`);
-    if (!res.ok) {
-      setError(`加载 GP 失败：${res.status}`);
-      return;
+  const getScoreSession = useCallback((scoreId: ScoreId): ScoreSession => {
+    let session = scoreSessionsRef.current[scoreId];
+    if (!session) {
+      session = {
+        positionMs: 0,
+        scrollTop: 0,
+        looping: initialLoopingRef.current,
+        selected: null,
+      };
+      scoreSessionsRef.current[scoreId] = session;
     }
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    apiRef.current?.load(bytes);
+    return session;
   }, []);
+
+  const rememberScoreSession = useCallback(
+    (scoreId: ScoreId, loopingValue: boolean) => {
+      const session = getScoreSession(scoreId);
+      session.looping = loopingValue;
+      if (loadedScoreRef.current === scoreId) {
+        const api = apiRef.current;
+        const position = api?.score ? Number(api.timePosition) : Number.NaN;
+        if (Number.isFinite(position)) {
+          session.positionMs = Math.max(0, position);
+        }
+        if (viewerRef.current) {
+          session.scrollTop = Math.max(0, viewerRef.current.scrollTop);
+        }
+        session.selected = api?.score
+          ? locateNote(api.score, selectedRef.current)
+          : null;
+      }
+    },
+    [getScoreSession],
+  );
+
+  const loadScore = useCallback(async (id: string, scoreId: ScoreId) => {
+    const token = ++scoreRequestRef.current;
+    setScore(null);
+    setSelected(null);
+    selectedRef.current = null;
+    highlightRef.current = null;
+    loadedScoreRef.current = null;
+    loadingScoreRef.current = null;
+    setScoreLoading(true);
+    setScoreLoadError(null);
+    try {
+      const url =
+        scoreId === "drums"
+          ? `/api/projects/${encodeURIComponent(id)}/scores/drums/gp`
+          : `/api/projects/${encodeURIComponent(id)}/gp`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error((await res.text()) || `HTTP ${res.status}`);
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (token !== scoreRequestRef.current || activeScoreRef.current !== scoreId) {
+        return;
+      }
+      const api = apiRef.current;
+      if (!api) throw new Error("谱面渲染器未就绪");
+      loadingScoreRef.current = scoreId;
+      api.load(bytes);
+    } catch (e) {
+      if (token !== scoreRequestRef.current) return;
+      loadingScoreRef.current = null;
+      loadedScoreRef.current = null;
+      setScoreLoading(false);
+      const message = e instanceof Error ? e.message : String(e);
+      setScoreLoadError(message);
+      setError(`加载${scoreId === "drums" ? "鼓谱" : "贝斯谱"}失败：${message}`);
+    }
+  }, []);
+
+  const openScoreForJob = useCallback(
+    async (id: string, data: Job) => {
+      scoreRequestRef.current += 1;
+      const drum = data.drum;
+      const canChooseDrums = Boolean(
+        drum && (drum.status === "done" || drum.available),
+      );
+      const target: ScoreId =
+        data.status === "done" &&
+        savedScoreChoice(id) === "drums" &&
+        canChooseDrums
+          ? "drums"
+          : "bass";
+      activeScoreRef.current = target;
+      setActiveScore(target);
+      if (data.status !== "done") return;
+      if (target === "bass" || drum?.status === "done") {
+        await loadScore(id, target);
+      } else {
+        const session = getScoreSession(target);
+        setLooping(session.looping);
+        setPositionMs(session.positionMs);
+        setDurationMs(0);
+      }
+    },
+    [getScoreSession, loadScore],
+  );
+
+  const changeScore = useCallback(
+    (next: ScoreId) => {
+      const id = jobIdRef.current;
+      const data = jobRef.current;
+      if (!id || !data || data.status !== "done") return;
+      if (next === activeScoreRef.current) return;
+      const drum = data.drum;
+      if (next === "drums" && !(drum?.status === "done" || drum?.available)) {
+        return;
+      }
+      const current = activeScoreRef.current;
+      rememberScoreSession(current, looping);
+      if (loadedScoreRef.current === current) {
+        cancelCountIn();
+        apiRef.current?.pause();
+        apiRef.current?.stop();
+        clearBarHighlight();
+        setPlaying(false);
+      }
+      const targetSession = getScoreSession(next);
+      activeScoreRef.current = next;
+      loadedScoreRef.current = null;
+      loadingScoreRef.current = null;
+      pendingRestoreRef.current = null;
+      scoreRequestRef.current += 1;
+      historyRef.current = [];
+      setHistoryLen(0);
+      highlightRef.current = null;
+      setActiveScore(next);
+      setScore(null);
+      setSelected(null);
+      selectedRef.current = null;
+      setScoreLoading(false);
+      setScoreLoadError(null);
+      setDrumActionError(null);
+      if (next === "drums" && railTab === "note") setRailTab("score");
+      setLooping(targetSession.looping);
+      try {
+        localStorage.setItem(scoreStorage(id), next);
+      } catch {
+        // Storage is best-effort.
+      }
+      if (next === "bass" || drum?.status === "done") {
+        void loadScore(id, next);
+      } else {
+        setPositionMs(targetSession.positionMs);
+        setDurationMs(0);
+      }
+    },
+    [
+      cancelCountIn,
+      clearBarHighlight,
+      getScoreSession,
+      loadScore,
+      looping,
+      railTab,
+      rememberScoreSession,
+    ],
+  );
+
+  const refreshCurrentJob = useCallback(async (id: string): Promise<Job | null> => {
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(id)}`);
+      if (!res.ok) return null;
+      const next = (await res.json()) as Job;
+      if (jobIdRef.current !== id) return next;
+      jobRef.current = next;
+      setJob(next);
+      return next;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const startDrumJob = useCallback(async () => {
+    const id = jobIdRef.current;
+    if (!id || drumActionBusy) return;
+    setDrumActionBusy(true);
+    setDrumActionError(null);
+    setError(null);
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(id)}/drums`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let detail = raw;
+        try {
+          const parsed = JSON.parse(raw) as { detail?: string };
+          if (parsed?.detail) detail = parsed.detail;
+        } catch {
+          // Keep the raw body.
+        }
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as { drum?: DrumTask };
+      if (data?.drum && jobIdRef.current === id) {
+        setJob((current) => {
+          if (!current || jobIdRef.current !== id) return current;
+          const next = { ...current, drum: data.drum as DrumTask };
+          jobRef.current = next;
+          return next;
+        });
+      } else {
+        await refreshCurrentJob(id);
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      setDrumActionError(message);
+      setError(`生成鼓谱失败：${message}`);
+      await refreshCurrentJob(id);
+    } finally {
+      setDrumActionBusy(false);
+    }
+  }, [drumActionBusy, refreshCurrentJob]);
+
+  const cancelDrumJob = useCallback(async () => {
+    const id = jobIdRef.current;
+    if (!id || drumActionBusy) return;
+    setDrumActionBusy(true);
+    setDrumActionError(null);
+    try {
+      const res = await fetch(
+        `/api/jobs/${encodeURIComponent(id)}/drums/cancel`,
+        { method: "POST" },
+      );
+      if (!res.ok && res.status !== 409) {
+        const raw = await res.text();
+        throw new Error(raw || `HTTP ${res.status}`);
+      }
+      await refreshCurrentJob(id);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      setDrumActionError(message);
+      setError(`取消鼓谱生成失败：${message}`);
+    } finally {
+      setDrumActionBusy(false);
+    }
+  }, [drumActionBusy, refreshCurrentJob]);
 
   const pollJob = useCallback(
     (id: string) => {
@@ -1701,7 +2195,7 @@ export default function App() {
           if (next.status === "done") {
             setBusy(false);
             localStorage.setItem(LAST_JOB_KEY, id);
-            await loadProject(id);
+            await openScoreForJob(id, next);
             void refreshRecent();
             return;
           }
@@ -1718,7 +2212,7 @@ export default function App() {
       };
       pollRef.current = window.setTimeout(tick, 200);
     },
-    [loadProject, refreshRecent, stopPolling],
+    [openScoreForJob, refreshRecent, stopPolling],
   );
 
   const restoreJob = useCallback(
@@ -1729,6 +2223,16 @@ export default function App() {
         xhrRef.current.abort();
         xhrRef.current = null;
       }
+      scoreRequestRef.current += 1;
+      activeScoreRef.current = "bass";
+      loadedScoreRef.current = null;
+      loadingScoreRef.current = null;
+      pendingRestoreRef.current = null;
+      scoreSessionsRef.current = { bass: null, drums: null };
+      setActiveScore("bass");
+      setScoreLoading(false);
+      setScoreLoadError(null);
+      setDrumActionError(null);
       jobIdRef.current = id;
       setJobId(id);
       setError(null);
@@ -1768,12 +2272,12 @@ export default function App() {
       setJob(next);
       setBusy(next.status === "queued" || next.status === "running");
       if (next.status === "done") {
-        await loadProject(id);
+        await openScoreForJob(id, next);
       } else if (!TERMINAL.has(next.status)) {
         pollJob(id);
       }
     },
-    [cancelCountIn, loadProject, pollJob, stopPolling],
+    [cancelCountIn, openScoreForJob, pollJob, stopPolling],
   );
 
   const prepareFile = useCallback(
@@ -1786,6 +2290,16 @@ export default function App() {
         xhrRef.current.abort();
         xhrRef.current = null;
       }
+      scoreRequestRef.current += 1;
+      activeScoreRef.current = "bass";
+      loadedScoreRef.current = null;
+      loadingScoreRef.current = null;
+      pendingRestoreRef.current = null;
+      scoreSessionsRef.current = { bass: null, drums: null };
+      setActiveScore("bass");
+      setScoreLoading(false);
+      setScoreLoadError(null);
+      setDrumActionError(null);
       setError(null);
       setPendingFile(file);
       setPendingKey("auto");
@@ -1859,6 +2373,16 @@ export default function App() {
     setUploadPct(0);
     setPendingFile(null);
     setStemFiles([]);
+    scoreRequestRef.current += 1;
+    activeScoreRef.current = "bass";
+    loadedScoreRef.current = null;
+    loadingScoreRef.current = null;
+    pendingRestoreRef.current = null;
+    scoreSessionsRef.current = { bass: null, drums: null };
+    setActiveScore("bass");
+    setScoreLoading(false);
+    setScoreLoadError(null);
+    setDrumActionError(null);
     setScore(null);
     setPositionMs(0);
     setDurationMs(0);
@@ -1960,6 +2484,56 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [logOpen]);
 
+  // The drum sub-task polls independently so the bass score stays interactive
+  // while drums are queued or transcribing.
+  useEffect(() => {
+    if (!jobId || job?.status !== "done") return;
+    const drumStatus = job.drum?.status;
+    if (drumStatus !== "queued" && drumStatus !== "running") return;
+    let cancelled = false;
+    let timer = 0;
+    const id = jobId;
+    const tick = async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(id)}`);
+        if (!res.ok) throw new Error(await res.text());
+        const next = (await res.json()) as Job;
+        if (cancelled || jobIdRef.current !== id) return;
+        jobRef.current = next;
+        setJob(next);
+        if (next.drum?.status === "queued" || next.drum?.status === "running") {
+          timer = window.setTimeout(tick, 800);
+        } else {
+          void refreshRecent();
+        }
+      } catch {
+        if (!cancelled) timer = window.setTimeout(tick, 1200);
+      }
+    };
+    timer = window.setTimeout(tick, 600);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [jobId, job?.status, job?.drum?.status, refreshRecent]);
+
+  useEffect(() => {
+    if (activeScore !== "drums" || !jobId || job?.status !== "done") return;
+    if (job.drum?.status !== "done") return;
+    if (score || scoreLoading || scoreLoadError) return;
+    void loadScore(jobId, "drums");
+  }, [
+    activeScore,
+    jobId,
+    job?.status,
+    job?.drum?.status,
+    score,
+    scoreLoading,
+    scoreLoadError,
+    loadScore,
+  ]);
+
   const onFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     if (inputMode === "bass") {
@@ -2048,24 +2622,52 @@ export default function App() {
     api.render();
     const id = jobIdRef.current;
     if (!id) return;
+    const scoreId = loadedScoreRef.current ?? activeScoreRef.current;
     try {
       const bytes: Uint8Array = new alphaTab.exporter.Gp7Exporter().export(
         api.score,
         api.settings,
       );
-      await fetch(`/api/projects/${id}/gp`, {
+      await fetch(`/api/projects/${id}/scores/${scoreId}/gp`, {
         method: "PUT",
         body: bytes as unknown as BodyInit,
       });
     } catch {
       // The render is already updated; saving is best-effort.
     }
+    try {
+      const res = await fetch(`/api/projects/${id}/meta`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: nextTitle, artist: nextArtist }),
+      });
+      if (res.ok) {
+        const meta = (await res.json()) as {
+          title?: string;
+          artist?: string;
+          metaEditedAt?: number;
+        };
+        setJob((current) => {
+          if (!current || jobIdRef.current !== id) return current;
+          const next = {
+            ...current,
+            title: meta.title ?? nextTitle,
+            artist: meta.artist ?? nextArtist,
+            metaEditedAt: meta.metaEditedAt ?? Date.now() / 1000,
+          };
+          jobRef.current = next;
+          return next;
+        });
+      }
+    } catch {
+      // Shared metadata is best-effort; the current score is already saved.
+    }
   }, [artistDraft, titleDraft]);
 
   const playFromNote = useCallback(() => {
     const api = apiRef.current;
     const note = selectedRef.current;
-    if (!api?.score || !note) return;
+    if (!api?.score || !note || loadedScoreRef.current !== "bass") return;
     const tick = note.beat?.absolutePlaybackStart;
     api.stop();
     stemMixerRef.current?.pause();
@@ -2086,6 +2688,16 @@ export default function App() {
       setJobId(null);
       setJob(null);
       jobRef.current = null;
+      scoreRequestRef.current += 1;
+      activeScoreRef.current = "bass";
+      loadedScoreRef.current = null;
+      loadingScoreRef.current = null;
+      pendingRestoreRef.current = null;
+      scoreSessionsRef.current = { bass: null, drums: null };
+      setActiveScore("bass");
+      setScoreLoading(false);
+      setScoreLoadError(null);
+      setDrumActionError(null);
       setScore(null);
       setPositionMs(0);
       setDurationMs(0);
@@ -2107,8 +2719,12 @@ export default function App() {
   const requestTrash = useCallback(
     async (item: Job) => {
       if (!item.id) return;
-      if (isActiveJob(item)) {
-        setError("任务进行中，暂时不能移入垃圾桶。");
+      if (isJobBusy(item)) {
+        setError(
+          isDrumActive(item)
+            ? "鼓谱正在生成，暂时不能移入垃圾桶。"
+            : "任务进行中，暂时不能移入垃圾桶。",
+        );
         return;
       }
       const id = item.id;
@@ -2165,6 +2781,7 @@ export default function App() {
     }
     for (const id of ids) {
       localStorage.removeItem(keyStorage(id));
+      localStorage.removeItem(scoreStorage(id));
       clearCurrentJob(id);
     }
     setTrashJobs([]);
@@ -2174,7 +2791,7 @@ export default function App() {
   }, [clearCurrentJob, refreshRecent, refreshTrash, trashJobs]);
 
   const onJobDragStart = (event: React.DragEvent, item: Job) => {
-    if (!item.id || isActiveJob(item)) {
+    if (!item.id || isJobBusy(item)) {
       event.preventDefault();
       return;
     }
@@ -2196,6 +2813,9 @@ export default function App() {
     (nextKey: string) => {
       if (!KEY_BY_NAME.has(nextKey)) return;
       const api = apiRef.current;
+      if (activeScoreRef.current !== "bass" || loadedScoreRef.current !== "bass") {
+        return;
+      }
       if (!api?.score) {
         setPendingKey(nextKey);
         return;
@@ -2223,7 +2843,7 @@ export default function App() {
     setTimbre(value);
     timbreRef.current = value;
     const api = apiRef.current;
-    if (!api?.score) return;
+    if (!api?.score || loadedScoreRef.current !== "bass") return;
     if (value === "auto") {
       restoreTimbreBase(timbreBaseRef.current);
     } else {
@@ -2288,11 +2908,14 @@ export default function App() {
   const downloadGp = async () => {
     const api = apiRef.current;
     if (!api?.score) return;
+    const scoreId = loadedScoreRef.current ?? activeScoreRef.current;
     const bytes: Uint8Array = new alphaTab.exporter.Gp7Exporter().export(
       api.score,
       api.settings,
     );
-    if (jobId) {
+    // Drums are read-only; keep the server copy independent and avoid
+    // overwriting the bass edited GP.
+    if (jobId && scoreId === "bass") {
       try {
         await fetch(`/api/projects/${jobId}/gp`, {
           method: "PUT",
@@ -2308,7 +2931,8 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${exportBaseName(job, jobId)}xbass.gp`;
+    const suffix = scoreId === "drums" ? "xbass-鼓谱.gp" : "xbass.gp";
+    a.download = `${exportBaseName(job, jobId)}${suffix}`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -2323,7 +2947,11 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${exportBaseName(job, jobId)}xbass.pdf`;
+      const suffix =
+        (loadedScoreRef.current ?? activeScoreRef.current) === "drums"
+          ? "xbass-鼓谱.pdf"
+          : "xbass.pdf";
+      a.download = `${exportBaseName(job, jobId)}${suffix}`;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
@@ -2406,6 +3034,25 @@ export default function App() {
       : (job?.detail ?? (job?.message && job.message !== statusMain ? job.message : ""));
   const playbackProgress =
     durationMs > 0 ? Math.min(100, Math.max(0, (positionMs / durationMs) * 100)) : 0;
+
+  const isDrumsView = activeScore === "drums";
+  const drumTask = job?.drum ?? null;
+  const drumStatus = drumTask?.status ?? "idle";
+  const drumRunning = drumStatus === "queued" || drumStatus === "running";
+  const drumAvailable = Boolean(
+    drumTask?.available ||
+      drumStatus === "done" ||
+      stems.some((stem) => stem.name === "drums"),
+  );
+  const drumTabEnabled = Boolean(drumStatus === "done" || drumAvailable);
+  const drumDisabledReason =
+    job?.inputMode === "stems"
+      ? "没有分轨鼓轨（使用上传的贝斯轨），无法生成鼓谱"
+      : job?.separationFailed
+        ? "分轨失败，未产生鼓轨，无法生成鼓谱"
+        : "没有分轨鼓轨，无法生成鼓谱";
+  const showScoreTabs = Boolean(jobId && job?.status === "done");
+  const drumProgress = Math.max(0, Math.min(100, Number(drumTask?.progress) || 0));
 
   return (
     <div className="app">
@@ -2766,10 +3413,10 @@ export default function App() {
                       key={item.id}
                       role="button"
                       tabIndex={0}
-                      draggable={!isActiveJob(item)}
+                      draggable={!isJobBusy(item)}
                       className={`recent-item ${item.status} ${
                         draggingJob === item.id ? "dragging" : ""
-                      }`}
+                      } ${isDrumActive(item) ? "drum-active" : ""}`}
                       onClick={() => item.id && void restoreJob(item.id, item)}
                       onKeyDown={(event) => {
                         if (event.key === "Enter" || event.key === " ") {
@@ -2798,10 +3445,14 @@ export default function App() {
                           type="button"
                           className="recent-delete"
                           title={
-                            isActiveJob(item) ? "任务进行中，不能移入垃圾桶" : "移入垃圾桶"
+                            isJobBusy(item)
+                              ? isDrumActive(item)
+                                ? "鼓谱正在生成，不能移入垃圾桶"
+                                : "任务进行中，不能移入垃圾桶"
+                              : "移入垃圾桶"
                           }
                           aria-label="移入垃圾桶"
-                          disabled={isActiveJob(item)}
+                          disabled={isJobBusy(item)}
                           onClick={(event) => {
                             event.stopPropagation();
                             void requestTrash(item);
@@ -2973,7 +3624,7 @@ export default function App() {
                   >
                     乐谱信息
                   </button>
-                  {NOTE_EDITOR_ENABLED && (
+                  {NOTE_EDITOR_ENABLED && !isDrumsView && (
                     <button
                       type="button"
                       role="tab"
@@ -3041,7 +3692,7 @@ export default function App() {
                           />
                         </label>
                       </div>
-                      <div className="score-line">
+                      <div className={`score-line ${isDrumsView ? "is-drums" : ""}`}>
                         <span className="score-stat">
                           <i>BPM</i>
                           <b>{Math.round(score.tempo)}</b>
@@ -3050,41 +3701,43 @@ export default function App() {
                           <i>小节</i>
                           <b>{score.masterBars.length}</b>
                         </span>
-                        <label className="score-key">
-                          <i>
-                            调式
-                            {originalKey && (
-                              <span
-                                className={`key-origin ${
-                                  keyShift !== 0 ? "is-transposed" : ""
-                                }`}
-                                title={keyTitle}
+                        {!isDrumsView && (
+                          <label className="score-key">
+                            <i>
+                              调式
+                              {originalKey && (
+                                <span
+                                  className={`key-origin ${
+                                    keyShift !== 0 ? "is-transposed" : ""
+                                  }`}
+                                  title={keyTitle}
+                                >
+                                  {keyHint}
+                                </span>
+                              )}
+                            </i>
+                            <span className="score-key-control">
+                              <select
+                                value={currentKey}
+                                aria-label="调式"
+                                onChange={(e) => changeKey(e.target.value)}
                               >
-                                {keyHint}
-                              </span>
-                            )}
-                          </i>
-                          <span className="score-key-control">
-                            <select
-                              value={currentKey}
-                              aria-label="调式"
-                              onChange={(e) => changeKey(e.target.value)}
-                            >
-                              <KeyOptions mode={keyMode} origin={originalKey} />
-                            </select>
-                            {originalKey && keyShift !== 0 && (
-                              <button
-                                type="button"
-                                className="score-key-reset"
-                                title={`还原原调 ${originalKeyLabel}`}
-                                aria-label={`还原原调 ${originalKeyLabel}`}
-                                onClick={() => changeKey(originalKey)}
-                              >
-                                ↺
-                              </button>
-                            )}
-                          </span>
-                        </label>
+                                <KeyOptions mode={keyMode} origin={originalKey} />
+                              </select>
+                              {originalKey && keyShift !== 0 && (
+                                <button
+                                  type="button"
+                                  className="score-key-reset"
+                                  title={`还原原调 ${originalKeyLabel}`}
+                                  aria-label={`还原原调 ${originalKeyLabel}`}
+                                  onClick={() => changeKey(originalKey)}
+                                >
+                                  ↺
+                                </button>
+                              )}
+                            </span>
+                          </label>
+                        )}
                       </div>
                     </>
                   ) : pendingFile ? (
@@ -3106,7 +3759,7 @@ export default function App() {
                     <p className="muted rail-empty">生成后显示乐谱信息</p>
                   )}
                 </div>
-              ) : railTab === "note" ? (
+              ) : railTab === "note" && !isDrumsView ? (
                 <div className="rail-section">
                   {selected ? (
                     <div className="inspector">
@@ -3172,45 +3825,49 @@ export default function App() {
                 </div>
               ) : (
                 <div className="rail-section settings-panel">
-                  <div className="settings-pair">
-                    <label className="setting-field">
-                      <span>音色</span>
-                      <select
-                        value={timbre}
-                        aria-label="贝斯音色"
-                        onChange={(e) => changeTimbre(e.target.value)}
-                      >
-                        <option value="auto">跟随乐谱</option>
-                        {TIMBRES.map((item) => (
-                          <option key={item.program} value={String(item.program)}>
-                            {item.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                  {!isDrumsView && (
+                    <>
+                      <div className="settings-pair">
+                        <label className="setting-field">
+                          <span>音色</span>
+                          <select
+                            value={timbre}
+                            aria-label="贝斯音色"
+                            onChange={(e) => changeTimbre(e.target.value)}
+                          >
+                            <option value="auto">跟随乐谱</option>
+                            {TIMBRES.map((item) => (
+                              <option key={item.program} value={String(item.program)}>
+                                {item.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
 
-                    <div className="setting-field">
-                      <span>谱面显示</span>
-                      <div className="segmented setting-segmented">
-                        <button
-                          type="button"
-                          className={staveMode === "scoreTab" ? "active" : ""}
-                          onClick={() => setStaveMode("scoreTab")}
-                        >
-                          谱+四线
-                        </button>
-                        <button
-                          type="button"
-                          className={staveMode === "tab" ? "active" : ""}
-                          onClick={() => setStaveMode("tab")}
-                        >
-                          仅四线谱
-                        </button>
+                        <div className="setting-field">
+                          <span>谱面显示</span>
+                          <div className="segmented setting-segmented">
+                            <button
+                              type="button"
+                              className={staveMode === "scoreTab" ? "active" : ""}
+                              onClick={() => setStaveMode("scoreTab")}
+                            >
+                              谱+四线
+                            </button>
+                            <button
+                              type="button"
+                              className={staveMode === "tab" ? "active" : ""}
+                              onClick={() => setStaveMode("tab")}
+                            >
+                              仅四线谱
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </div>
 
-                  <div className="settings-divider" aria-hidden="true" />
+                      <div className="settings-divider" aria-hidden="true" />
+                    </>
+                  )}
 
                   <div className="settings-pair">
                     <div className="setting-field">
@@ -3291,7 +3948,7 @@ export default function App() {
                                 );
                               })}
                               <div className="stem-popover-sep" aria-hidden="true" />
-                              {originalKey && keyShift !== 0 && (
+                              {!isDrumsView && originalKey && keyShift !== 0 && (
                                 <p className="stem-popover-note">
                                   分轨试听保持原调 {originalKeyLabel}
                                 </p>
@@ -3372,6 +4029,59 @@ export default function App() {
             />
           )}
 
+          {showScoreTabs && (
+            <div className="score-switch">
+              <div
+                className="score-switch-tabs"
+                role="tablist"
+                aria-label="谱面切换"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeScore === "bass"}
+                  className={activeScore === "bass" ? "active" : ""}
+                  onClick={() => changeScore("bass")}
+                >
+                  贝斯谱
+                </button>
+                <span
+                  className="score-tab-wrap"
+                  title={drumTabEnabled ? undefined : drumDisabledReason}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeScore === "drums"}
+                    className={`${activeScore === "drums" ? "active" : ""} ${
+                      drumRunning ? "is-busy" : ""
+                    }`}
+                    disabled={!drumTabEnabled}
+                    aria-label={
+                      drumTabEnabled ? "鼓谱" : `鼓谱不可用：${drumDisabledReason}`
+                    }
+                    onClick={() => changeScore("drums")}
+                  >
+                    <span>鼓谱</span>
+                    {drumRunning && (
+                      <span className="score-tab-meta">
+                        {drumStatus === "queued"
+                          ? "排队"
+                          : `${Math.round(drumProgress)}%`}
+                      </span>
+                    )}
+                    {drumStatus === "error" && (
+                      <span className="score-tab-dot" aria-hidden="true" />
+                    )}
+                  </button>
+                </span>
+              </div>
+              {!drumTabEnabled && (
+                <span className="score-switch-hint">{drumDisabledReason}</span>
+              )}
+            </div>
+          )}
+
           <div
             ref={viewerRef}
             className={`viewer ${score ? "has-score" : "is-empty"}`}
@@ -3379,7 +4089,148 @@ export default function App() {
             <div ref={hostRef} className="alphaTab" />
             {!score && (
               <div className="empty">
-                {pendingFile ? (
+                {activeScore === "drums" && job?.status === "done" ? (
+                  <div className="hero drum-panel">
+                    <p className="eyebrow">DRUM SCORE</p>
+                    {drumRunning ? (
+                      <>
+                        <h2>
+                          {drumStatus === "queued"
+                            ? "鼓谱排队中"
+                            : "正在生成鼓谱"}
+                        </h2>
+                        <p className="hero-detail">
+                          {drumTask?.detail || "正在识别鼓点…"}
+                        </p>
+                        <div
+                          className="drum-progress"
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.round(drumProgress)}
+                        >
+                          <i style={{ width: `${drumProgress}%` }} />
+                        </div>
+                        <p className="drum-progress-meta">
+                          {Math.round(drumProgress)}%
+                          {drumTask?.cancelRequested ? " · 正在取消…" : ""}
+                        </p>
+                        {drumActionError && (
+                          <pre className="error drum-error">{drumActionError}</pre>
+                        )}
+                        <button
+                          type="button"
+                          className="drum-cancel"
+                          disabled={drumActionBusy || drumTask?.cancelRequested}
+                          onClick={() => void cancelDrumJob()}
+                        >
+                          {drumTask?.cancelRequested || drumActionBusy
+                            ? "取消中…"
+                            : "取消生成"}
+                        </button>
+                        <p className="hero-hint">
+                          生成期间可切换到贝斯谱继续查看、播放和导出。
+                        </p>
+                      </>
+                    ) : drumStatus === "done" ? (
+                      <>
+                        <h2>
+                          {scoreLoading ? "正在加载鼓谱…" : "鼓谱加载失败"}
+                        </h2>
+                        {scoreLoadError ? (
+                          <pre className="error drum-error">{scoreLoadError}</pre>
+                        ) : (
+                          <p className="hero-detail">正在读取鼓谱文件…</p>
+                        )}
+                        {!scoreLoading && (
+                          <button
+                            className="primary hero-button"
+                            type="button"
+                            onClick={() => jobId && void loadScore(jobId, "drums")}
+                          >
+                            重新加载
+                          </button>
+                        )}
+                      </>
+                    ) : drumStatus === "error" ? (
+                      <>
+                        <h2>鼓谱生成失败</h2>
+                        <p className="hero-detail">贝斯谱不受影响，可以直接重试。</p>
+                        {(drumTask?.error || drumActionError) && (
+                          <pre className="error drum-error">
+                            {drumTask?.error || drumActionError}
+                          </pre>
+                        )}
+                        <button
+                          className="primary hero-button"
+                          type="button"
+                          disabled={drumActionBusy}
+                          onClick={() => void startDrumJob()}
+                        >
+                          {drumActionBusy ? "提交中…" : "重试"}
+                        </button>
+                        <p className="hero-hint">
+                          鼓谱按 4/4、16 分网格记谱，不处理三连音、摇摆和 32 分滚奏。
+                        </p>
+                      </>
+                    ) : drumStatus === "cancelled" ? (
+                      <>
+                        <h2>鼓谱生成已取消</h2>
+                        <p className="hero-detail">
+                          贝斯谱不受影响，可以重新生成。
+                        </p>
+                        {drumActionError && (
+                          <pre className="error drum-error">{drumActionError}</pre>
+                        )}
+                        <button
+                          className="primary hero-button"
+                          type="button"
+                          disabled={drumActionBusy}
+                          onClick={() => void startDrumJob()}
+                        >
+                          {drumActionBusy ? "提交中…" : "重新生成"}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <h2>生成鼓谱</h2>
+                        <p className="hero-detail">
+                          基于分轨鼓轨单独转写，不影响已完成的贝斯谱。生成期间仍可切换到贝斯谱继续查看、播放和导出。
+                        </p>
+                        <p className="hero-hint">
+                          第一版按 4/4、16 分网格记谱，不处理三连音、摇摆、32 分滚奏与装饰音。
+                        </p>
+                        {drumActionError && (
+                          <pre className="error drum-error">{drumActionError}</pre>
+                        )}
+                        <button
+                          className="primary hero-button"
+                          type="button"
+                          disabled={drumActionBusy}
+                          onClick={() => void startDrumJob()}
+                        >
+                          {drumActionBusy ? "提交中…" : "生成鼓谱"}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ) : job?.status === "done" ? (
+                  scoreLoadError ? (
+                    <div className="hero drum-panel">
+                      <h2>贝斯谱加载失败</h2>
+                      <pre className="error drum-error">{scoreLoadError}</pre>
+                      <button
+                        className="primary hero-button"
+                        type="button"
+                        onClick={() => jobId && void loadScore(jobId, "bass")}
+                      >
+                        重新加载
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="pending-note">正在加载谱面…</p>
+                  )
+                ) : pendingFile ? (
                   <p className="pending-note">
                     {inputMode === "bass" ? "已选择贝斯轨" : "已选择"} “
                     {pendingFile.name}”，点上方「开始转谱」后开始处理。
