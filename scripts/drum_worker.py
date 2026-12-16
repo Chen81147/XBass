@@ -16,6 +16,7 @@ import argparse
 import gc
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -92,6 +93,89 @@ def maybe_hf_offline() -> None:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 
+def total_ram_gb() -> float:
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3
+            ).stdout.strip()
+            if out:
+                return int(out) / (1024**3)
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024**2)
+    except Exception:  # noqa: BLE001
+        pass
+    return 16.0
+
+
+def auto_chunk_seconds() -> float:
+    """Keep each model pass well below the worker memory watchdog.
+
+    The drum model's attention cost grows quadratically with the chunk length,
+    so a full 6-minute song can allocate many gigabytes at once. Short chunks
+    are slower but safe on 16 GB machines.
+    """
+    ram = total_ram_gb()
+    if ram >= 32:
+        return 90.0
+    if ram >= 24:
+        return 60.0
+    return 30.0
+
+
+def chunk_starts(total: float, chunk: float, overlap: float) -> list[float]:
+    if total <= chunk:
+        return [0.0]
+    step = max(1.0, chunk - overlap)
+    starts: list[float] = []
+    start = 0.0
+    while True:
+        starts.append(start)
+        if start + chunk >= total - 0.5:
+            break
+        start += step
+    # Avoid a tiny final sliver that costs a full model pass for almost no audio.
+    min_tail = max(8.0, min(20.0, chunk * 0.25))
+    if len(starts) > 1 and total - starts[-1] < min_tail:
+        starts[-1] = max(starts[-2] + 1.0, total - min_tail)
+    return starts
+
+
+def dedupe_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop duplicate hits of the same drum/key within 35 ms (boundary safety)."""
+    ordered = sorted(hits, key=lambda hit: (float(hit["onset"]), int(hit["pitch"])))
+    kept: list[dict[str, Any]] = []
+    for hit in ordered:
+        duplicate = False
+        for prev in reversed(kept[-12:]):
+            if (
+                int(prev["pitch"]) == int(hit["pitch"])
+                and abs(float(prev["onset"]) - float(hit["onset"])) <= 0.035
+            ):
+                if float(hit.get("velocity", 0.0)) > float(prev.get("velocity", 0.0)):
+                    prev.update(hit)
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(dict(hit))
+    return kept
+
+
+def empty_cache() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if hasattr(torch, "mps") and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def start_memory_monitor(limit_mb: float) -> threading.Event:
     stop = threading.Event()
 
@@ -159,6 +243,16 @@ def main() -> int:
         type=float,
         default=float(os.environ.get("XBASS_MAX_WORKER_MB") or DEFAULT_MAX_RSS_MB),
     )
+    parser.add_argument(
+        "--chunk-seconds",
+        type=float,
+        default=float(os.environ.get("XBASS_DRUM_CHUNK_SECONDS") or 0.0),
+    )
+    parser.add_argument(
+        "--overlap-seconds",
+        type=float,
+        default=float(os.environ.get("XBASS_DRUM_CHUNK_OVERLAP_SECONDS") or 0.0),
+    )
     args = parser.parse_args()
 
     started = time.time()
@@ -200,42 +294,94 @@ def main() -> int:
         raise RuntimeError(
             f"鼓轨采样率 {sr} Hz 低于 {MIN_SOURCE_RATE} Hz，鼓点模型无法识别高频鼓件"
         )
-    stage("audio", 1.0, f"音频 {seconds:.0f}s · {sr // 1000} kHz", force=True)
-    emit("audio", seconds=round(seconds, 2), chunks=1)
+    chunk = args.chunk_seconds or auto_chunk_seconds()
+    chunk = max(5.0, min(chunk, max(5.0, seconds)))
+    overlap = args.overlap_seconds or min(6.0, max(2.0, chunk * 0.15))
+    overlap = max(0.5, min(overlap, max(0.5, chunk - 1.0)))
+    starts = chunk_starts(seconds, chunk, overlap)
+    stage(
+        "audio",
+        1.0,
+        f"音频 {seconds:.0f}s · {sr // 1000} kHz · {len(starts)} 段",
+        force=True,
+    )
+    emit("audio", seconds=round(seconds, 2), chunks=len(starts))
     print(
-        f"drum-worker: {seconds:.1f}s at {sr} Hz on {device} -> {audio_path.name}",
+        f"drum-worker: {seconds:.1f}s at {sr} Hz on {device} -> {audio_path.name}; "
+        f"{len(starts)} chunk(s) of {chunk:.0f}s, overlap {overlap:.1f}s",
         flush=True,
     )
 
-    stage("transcribe", 0.05, "识别鼓点中", force=True)
     # Keep a short floor so the bar never sits at zero while the model runs.
-    stage("transcribe", 0.15, "识别鼓点中（底鼓 / 军鼓 / 镲片 / 通鼓）", force=True)
-    hits = drums.transcribe(audio.samples, sr)
+    stage("transcribe", 0.02, "识别鼓点中", force=True)
+    stage("transcribe", 0.05, "识别鼓点中（底鼓 / 军鼓 / 镲片 / 通鼓）", force=True)
+    raw_hits: list[dict[str, Any]] = []
+    infos: list[dict[str, Any]] = []
+    total_chunks = len(starts)
+    if total_chunks == 1:
+        chunk_hits = drums.transcribe(audio.samples, sr)
+        infos.append(dict(getattr(drums, "last_info", {}) or {}))
+        for hit in chunk_hits:
+            raw_hits.append(dict(hit))
+        empty_cache()
+    else:
+        samples = audio.samples
+        for index, start in enumerate(starts):
+            end = min(seconds, start + chunk)
+            if end - start < 0.25:
+                continue
+            lo = max(0, int(round(start * sr)))
+            hi = min(len(samples), int(round(end * sr)))
+            if hi <= lo:
+                continue
+            frac = index / total_chunks
+            stage(
+                "transcribe",
+                frac,
+                f"第 {index + 1}/{total_chunks} 段 · 识别鼓点中",
+                force=True,
+            )
+            chunk_hits = drums.transcribe(samples[lo:hi], sr)
+            infos.append(dict(getattr(drums, "last_info", {}) or {}))
+            # Each chunk owns the middle of its overlap with its neighbours;
+            # discarding the first/last half-overlap avoids boundary artefacts.
+            keep_lo = 0.0 if index == 0 else overlap / 2.0
+            keep_hi = (end - start) if index == total_chunks - 1 else max(
+                keep_lo, (end - start) - overlap / 2.0
+            )
+            for hit in chunk_hits:
+                local = float(hit["onset"])
+                if local < keep_lo or local >= keep_hi:
+                    continue
+                raw_hits.append(
+                    {
+                        "onset": round(start + local, 4),
+                        "pitch": int(hit["pitch"]),
+                        "velocity": round(float(hit.get("velocity", 0.8)), 3),
+                    }
+                )
+            print(
+                f"drum chunk {index + 1}/{total_chunks} "
+                f"({start:.0f}-{end:.0f}s): {len(chunk_hits)} hits",
+                flush=True,
+            )
+            empty_cache()
+        del samples
     del audio
-    gc.collect()
-    try:
-        import torch
-
-        if hasattr(torch, "mps") and torch.backends.mps.is_available():
-            torch.mps.empty_cache()
-        if hasattr(torch, "cuda") and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:  # noqa: BLE001
-        pass
-    stage("transcribe", 1.0, f"识别到 {len(hits)} 个鼓点", force=True)
-
+    empty_cache()
     hits = sorted(
-        (
-            {
-                "onset": round(float(hit["onset"]), 4),
-                "pitch": int(hit["pitch"]),
-                "velocity": round(float(hit.get("velocity", 0.8)), 3),
-            }
-            for hit in hits
-        ),
+        dedupe_hits(raw_hits),
         key=lambda hit: (hit["onset"], hit["pitch"]),
     )
-    info = getattr(drums, "last_info", {}) or {}
+    stage("transcribe", 1.0, f"识别到 {len(hits)} 个鼓点", force=True)
+
+    models = [info.get("model") for info in infos if info.get("model")]
+    model = max(set(models), key=models.count) if models else None
+    routers = [float(info["router"]) for info in infos if info.get("router") is not None]
+    info = {
+        "model": model,
+        "router": round(sum(routers) / len(routers), 4) if routers else None,
+    }
 
     stage("save", 0.3, "写出鼓谱 MIDI", force=True)
     midi_path = out_dir / "drums.mid"
@@ -267,7 +413,7 @@ def main() -> int:
         hits=len(hits),
         tracks=[{"name": "Drums", "notes": len(hits)}],
         notes=len(hits),
-        chunks=1,
+        chunks=len(starts),
         elapsed=round(elapsed, 1),
         model=info.get("model"),
     )

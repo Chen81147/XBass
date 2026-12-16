@@ -860,6 +860,28 @@ function exportBaseName(job: Job | null, jobId: string | null): string {
   return title || jobId || "score";
 }
 
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 15000,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (e) {
+    if (controller.signal.aborted) {
+      throw new Error("请求超时，请确认本地服务仍在运行后重试");
+    }
+    if (e instanceof TypeError) {
+      throw new Error("无法连接本地服务，请确认后端仍在运行后重试");
+    }
+    throw e;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 // alphaTab only opens the browser print dialog. To hand the user a real file we
 // render the score off-screen in A4 page layout, rasterise each page and wrap
 // the images in a PDF. Rasterising keeps CJK titles intact: embedding text
@@ -1103,6 +1125,7 @@ export default function App() {
   const [scoreLoadError, setScoreLoadError] = useState<string | null>(null);
   const [drumActionError, setDrumActionError] = useState<string | null>(null);
   const [drumActionBusy, setDrumActionBusy] = useState(false);
+  const drumActionRef = useRef(false);
   const [score, setScore] = useState<any>(null);
   const [selected, setSelected] = useState<any>(null);
   const [fret, setFret] = useState(0);
@@ -2092,7 +2115,11 @@ export default function App() {
 
   const refreshCurrentJob = useCallback(async (id: string): Promise<Job | null> => {
     try {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(id)}`);
+      const res = await fetchWithTimeout(
+        `/api/jobs/${encodeURIComponent(id)}`,
+        {},
+        8000,
+      );
       if (!res.ok) return null;
       const next = (await res.json()) as Job;
       if (jobIdRef.current !== id) return next;
@@ -2106,14 +2133,16 @@ export default function App() {
 
   const startDrumJob = useCallback(async () => {
     const id = jobIdRef.current;
-    if (!id || drumActionBusy) return;
+    if (!id || drumActionRef.current) return;
+    drumActionRef.current = true;
     setDrumActionBusy(true);
     setDrumActionError(null);
     setError(null);
     try {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(id)}/drums`, {
-        method: "POST",
-      });
+      const res = await fetchWithTimeout(
+        `/api/jobs/${encodeURIComponent(id)}/drums`,
+        { method: "POST" },
+      );
       if (!res.ok) {
         const raw = await res.text();
         let detail = raw;
@@ -2140,19 +2169,21 @@ export default function App() {
       const message = e instanceof Error ? e.message : String(e);
       setDrumActionError(message);
       setError(`生成鼓谱失败：${message}`);
-      await refreshCurrentJob(id);
+      void refreshCurrentJob(id);
     } finally {
+      drumActionRef.current = false;
       setDrumActionBusy(false);
     }
-  }, [drumActionBusy, refreshCurrentJob]);
+  }, [refreshCurrentJob]);
 
   const cancelDrumJob = useCallback(async () => {
     const id = jobIdRef.current;
-    if (!id || drumActionBusy) return;
+    if (!id || drumActionRef.current) return;
+    drumActionRef.current = true;
     setDrumActionBusy(true);
     setDrumActionError(null);
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/jobs/${encodeURIComponent(id)}/drums/cancel`,
         { method: "POST" },
       );
@@ -2165,10 +2196,12 @@ export default function App() {
       const message = e instanceof Error ? e.message : String(e);
       setDrumActionError(message);
       setError(`取消鼓谱生成失败：${message}`);
+      void refreshCurrentJob(id);
     } finally {
+      drumActionRef.current = false;
       setDrumActionBusy(false);
     }
-  }, [drumActionBusy, refreshCurrentJob]);
+  }, [refreshCurrentJob]);
 
   const pollJob = useCallback(
     (id: string) => {
@@ -4156,9 +4189,9 @@ export default function App() {
                       <>
                         <h2>鼓谱生成失败</h2>
                         <p className="hero-detail">贝斯谱不受影响，可以直接重试。</p>
-                        {(drumTask?.error || drumActionError) && (
+                        {(drumActionError || drumTask?.error) && (
                           <pre className="error drum-error">
-                            {drumTask?.error || drumActionError}
+                            {drumActionError || drumTask?.error}
                           </pre>
                         )}
                         <button
