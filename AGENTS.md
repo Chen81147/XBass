@@ -43,16 +43,18 @@ cp .env.example .env
 .venv/bin/python scripts/dev.py --status   # 只读：每个端口属于谁
 .venv/bin/python scripts/dev.py --stop     # 只停本脚本启动的进程
 .venv/bin/python scripts/dev.py --restart
-# http://localhost:5173
+# http://localhost:6173
 ```
 
-`scripts/dev.py` 在 8000/8001/8002 里挑一个没被别的 XDrumer 占用的后端端口（安装版常驻
-8000 时用 8001），通过 `XDRUMER_API` 传给 Vite，pid 和日志写在 `.cache/xdrumer-dev/`。
-手动起两个终端也可以：Vite 的 `/api` 默认指向 `127.0.0.1:8000`，可用 `XDRUMER_API`
+`scripts/dev.py` 在 9000/9001/9002 里挑一个没被别的 XDrumer 占用的后端端口，通过
+`XDRUMER_API` 传给 Vite，pid 和日志写在 `.cache/xdrumer-dev/`。
+手动起两个终端也可以：Vite 的 `/api` 默认指向 `127.0.0.1:9000`，可用 `XDRUMER_API`
 覆盖；`vite.config.ts` 在端口/后端不对时会打印警告。
 
-端口约定：正式使用（`scripts/launch_app.py` / 安装包）只占 **一个** 端口，候选
-8000→8001→8002；Vite `:5173` 只是开发期热更新。不要新增常驻端口，也不要把它写死。
+端口约定：XBass 安装版使用 8000–8002，不要占用；XDrumer 使用独立端口段——开发后端和
+正式启动器（`scripts/launch_app.py` / 安装包）候选 9000→9001→9002，Vite `:6173` 只是
+开发期热更新。`launch_app.py` 扫描列表保留 8000–8004/8765 以复用或停止旧版 XDrumer，
+但 `_health` 只认 `service == "xdrumer"`，不会动 XBass。不要新增常驻端口，也不要回到 8000 段。
 
 后端在 import 时自动加载仓库根目录 `.env`。环境变量重点：
 
@@ -128,7 +130,7 @@ ffmpeg 下载到 `XDRUMER_HOME`；`/api/transcribe` 在组件 ready 前返回 40
 - 能用非浏览器手段验证的先做：`npm run typecheck`、`npm run build`、curl 打接口、读日志。
 - 需要真实听感、需要看动画，或 headless 下复现不出来时，**停下来告诉用户**，让用户自己点；
   不要擅自开可见窗口。
-- 不要启动/停止/占用用户已经在跑的服务：安装版后端常驻 8000，Vite 同时只跑一个；
+- 不要启动/停止/占用用户已经在跑的服务：XBass 安装版后端常驻 8000，Vite 同时只跑一个（XDrumer 开发用 6173）；
   不要 `kill` 不是你启动的进程。开发服务器用 `scripts/dev.py`（`--status` 只读），
   需要额外端口时选空闲端口，用完停掉。
 - 自己起的临时服务、临时脚本、Playwright profile 用完即删（放系统临时目录，不要进仓库）；
@@ -254,7 +256,7 @@ node scripts/e2e.mjs
   `XDRUMER_FFMPEG` / 组件目录里的二进制，只有都缺失时才查系统 PATH；webm/opus 也走同一路径。
 - 后端启动时如果 `app/web/dist/index.html` 存在，会在所有 API 路由之后挂载 `/`
   托管静态文件，并对无扩展名路径回退 `index.html`（`_SPAStaticFiles`）；
-  `/api/*` 和带扩展名的缺失文件仍返回 404。开发模式仍然用 Vite `:5173` + `/api` 代理，
+  `/api/*` 和带扩展名的缺失文件仍返回 404。开发模式仍然用 Vite `:6173` + `/api` 代理，
   两者互不影响。`scripts/launch_app.py` 依赖这个 mount 打开 `--app` 独立窗口，
   状态写在 `.cache/xdrumer-app/server.json`，只停止自己启动的后端。
 - `/api/projects/{id}/gp` 优先返回 `drums.edited.gp`，其次 `drums.gp`。浏览器里改歌曲名/作者

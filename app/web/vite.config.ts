@@ -4,12 +4,11 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { alphaTab } from "@coderline/alphatab-vite";
 
-// scripts/dev.py writes the backend port it picked; the packaged app keeps a
-// backend on :8000, so a hardcoded proxy would silently talk to that install
-// instead of this checkout.
+// XBass keeps the 8000 range; XDrumer dev uses backend 9000-9002 and Vite 6173.
+// scripts/dev.py may shift the backend to 9001/9002, so read its state file.
 const DEV_STATE = fileURLToPath(new URL("../../.cache/xdrumer-dev/server.json", import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
-const DEFAULT_API = "http://127.0.0.1:8000";
+const DEFAULT_API = "http://127.0.0.1:9000";
 
 function apiTarget(): string {
   const fromEnv = process.env.XDRUMER_API?.trim();
@@ -58,7 +57,7 @@ export default defineConfig(() => {
   return {
     plugins: [react(), alphaTab(), apiIdentityPlugin(target)],
     server: {
-      port: 5173,
+      port: 6173,
       // Silently moving to 5174 is how "extra ports" appear; fail loudly instead.
       strictPort: true,
       proxy: {

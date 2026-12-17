@@ -103,20 +103,20 @@ cp .env.example .env
 .venv/bin/python scripts/dev.py --status
 .venv/bin/python scripts/dev.py --stop
 .venv/bin/python scripts/dev.py --restart
-# 打开 http://localhost:5173
+# 打开 http://localhost:6173
 ```
 
-- 后端在 8000/8001/8002 里选一个没被别的 XDrumer 占用的端口（安装版常驻 8000 时用 8001），
+- 后端在 9000/9001/9002 里选一个没被别的 XDrumer 占用的端口（与 XBass 的 8000 段隔离），
   并通过 `XDRUMER_API` 告诉 Vite 代理到哪
 - 两个进程的 pid 记录在 `.cache/xdrumer-dev/server.json`，日志在 `.cache/xdrumer-dev/*.log`
 - `--status` 只读，能看出每个端口属于本仓库还是别的安装
-- 想手动开两个终端也可以，Vite 的 `/api` 默认指向 `127.0.0.1:8000`：
+- 想手动开两个终端也可以，Vite 的 `/api` 默认指向 `127.0.0.1:9000`：
 
 ```bash
 # 终端 1
-cd app/backend && .venv/bin/uvicorn main:app --reload --port 8000
-# 终端 2（后端端口不是 8000 时用 XDRUMER_API 指过去）
-cd app/web && XDRUMER_API=http://127.0.0.1:8001 npm run dev
+cd app/backend && .venv/bin/uvicorn main:app --reload --port 9000
+# 终端 2（后端端口不是 9000 时用 XDRUMER_API 指过去）
+cd app/web && XDRUMER_API=http://127.0.0.1:9000 npm run dev
 ```
 
 ### 应用模式（独立窗口，无地址栏）
@@ -128,14 +128,14 @@ cd app/web && npm run build && cd ../..
 .venv/bin/python scripts/launch_app.py
 ```
 
-- 自动选空闲端口（8000 → 8001 → 8002），等 `/api/health` 就绪后再开窗口
+- 自动选空闲端口（9000 → 9001 → 9002），等 `/api/health` 就绪后再开窗口
 - 优先使用 Chrome / Edge / Chromium 的 `--app` 模式，没有则退回默认浏览器
 - 再次运行会复用同版本后端；检测到同目录旧版本会先停止再重启
 - 关闭窗口不会结束后台服务；需要结束时用 `--stop`（有任务运行时会拒绝）
 - `--dry-run` 只打印将要执行的命令；`--stop` 按端口定位本安装的后端，
   状态文件丢失也能停（有任务运行时拒绝，加 `--force` 强制）
 
-端口约定：正式使用时整个应用只占 **一个** 端口；开发模式才额外运行 Vite `:5173`。
+端口约定：XBass 安装版使用 8000–8002；XDrumer 使用独立端口段（应用模式后端 9000–9002，开发模式后端同为 9000–9002 并额外运行 Vite `:6173`），互不占用。
 
 分发安装包（macOS arm64 / Windows x64）见 [`docs/PACKAGING.md`](docs/PACKAGING.md)。
 默认 **slim 包**首次启动在网页里下载推理引擎、模型、Node 和 ffmpeg，之后离线使用：
@@ -175,7 +175,7 @@ npm run gp7 -- ../../data/output/drums.alphatex ../../data/output/drums.gp
 
 ### 浏览器
 
-1. 打开 `http://localhost:5173`，拖入或选择音频（mp3 / wav / flac / m4a / aac / ogg / aiff / webm 等）
+1. 打开 `http://localhost:6173`，拖入或选择音频（mp3 / wav / flac / m4a / aac / ogg / aiff / webm 等）
 2. 点击「开始转谱」，等待五个阶段完成；需要排查时可展开「任务日志」
 3. 完成后可在「乐谱信息」修改歌曲名 / 作者，在「设置」里调分轨试听与谱面联动
 4. 顶部走带栏支持播放/暂停、循环、速度（0.5/0.75/1/1.25/1.5/1.75/2）、节拍器、预备拍
@@ -189,11 +189,11 @@ npm run gp7 -- ../../data/output/drums.alphatex ../../data/output/drums.gp
 
 ```bash
 # 上传并创建任务（自动分轨）
-curl -F "file=@data/input/your-song.wav" http://127.0.0.1:8000/api/transcribe
+curl -F "file=@data/input/your-song.wav" http://127.0.0.1:9000/api/transcribe
 # -> {"jobId":"your-song.wav"}（项目文件夹名，取自上传文件名）
 
 # 轮询任务状态
-curl http://127.0.0.1:8000/api/jobs/your-song.wav
+curl http://127.0.0.1:9000/api/jobs/your-song.wav
 ```
 
 主要接口：

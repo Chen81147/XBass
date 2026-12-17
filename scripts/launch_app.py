@@ -11,7 +11,7 @@ This is the development/portable launcher. It can:
 
 Examples:
   .venv/bin/python scripts/launch_app.py
-  .venv/bin/python scripts/launch_app.py --url http://127.0.0.1:5173
+  .venv/bin/python scripts/launch_app.py --url http://127.0.0.1:6173
   .venv/bin/python scripts/launch_app.py --dry-run
   .venv/bin/python scripts/launch_app.py --stop
 """
@@ -89,8 +89,14 @@ LOG_FILE = (
 )
 VERSION = _app_version()
 PACKAGED = (ROOT / "runtime").is_dir()
-VITE_URL = "http://127.0.0.1:5173"
+VITE_URL = "http://127.0.0.1:6173"
 HOST = "127.0.0.1"
+# XBass keeps the 8000 range. XDrumer picks from its own candidates; legacy
+# 8000-8004/8765 stay in the scan list so older XDrumer backends can still be
+# reused or stopped, but XBass (service="xbass") is never touched.
+PORT_CANDIDATES = (9000, 9001, 9002)
+LEGACY_PORTS = (8000, 8001, 8002, 8003, 8004, 8765)
+SCAN_PORTS = (*LEGACY_PORTS, *PORT_CANDIDATES)
 # A freshly extracted package is a cold start: Windows Defender scans the 4800+
 # files of ``runtime/`` on first execution, which pushed startup past 90s on a
 # test machine and made the launcher abandon a perfectly healthy backend.
@@ -166,7 +172,7 @@ def _pick_port(preferred: int | None = None, avoid: set[int] | None = None) -> i
     avoid = avoid or set()
     if preferred is not None:
         return preferred
-    for port in (8000, 8001, 8002):
+    for port in PORT_CANDIDATES:
         if port in avoid:
             continue
         if _port_free(port):
@@ -246,9 +252,9 @@ def _scan_backends(
             ports.append(int(state["port"]))
     except (TypeError, ValueError):
         pass
-    # 8765 and 8003/8004 are never picked any more; they stay in the scan so a
-    # backend left behind by an older build can still be reused or stopped.
-    for port in (8000, 8001, 8002, 8003, 8004, 8765):
+    # Legacy ports stay in the scan so a backend left behind by an older
+    # XDrumer build can still be reused or stopped.
+    for port in SCAN_PORTS:
         if port not in ports:
             ports.append(port)
 
@@ -761,9 +767,9 @@ def _stop(args: argparse.Namespace) -> int:
             ports.append(int(state["port"]))
     except (TypeError, ValueError):
         pass
-    # Same legacy scan as _scan_backends: stopping must still find backends
-    # that older builds started on 8003/8004/8765.
-    for port in (8000, 8001, 8002, 8003, 8004, 8765):
+    # Same scan as _scan_backends: stopping must still find backends that
+    # older builds started on legacy ports.
+    for port in SCAN_PORTS:
         if port not in ports:
             ports.append(port)
 
@@ -952,7 +958,7 @@ def main() -> int:
     if lock is None:
         # Another launcher is booting; wait on anything it could have picked,
         # including ports only older builds used.
-        picked = _wait_for_any(list(foreign) + [8000, 8001, 8002, 8003, 8004, 8765], 90.0)
+        picked = _wait_for_any(list(foreign) + list(SCAN_PORTS), 90.0)
         if picked is not None:
             return _attach(picked, args)
         _say("另一个 XDrumer 启动器正在启动后台服务，请稍后重试。")

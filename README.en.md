@@ -85,19 +85,19 @@ For daily use, app mode is recommended (only one port). Use dev mode when changi
 .venv/bin/python scripts/dev.py --status
 .venv/bin/python scripts/dev.py --stop
 .venv/bin/python scripts/dev.py --restart
-# Open http://localhost:5173
+# Open http://localhost:6173
 ```
 
-- The backend picks an unused port from 8000/8001/8002 (when a packaged build occupies 8000, it uses 8001) and tells Vite where to proxy through `XDRUMER_API`
+- The backend picks an unused port from 9000/9001/9002 (separate from XBass's 8000 range) and tells Vite where to proxy through `XDRUMER_API`
 - Both PIDs are recorded in `.cache/xdrumer-dev/server.json`; logs are in `.cache/xdrumer-dev/*.log`
 - `--status` is read-only and shows whether each port belongs to this checkout or another installation
-- You can also use two terminals; Vite's `/api` still points to `127.0.0.1:8000` by default:
+- You can also use two terminals; Vite's `/api` points to `127.0.0.1:9000` by default:
 
 ```bash
 # Terminal 1
-cd app/backend && .venv/bin/uvicorn main:app --reload --port 8000
-# Terminal 2 (point XDRUMER_API at the backend if it is not on 8000)
-cd app/web && XDRUMER_API=http://127.0.0.1:8001 npm run dev
+cd app/backend && .venv/bin/uvicorn main:app --reload --port 9000
+# Terminal 2 (point XDRUMER_API at the backend if it is not on 9000)
+cd app/web && XDRUMER_API=http://127.0.0.1:9000 npm run dev
 ```
 
 ### App mode (standalone window, no address bar)
@@ -109,13 +109,13 @@ cd app/web && npm run build && cd ../..
 .venv/bin/python scripts/launch_app.py
 ```
 
-- Automatically picks a free port (8000 → 8001 → 8002) and opens the window after `/api/health` is ready
+- Automatically picks a free port (9000 → 9001 → 9002) and opens the window after `/api/health` is ready
 - Prefers Chrome / Edge / Chromium `--app` mode, falling back to the default browser
 - Reuses a backend of the same version; stops an older version in the same directory first
 - Closing the window does not stop the background service; use `--stop` to stop it (refuses while jobs are running)
 - `--dry-run` only prints the commands that would run; `--stop` locates this installation's backend by port, so it still works if the state file is lost (refuses while jobs are running; use `--force` to override)
 
-Port convention: production use occupies exactly **one** port; dev mode adds Vite `:5173`.
+Port convention: the installed XBass uses the 8000–8002 range while XDrumer uses its own range (app and dev backends pick 9000–9002; dev mode adds Vite `:6173`), so the two never compete.
 
 To distribute builds (macOS arm64 / Windows x64), see [`docs/PACKAGING.md`](docs/PACKAGING.md).
 The default **slim** build downloads the inference engine, models, Node, and ffmpeg on first launch, then works offline:
@@ -155,7 +155,7 @@ npm run gp7 -- ../../data/output/drums.alphatex ../../data/output/drums.gp
 
 ### Browser
 
-1. Open `http://localhost:5173`, then drag in or choose audio (mp3 / wav / flac / m4a / aac / ogg / aiff / webm, etc.)
+1. Open `http://localhost:6173`, then drag in or choose audio (mp3 / wav / flac / m4a / aac / ogg / aiff / webm, etc.)
 2. Click "开始转谱" (start) and wait for the five stages; expand "任务日志" (job log) if you need to troubleshoot
 3. When finished, edit song title/artist under "乐谱信息" (score info), or adjust stem preview and score-follow under "设置" (settings)
 4. The transport supports play/pause, loop, speed (0.5/0.75/1/1.25/1.5/1.75/2), metronome, and count-in
@@ -168,11 +168,11 @@ The drum score is read-only: no string/fret editing or transposition. Old XBass 
 
 ```bash
 # Upload and create a job (automatic separation)
-curl -F "file=@data/input/your-song.wav" http://127.0.0.1:8000/api/transcribe
+curl -F "file=@data/input/your-song.wav" http://127.0.0.1:9000/api/transcribe
 # -> {"jobId":"your-song.wav"} (project folder name, derived from the uploaded filename)
 
 # Poll job status
-curl http://127.0.0.1:8000/api/jobs/your-song.wav
+curl http://127.0.0.1:9000/api/jobs/your-song.wav
 ```
 
 Main endpoints:

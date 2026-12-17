@@ -590,7 +590,7 @@ README_MAC = """XDrumer 使用说明
 
    如果仍然提示服务在运行（例如手动启动过），用：
 
-   lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
+   lsof -ti tcp:9000-9004 | xargs kill 2>/dev/null
 
 7. 升级：把新版本拖进 Applications 覆盖即可；新版首次打开会自动重启旧后台，
    让新代码生效。

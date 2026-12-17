@@ -303,7 +303,7 @@ for p in (DATA_INPUT, DATA_OUTPUT, PROJECTS, LOGS):
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=["http://localhost:6173", "http://127.0.0.1:6173"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -2477,7 +2477,7 @@ def delete_project(job_id: str) -> dict[str, str]:
 # --------------------------------------------------------------------------- web app
 
 # Serve the built frontend from the same origin as the API. Development still
-# uses Vite on :5173 with its /api proxy; this mount only exists once
+# uses Vite on :6173 with its /api proxy; this mount only exists once
 # app/web/dist has been built (the desktop launcher relies on it).
 class _SPAStaticFiles(StaticFiles):
     @staticmethod

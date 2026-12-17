@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Start the XDrumer dev servers (FastAPI + Vite) with one command.
 
-Ports used to be confusing: the packaged app keeps a backend on :8000, so a
-dev backend had to move to :8001 while Vite kept proxying ``/api`` to :8000 and
-silently showed the packaged app. This script owns both processes:
+XBass (installed/packaged) keeps its backend on the 8000 range, so XDrumer dev
+uses its own backend range 9000-9002 and Vite :6173 and never competes with it.
+This script owns both processes:
 
   * picks a backend port that no other XDrumer install is using;
   * hands it to Vite through ``XDRUMER_API`` (``vite.config.ts`` reads it);
   * records both pids in ``.cache/xdrumer-dev/server.json`` and a log per process;
   * ``--status`` is read-only, ``--stop`` only kills what it started,
-    ``--restart`` force-restarts the dev pair (including a repo Vite on 5173).
+    ``--restart`` force-restarts the dev pair (including a repo Vite on 6173).
 
 Examples:
   .venv/bin/python scripts/dev.py
@@ -46,9 +46,9 @@ BACKEND_LOG = CACHE_DIR / "backend.log"
 VITE_LOG = CACHE_DIR / "vite.log"
 
 HOST = "127.0.0.1"
-WEB_PORT = 5173
+WEB_PORT = 6173
 WEB_URL = f"http://localhost:{WEB_PORT}"
-CANDIDATE_PORTS = (8000, 8001, 8002)
+CANDIDATE_PORTS = (9000, 9001, 9002)
 START_TIMEOUT = 120.0
 WEB_TIMEOUT = 90.0
 

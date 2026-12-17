@@ -212,7 +212,7 @@ SHA256），下载源默认 `https://hf-mirror.com`，可用 `HF_ENDPOINT` / `HF
 ```bash
 "/Applications/XDrumer.app/Contents/MacOS/XDrumer" --stop --force
 # 状态文件丢失时兜底：
-lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
+lsof -ti tcp:9000-9004 | xargs kill 2>/dev/null
 ```
 
   必须走 app 内的 `Contents/MacOS/XDrumer` 启动器：它会 export `XDRUMER_HOME`。
@@ -220,10 +220,11 @@ lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
   app 包内找 `server.json`，打印“没有在运行”却什么都没停。
   `launch_app.py` 现在在打包形态下会自解析默认 `XDRUMER_HOME`，`--stop` 也会用
   `lsof` 按端口找监听进程并校验 cmdline，所以删掉 `server.json` 也能停。
-- 覆盖安装后旧后台仍占着 8000 时，新启动器会把同 root/同 home 但版本不同的
+- 覆盖安装后旧后台仍占着原端口时，新启动器会把同 root/同 home 但版本不同的
   实例判定为 `restart`，先停掉再起新进程；不同 home 的实例视为 `foreign`，不打扰。
-- 安装包只会占一个端口：候选是 8000 → 8001 → 8002，8765 只留在 `--stop`
-  的扫描列表里，用于清理老版本留下的后台，不会被新启动器选中。
+- 安装包只会占一个端口：候选是 9000 → 9001 → 9002，与 XBass 的 8000–8002 隔离；
+  8000–8004 与 8765 只留在 `--stop`/复用扫描列表里，用于清理旧版本留下的后台，
+  不会被新启动器选中，且健康检查只认 `service == "xdrumer"`，不会动 XBass。
 
 ### Windows 细节
 
