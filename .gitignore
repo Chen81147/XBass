@@ -37,3 +37,4 @@ vendor/*
 # Local env
 .env
 .env.local
+.workbuddy
