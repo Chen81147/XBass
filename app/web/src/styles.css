@@ -471,6 +471,10 @@ button.primary:hover:not(:disabled) {
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease;
 }
 
 .transport-option:hover:not(:disabled) {
@@ -483,6 +487,7 @@ button.primary:hover:not(:disabled) {
   border-color: transparent;
   background: var(--accent-soft);
   color: var(--blue-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 18%, transparent);
 }
 
 .speed-menu {
@@ -494,7 +499,7 @@ button.primary:hover:not(:disabled) {
   align-items: center;
   gap: 4px;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
@@ -503,6 +508,10 @@ button.primary:hover:not(:disabled) {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease;
 }
 
 .speed-trigger:hover:not(:disabled) {
@@ -527,6 +536,7 @@ button.primary:hover:not(:disabled) {
   border-color: transparent;
   background: var(--accent-soft);
   color: var(--blue-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 18%, transparent);
 }
 
 .speed-trigger:disabled {
@@ -558,9 +568,9 @@ button.primary:hover:not(:disabled) {
 .transport-timbre-trigger {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
@@ -568,6 +578,10 @@ button.primary:hover:not(:disabled) {
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease;
 }
 
 .transport-timbre-trigger:hover:not(:disabled) {
@@ -580,6 +594,23 @@ button.primary:hover:not(:disabled) {
   border-color: transparent;
   background: var(--accent-soft);
   color: var(--blue-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 18%, transparent);
+}
+
+.timbre-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--blue);
+  box-shadow: 0 0 0 1px color-mix(in srgb, #000 16%, transparent);
+}
+
+.timbre-option-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
 }
 
 .transport-timbre-label {

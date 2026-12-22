@@ -104,12 +104,9 @@ const LAST_JOB_KEY = "xbass:lastJobId";
 const THEME_KEY = "xbass:theme";
 const KEY_PREFIX = "xbass:key:";
 const STAVE_KEY = "xbass:staveProfile";
-const JIANPU_KEY = "xbass:jianpu";
 const PLAYBACK_KEY = "xbass:playback";
 const SIDEBAR_KEY = "xbass:sidebarCollapsed";
 const RAIL_KEY = "xbass:railCollapsed";
-const STEM_HIDDEN_KEY = "xbass:stemHidden";
-const STEM_BAR_KEY = "xbass:stemBarHidden";
 const STEM_SYNC_KEY = "xbass:stemSync";
 const APP_PREFS_KEY = "xbass:preferences";
 const SHORTCUTS_KEY = "xbass:shortcuts";
@@ -192,12 +189,20 @@ const TIMBRES: { program: number; label: string }[] = [
   { program: 38, label: "合成贝斯" },
 ];
 
-const TIMBRE_OPTIONS = [
-  { value: "auto", label: "跟随乐谱" },
-  ...TIMBRES.map((item) => ({ value: String(item.program), label: item.label })),
-];
+const TIMBRE_OPTIONS = TIMBRES.map((item) => ({
+  value: String(item.program),
+  label: item.label,
+}));
 
-const TIMBRE_IDS = new Set(["auto", ...TIMBRES.map((item) => String(item.program))]);
+const TIMBRE_IDS = new Set(TIMBRE_OPTIONS.map((item) => item.value));
+
+const TIMBRE_COLORS: Record<string, string> = {
+  "33": "#5aa2ff",
+  "32": "#f5a524",
+  "35": "#c084fc",
+  "36": "#fb7185",
+  "38": "#2dd4bf",
+};
 
 const DEFAULT_PLAYBACK: PlaybackPrefs = {
   timbre: "33",
@@ -500,14 +505,6 @@ function savedStaveMode(): StaveMode {
   return localStorage.getItem(STAVE_KEY) === "tab" ? "tab" : "scoreTab";
 }
 
-function savedJianpu(): boolean {
-  try {
-    return localStorage.getItem(JIANPU_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
 // Display flags live on the score itself because alphaTab's GP7 exporter and
 // PDF renderer both serialize the score. Keeping them there means the exported
 // GP/PDF matches what is on screen (including numbered notation).
@@ -737,11 +734,6 @@ function transposeScore(score: any, semitones: number) {
   }
 }
 
-type TimbreBase = {
-  tracks: Array<{ playbackInfo: any; program: number }>;
-  automations: Array<{ automation: any; value: number }>;
-};
-
 function forEachInstrumentAutomation(score: any, callback: (automation: any) => void) {
   for (const track of score?.tracks ?? []) {
     for (const staff of track.staves ?? []) {
@@ -760,22 +752,6 @@ function forEachInstrumentAutomation(score: any, callback: (automation: any) => 
   }
 }
 
-function captureTimbreBase(score: any): TimbreBase {
-  const base: TimbreBase = { tracks: [], automations: [] };
-  for (const track of score?.tracks ?? []) {
-    if (track.playbackInfo) {
-      base.tracks.push({
-        playbackInfo: track.playbackInfo,
-        program: track.playbackInfo.program,
-      });
-    }
-  }
-  forEachInstrumentAutomation(score, (automation) => {
-    base.automations.push({ automation, value: automation.value });
-  });
-  return base;
-}
-
 // alphaTab writes the first beat's instrument into a beat automation and the
 // MIDI generator prefers that over track.playbackInfo.program. Updating both
 // is the only way to make the timbre selector actually change the sound.
@@ -786,12 +762,6 @@ function applyTimbreToScore(score: any, program: number) {
   forEachInstrumentAutomation(score, (automation) => {
     automation.value = program;
   });
-}
-
-function restoreTimbreBase(base: TimbreBase | null) {
-  if (!base) return;
-  for (const entry of base.tracks) entry.playbackInfo.program = entry.program;
-  for (const entry of base.automations) entry.automation.value = entry.value;
 }
 
 const TIMBRE_PREVIEW_MS = 2700;
@@ -1275,7 +1245,6 @@ export default function App() {
   const jobIdRef = useRef<string | null>(null);
   const currentKeyRef = useRef("C");
   const lastPositionRef = useRef(0);
-  const timbreBaseRef = useRef<TimbreBase | null>(null);
   const countInTimersRef = useRef<number[]>([]);
   const countInAudioRef = useRef<AudioContext | null>(null);
   const countInTokenRef = useRef(0);
@@ -1334,20 +1303,8 @@ export default function App() {
   );
   const [pdfBusy, setPdfBusy] = useState(false);
   const [stems, setStems] = useState<StemInfo[]>([]);
-  const [hiddenStems, setHiddenStems] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(STEM_HIDDEN_KEY);
-      const list = raw ? (JSON.parse(raw) as unknown) : [];
-      return Array.isArray(list)
-        ? list.filter((name): name is string => typeof name === "string")
-        : [];
-    } catch {
-      return [];
-    }
-  });
-  const [stemBarHidden, setStemBarHidden] = useState(
-    () => localStorage.getItem(STEM_BAR_KEY) === "1",
-  );
+  const [hiddenStems, setHiddenStems] = useState<string[]>([]);
+  const [stemBarHidden, setStemBarHidden] = useState(false);
   const [stemSync, setStemSync] = useState<StemSyncMode>(loadStemSync);
   const [speedOpen, setSpeedOpen] = useState(false);
   const stemMixerRef = useRef<StemMixerHandle | null>(null);
@@ -1366,7 +1323,7 @@ export default function App() {
   const [titleDraft, setTitleDraft] = useState("");
   const [artistDraft, setArtistDraft] = useState("");
   const [staveMode, setStaveMode] = useState<StaveMode>(savedStaveMode);
-  const [jianpu, setJianpu] = useState<boolean>(savedJianpu);
+  const [jianpu, setJianpu] = useState(false);
   const displayPrefsRef = useRef({ staveMode, jianpu });
   const [theme, setTheme] = useState<"dark" | "light">(() =>
     document.documentElement.dataset.theme === "light" ? "light" : "dark",
@@ -1389,7 +1346,6 @@ export default function App() {
     displayPrefsRef.current = { staveMode, jianpu };
     try {
       localStorage.setItem(STAVE_KEY, staveMode);
-      localStorage.setItem(JIANPU_KEY, jianpu ? "1" : "0");
     } catch {
       // Storage is best-effort.
     }
@@ -1842,17 +1798,14 @@ export default function App() {
     localStorage.setItem(RAIL_KEY, railCollapsed ? "1" : "0");
   }, [railCollapsed]);
 
+  // Each project opens with every stem visible, the preview bar shown, and
+  // numbered notation off. In-session toggles are still allowed, but nothing
+  // carries over to the next project or the next launch.
   useEffect(() => {
-    try {
-      localStorage.setItem(STEM_HIDDEN_KEY, JSON.stringify(hiddenStems));
-    } catch {
-      // Storage is best-effort.
-    }
-  }, [hiddenStems]);
-
-  useEffect(() => {
-    localStorage.setItem(STEM_BAR_KEY, stemBarHidden ? "1" : "0");
-  }, [stemBarHidden]);
+    setHiddenStems([]);
+    setStemBarHidden(false);
+    setJianpu(false);
+  }, [jobId]);
 
   useEffect(() => {
     localStorage.setItem(STEM_SYNC_KEY, stemSync);
@@ -1944,12 +1897,8 @@ export default function App() {
       // the saved timbre here is enough for playback to pick it up.
       const tracks: any[] = s.tracks ?? [];
       if (tracks.length > 0) {
-        // Remember the score's own timbre so "跟随乐谱" can restore it.
-        timbreBaseRef.current = captureTimbreBase(s);
-        if (timbreRef.current !== "auto") {
-          const program = Number(timbreRef.current);
-          if (Number.isFinite(program)) applyTimbreToScore(s, program);
-        }
+        const program = Number(timbreRef.current);
+        if (Number.isFinite(program)) applyTimbreToScore(s, program);
       }
       // Treat the loaded score as the source of truth for the key so that an
       // already-transposed edited GP is not shifted twice on reload.
@@ -3077,14 +3026,8 @@ export default function App() {
   );
 
   const resolveAuditionProgram = useCallback((value: string): number => {
-    if (value !== "auto") {
-      const program = Number(value);
-      if (Number.isFinite(program)) return program;
-    }
-    const baseProgram = timbreBaseRef.current?.tracks?.[0]?.program;
-    if (typeof baseProgram === "number") return baseProgram;
-    const scoreProgram = apiRef.current?.score?.tracks?.[0]?.playbackInfo?.program;
-    return typeof scoreProgram === "number" ? scoreProgram : 33;
+    const program = Number(value);
+    return Number.isFinite(program) ? program : 33;
   }, []);
 
   const startTimbreAudition = useCallback(
@@ -3150,13 +3093,9 @@ export default function App() {
       const viewer = viewerRef.current;
       const savedTick = api.tickPosition;
       const savedScroll = viewer?.scrollTop ?? 0;
-      if (value === "auto") {
-        restoreTimbreBase(timbreBaseRef.current);
-      } else {
-        const program = Number(value);
-        if (!Number.isFinite(program)) return;
-        applyTimbreToScore(api.score, program);
-      }
+      const program = Number(value);
+      if (!Number.isFinite(program)) return;
+      applyTimbreToScore(api.score, program);
       const token = ++timbreScrollTokenRef.current;
       const restoreView = () => {
         if (timbreScrollTokenRef.current !== token) return;
@@ -3350,7 +3289,7 @@ export default function App() {
             ? `隐藏 ${stemHiddenCount} 轨`
             : "全部显示";
   const timbreLabel =
-    TIMBRE_OPTIONS.find((option) => option.value === timbre)?.label ?? "跟随乐谱";
+    TIMBRE_OPTIONS.find((option) => option.value === timbre)?.label ?? "指弹电贝斯";
   const statusMain =
     uploading && uploadPct > 0
       ? `上传中 ${uploadPct}%`
@@ -3533,7 +3472,6 @@ export default function App() {
               </div>
             )}
           </div>
-          <span className="transport-divider" aria-hidden="true" />
           <div
             className={`transport-timbre ${timbreOpen ? "is-open" : ""}`}
             ref={timbreMenuRef}
@@ -3548,6 +3486,11 @@ export default function App() {
               title="贝斯音色"
             >
               <span className="transport-timbre-label">音色</span>
+              <span
+                className="timbre-dot"
+                style={{ background: TIMBRE_COLORS[timbre] }}
+                aria-hidden="true"
+              />
               <span className="transport-timbre-value">{timbreLabel}</span>
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path d="m6 9 6 6 6-6" />
@@ -3569,7 +3512,14 @@ export default function App() {
                         if (!auditioningRef.current) setTimbreOpen(false);
                       }}
                     >
-                      <span>{option.label}</span>
+                      <span className="timbre-option-label">
+                        <span
+                          className="timbre-dot"
+                          style={{ background: TIMBRE_COLORS[option.value] }}
+                          aria-hidden="true"
+                        />
+                        <span>{option.label}</span>
+                      </span>
                       {active && (
                         <svg viewBox="0 0 24 24" aria-hidden="true">
                           <path d="m5 12.5 4.5 4.5L19 7.5" />
@@ -4221,22 +4171,30 @@ export default function App() {
 
                     <div className="setting-field">
                       <span>简谱</span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={jianpu}
-                        aria-label="简谱开关"
-                        className={`setting-switch ${jianpu ? "is-on" : ""}`}
-                        title={jianpu ? "关闭简谱" : "在谱面最下方显示简谱"}
-                        onClick={() => setJianpu((value) => !value)}
+                      <div
+                        className="segmented setting-segmented"
+                        role="group"
+                        aria-label="简谱显示"
                       >
-                        <span className="setting-switch-track" aria-hidden="true">
-                          <i />
-                        </span>
-                        <span className="setting-switch-text">
-                          {jianpu ? "开启" : "关闭"}
-                        </span>
-                      </button>
+                        <button
+                          type="button"
+                          className={!jianpu ? "active" : ""}
+                          aria-pressed={!jianpu}
+                          title="隐藏简谱"
+                          onClick={() => setJianpu(false)}
+                        >
+                          关闭
+                        </button>
+                        <button
+                          type="button"
+                          className={jianpu ? "active" : ""}
+                          aria-pressed={jianpu}
+                          title="在谱面最下方显示简谱"
+                          onClick={() => setJianpu(true)}
+                        >
+                          显示
+                        </button>
+                      </div>
                     </div>
                   </div>
 

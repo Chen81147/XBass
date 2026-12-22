@@ -84,6 +84,11 @@ if not _HOME:
 HOME_DIR = Path(_HOME).expanduser() if _HOME else ROOT
 CACHE_DIR = HOME_DIR / "cache" / "xbass-app" if _HOME else ROOT / ".cache" / "xbass-app"
 STATE_FILE = CACHE_DIR / "server.json"
+ICON_REFRESH_FILE = CACHE_DIR / "icon-refresh.json"
+LSREGISTER = (
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+    "LaunchServices.framework/Support/lsregister"
+)
 LOG_FILE = (
     (HOME_DIR / "logs" if _HOME else ROOT / "scripts" / "logs") / "app.log"
 )
@@ -189,6 +194,141 @@ def _save_state(data: dict[str, Any]) -> None:
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(STATE_FILE)
+
+
+# --------------------------------------------------------------------------- mac icon cache
+
+
+def _mac_app_bundle() -> Path | None:
+    """Return the enclosing .app bundle for a packaged macOS launch."""
+    if platform.system() != "Darwin" or not PACKAGED:
+        return None
+    if ROOT.name != "Resources" or ROOT.parent.name != "Contents":
+        return None
+    bundle = ROOT.parent.parent
+    return bundle if bundle.suffix == ".app" else None
+
+
+def _icon_fingerprint(bundle: Path) -> str:
+    icon = bundle / "Contents" / "Resources" / "XBass.icns"
+    try:
+        stat = icon.stat()
+        return f"{VERSION}:{stat.st_size}:{stat.st_mtime_ns}"
+    except OSError:
+        return VERSION
+
+
+def _read_icon_refresh_fingerprint() -> str:
+    try:
+        data = json.loads(ICON_REFRESH_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return str(data.get("fingerprint") or "")
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _remove_cache_path(path: Path) -> None:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _run_quiet(cmd: list[str], timeout: float = 15.0) -> None:
+    try:
+        subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _darwin_user_cache_dir() -> Path | None:
+    try:
+        out = subprocess.run(
+            ["/usr/bin/getconf", "DARWIN_USER_CACHE_DIR"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            path = Path(out.stdout.strip())
+            if path.is_dir():
+                return path
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _refresh_mac_icon_cache() -> None:
+    """Refresh LaunchServices/icon caches once after an app/icon update.
+
+    The macOS app is installed by dragging the .app out of a DMG, so there is
+    no installer script to invalidate the old icon. Finder/Launchpad/Dock can
+    keep showing the previous icon for the same bundle id even after
+    XBass.icns changed. Re-register this bundle and clear the per-user icon
+    cache once per icon fingerprint (version + size + mtime), never on every
+    launch. All failures are ignored so startup is never blocked.
+    """
+    bundle = _mac_app_bundle()
+    if bundle is None:
+        return
+    fingerprint = _icon_fingerprint(bundle)
+    if _read_icon_refresh_fingerprint() == fingerprint:
+        return
+    _say("检测到版本或图标变化，正在刷新 macOS 图标缓存…")
+    try:
+        os.utime(bundle, None)
+    except OSError:
+        pass
+    _run_quiet([LSREGISTER, "-f", str(bundle)])
+    # Launchpad/Apps reads the system-wide IconServices store in
+    # /Library/Caches/com.apple.iconservices.store (owned by _iconservices, so
+    # a normal user cannot delete it). Posting this launchd notification makes
+    # iconservicesd clear it without sudo.
+    _run_quiet(
+        ["/usr/bin/notifyutil", "-p", "com.apple.iconservicesd.clearCache.immediately"],
+        timeout=5.0,
+    )
+    time.sleep(0.4)
+    # Stop the cache agent before deleting its store, otherwise it can write
+    # stale entries back. Dock rebuilds its icon cache when it relaunches.
+    _run_quiet(["/usr/bin/killall", "iconservicesagent"])
+    _remove_cache_path(Path.home() / "Library" / "Caches" / "com.apple.iconservices.store")
+    cache_dir = _darwin_user_cache_dir()
+    if cache_dir is not None:
+        for name in (
+            "com.apple.dock.iconcache",
+            "com.apple.iconservices",
+            "com.apple.iconservicesagent",
+        ):
+            _remove_cache_path(cache_dir / name)
+    _run_quiet(["/usr/bin/killall", "iconservicesagent"])
+    _run_quiet(["/usr/bin/killall", "Dock"])
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = ICON_REFRESH_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {"fingerprint": fingerprint, "refreshedAt": int(time.time())},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        tmp.replace(ICON_REFRESH_FILE)
+    except OSError:
+        pass
 
 
 def _norm(value: Any) -> str:
@@ -917,6 +1057,8 @@ def main() -> int:
     args = _parse_args()
     if args.stop:
         return _stop(args)
+    if not args.dry_run:
+        _refresh_mac_icon_cache()
 
     if args.url:
         return _open_app(args.url, args)

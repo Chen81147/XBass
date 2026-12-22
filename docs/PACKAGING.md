@@ -216,6 +216,28 @@ lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
   `lsof` 按端口找监听进程并校验 cmdline，所以删掉 `server.json` 也能停。
 - 覆盖安装后旧后台仍占着 8000 时，新启动器会把同 root/同 home 但版本不同的
   实例判定为 `restart`，先停掉再起新进程；不同 home 的实例视为 `foreign`，不打扰。
+- 升级后如果启动台 / 应用程序列表还是旧图标，通常不是包内图标的问题：废纸篓、
+  `dist-release/archive/` 或仍挂载的 dmg 里存在同 `com.xbass.desktop` 的旧
+  `XBass.app`，LaunchServices 可能命中旧副本。`launch_app.py` 在打包形态下会在
+  版本或 `XBass.icns` 指纹变化后的首次启动自动执行一次：touch `.app`、
+  `lsregister -f` 重新注册、用 `notifyutil -p
+  com.apple.iconservicesd.clearCache.immediately` 让 `iconservicesd` 清掉系统级
+  `/Library/Caches/com.apple.iconservices.store`（无需 sudo，启动台/Apps 视图读的就是
+  这份缓存）、清理当前用户的 `com.apple.iconservices` /
+  `com.apple.dock.iconcache` 缓存并重启 `iconservicesagent` / `Dock`（不碰 Finder、
+  不杀 XBass 后台）。指纹和刷新时间记在
+  `~/Library/Application Support/XBass/cache/xbass-app/icon-refresh.json`，之后启动
+  不再重复刷新。手动兜底（例如旧版本遗留的脏缓存）：
+
+```bash
+LSR=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+"$LSR" -u "/旧/XBass.app"
+"$LSR" -f /Applications/XBass.app
+touch /Applications/XBass.app
+killall Dock Finder iconservicesagent 2>/dev/null || true
+```
+
+  图标或界面有改动时不要用同一个版本号反复覆盖发布包，至少递增 `CFBundleVersion`。
 - 安装包只会占一个端口：候选是 8000 → 8001 → 8002，8765 只留在 `--stop`
   的扫描列表里，用于清理老版本留下的后台，不会被新启动器选中。
 

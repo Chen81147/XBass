@@ -319,25 +319,27 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
   PDF 与 GP 导出沿用 `api.score` 上的 staff 显示标志，因此会包含当前页面开启的简谱；
   打印用 `AlphaTabApi` 同样必须 `core.useWorkers: false`，否则会回退到默认的谱面顺序。
 - 右侧卡片标签页：`乐谱信息 / [选中音符] / 乐谱设置`。`乐谱设置` 只放谱面显示（谱+四线 /
-  仅四线谱）、简谱开关、分轨乐谱联动；简谱是独立开关，默认关闭，开启后始终排在最下方
-  （五线 → 四线 → 简谱，或四线 → 简谱）。
+  仅四线谱）、简谱（关闭 / 显示）和分轨乐谱联动，三项都用同一种 `.segmented` 分段按钮；
+  简谱默认关闭、不持久化，开启后始终排在最下方（五线 → 四线 → 简谱，或四线 → 简谱）。
 - 音色下拉在顶部播放胶囊最右侧（`transport-timbre`），不是原生 `<select>`，而是自定义
   `.transport-timbre-trigger` + `.timbre-popover` 选项菜单（按钮列表，避免原生 select 留焦点
-  吃掉空格）；试听按钮 `.timbre-audition-item` 在菜单底部，不在触发器右侧。窄屏（≤1100px）
-  隐藏“音色”文字。未试听时选完选项关闭菜单；试听中选其他音色保持菜单打开并用新音色重播。
+  吃掉空格）；没有「跟随乐谱」选项，默认 33 指弹电贝斯，旧值 `auto` 会迁移回 33。试听按钮
+  `.timbre-audition-item` 在菜单底部，不在触发器右侧。窄屏（≤1100px）隐藏“音色”文字。未试听时选完选项关闭菜单；试听中选其他音色保持菜单打开并用新音色重播。
   切换音色会重新生成 MIDI：先暂停播放，再用 `tickPosition` + `.viewer.scrollTop` 恢复原位
   （不自动续播，下次播放从原位置继续）。试听用 `buildTimbreAuditionMidi` 构造一小段 MIDI
   交给 `player.playOneTimeMidiFile`，不会改动主 MIDI、光标或滚动；若主播放正在运行会先就地
   暂停，试听结束保持暂停，定时器 `TIMBRE_PREVIEW_MS` 清除状态。
 - 分轨试听下拉在首选项「全局设置」最上方的「当前项目」分组，面板内是试听栏开关、
   轨道多选和全部显示/隐藏。
-- 前端持久化键：`xbass:lastJobId`、`xbass:theme`、`xbass:staveProfile`、`xbass:jianpu`、`xbass:key:<jobId>`、
+- 前端持久化键：`xbass:lastJobId`、`xbass:theme`、`xbass:staveProfile`、`xbass:key:<jobId>`、
   `xbass:playback`（音色/节拍器/预备拍/循环/速度）、`xbass:mix:<jobId>`（分轨试听每轨音量/
-  静音与当前波形轨）、`xbass:stemHidden`（隐藏的试听轨道名）、`xbass:stemBarHidden`（整条试听栏
-  是否隐藏）、`xbass:stemSync`（试听联动方式 `off` / `scrub` / `follow`，默认 `follow`）、
+  静音与当前波形轨）、`xbass:stemSync`（试听联动方式 `off` / `scrub` / `follow`，默认 `follow`）、
   `xbass:sidebarCollapsed`、
   `xbass:railCollapsed`（左侧栏/上方流程与乐谱详情折叠状态）、
   `xbass:preferences`（启动恢复上次项目 / 任务完成提示音）、`xbass:shortcuts`（播放快捷键映射）。
+- 分轨试听、简谱开关不持久化：每次打开或切换项目都默认四轨全部显示、试听栏显示、简谱关闭；
+  会话内手动隐藏/开启只影响当前项目，旧的 `xbass:stemHidden` / `xbass:stemBarHidden` /
+  `xbass:jianpu` 值会被忽略。
 - 播放速度是顶部播放栏的 7 档下拉（0.5/0.75/1/1.25/1.5/1.75/2），存在 `xbass:playback`；
   读取旧值时先夹到 0.5–2 再吸附到最近档位。
 - 顶栏齿轮打开「首选项」弹窗（`app/web/src/Preferences.tsx`）：标签页顺序为
@@ -362,10 +364,16 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
 - alphaTab 资源由 `@coderline/alphatab-vite` 复制到
   `app/web/public/font|soundfont`，这些目录被 gitignore，不要手写或提交。
 - 品牌图标统一在 `app/web/src/branding.tsx`：顶栏与安装页用 `BrandMark`、关于页用
-  `BrandAppIcon`。无论深浅主题都使用同一套电光蓝 + 琥珀冲刺暗色图标，首选项里不再
-  提供图标外观配置。favicon 统一是 `public/favicon.svg`，不再维护黑白两套变体。
-- macOS 应用图标（`scripts/release.py` 的 `ICON_HTML` + `make_icns`）使用同一套暗色完整版，
+  `BrandAppIcon`。无论深浅主题都使用同一套 iOS 蓝色玻璃图标（白/蓝主色 + 金色速度线），
+  首选项里不再提供图标外观配置。favicon 统一是 `public/favicon.svg`，不再维护黑白两套变体。
+- macOS 应用图标（`scripts/release.py` 的 `ICON_HTML` + `make_icns`）使用同一套图标，
   透明外圈 + 824/1024 安全边距，是静态 `.icns`。
+- 打包版 `launch_app.py` 在版本或 `XBass.icns` 指纹变化后的首次启动会刷新一次 macOS
+  图标缓存（touch `.app`、`lsregister -f`、`notifyutil -p
+  com.apple.iconservicesd.clearCache.immediately` 清系统级 IconServices store、清当前用户
+  图标缓存并重启 `iconservicesagent` / `Dock`，不碰 Finder），指纹存
+  `~/Library/Application Support/XBass/cache/xbass-app/icon-refresh.json`；`--dry-run`
+  和 `--stop` 不触发。手动兜底见 `docs/PACKAGING.md`。
 
 ## alphaTab 相关坑
 

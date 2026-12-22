@@ -115,4 +115,5 @@ Thanks to [kobimusic/dettato](https://github.com/kobimusic/dettato),
 - [Development and configuration](docs/DEVELOPMENT.md) (Chinese): running from source, dev / app modes, environment variables, project layout, tests
 - [API](docs/API.md) (Chinese): local HTTP endpoints and curl examples
 - [Packaging](docs/PACKAGING.md) (Chinese): slim / offline package builds and first-launch component installation
+- [V1.0.4 release notes](docs/releases/V1.0.4.md) (Chinese): artifact, platform requirements, and verification record
 - [Changelog](docs/changelog/V1.0.4.md) (Chinese): current version V1.0.4 (more versions under `docs/changelog/`)

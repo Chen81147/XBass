@@ -129,4 +129,5 @@ MCP 提供这些工具：`xbass_transcribe`（提交本地音频）、`xbass_wai
 - [开发与配置](docs/DEVELOPMENT.md)：从源码运行、开发 / 应用模式、环境变量、项目结构、测试
 - [API](docs/API.md)：本机 HTTP 接口与 curl 示例
 - [打包说明](docs/PACKAGING.md)：slim / offline 分发包构建、首次启动组件安装
+- [V1.0.4 发布说明](docs/releases/V1.0.4.md)：安装包、平台要求和验证记录
 - [更新日志](docs/changelog/V1.0.4.md)：当前版本 V1.0.4（更多版本见 `docs/changelog/`）
