@@ -62,7 +62,27 @@ export default defineConfig(() => {
       // Silently moving to 5174 is how "extra ports" appear; fail loudly instead.
       strictPort: true,
       proxy: {
-        "/api": target,
+        "/api": {
+          target,
+          configure(proxy) {
+            // Dev-only: never let the browser reuse a stale /api response
+            // (e.g. bass.gp after a project is deleted and re-run under the
+            // same job id). Production responses keep their own headers.
+            proxy.on("proxyRes", (proxyRes) => {
+              proxyRes.headers["cache-control"] =
+                "no-store, no-cache, must-revalidate";
+              proxyRes.headers["pragma"] = "no-cache";
+              proxyRes.headers["expires"] = "0";
+              delete proxyRes.headers["etag"];
+              delete proxyRes.headers["last-modified"];
+            });
+          },
+        },
+      },
+      // Changelog Markdown lives in docs/changelog (outside app/web) and is
+      // inlined with ?raw; allow the dev server to read the repository root.
+      fs: {
+        allow: [REPO_ROOT],
       },
     },
     build: {

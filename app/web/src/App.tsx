@@ -1,7 +1,29 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import * as alphaTab from "@coderline/alphatab";
 import { jsPDF } from "jspdf";
-import StemMixer, { STEM_COLORS, type StemMixerHandle } from "./StemMixer";
+import StemMixer, { type StemMixerHandle } from "./StemMixer";
+import { BrandMark } from "./branding";
+import PreferencesModal, {
+  DEFAULT_APP_PREFS,
+  type AppPreferences,
+} from "./Preferences";
+import {
+  DEFAULT_SHORTCUTS,
+  SHORTCUT_DEFS,
+  bindingFromKeyboardEvent,
+  normalizeShortcutMap,
+  type ShortcutAction,
+  type ShortcutMap,
+} from "./shortcuts";
+import {
+  clearLoopOverlay,
+  findBarIndexAtPoint,
+  loopTicksForRange,
+  normalizeBarRange,
+  renderLoopOverlay,
+  sameBarRange,
+  type BarLoopRange,
+} from "./barLoop";
 
 type JobStatus = "queued" | "running" | "done" | "error" | "interrupted" | "cancelled";
 type StageStatus = "pending" | "running" | "success" | "failed" | "aborted" | "skipped" | "warn";
@@ -38,12 +60,11 @@ type Job = {
   bpmSource?: string;
   key?: string | null;
   requestedKey?: string | null;
+  tuning?: string | null;
   trashed?: boolean;
   trashedAt?: number;
   stages?: StageInfo[];
   separate?: boolean;
-  inputMode?: "auto" | "stems";
-  bpmInput?: string;
   separationFailed?: string | null;
   stems?: StemInfo[] | null;
   separation?: {
@@ -65,6 +86,7 @@ type Job = {
     sourceKey?: string | null;
     sourceKeyMode?: string | null;
     transposeSemitones?: number | null;
+    tuning?: string | null;
   };
 };
 
@@ -82,18 +104,22 @@ const LAST_JOB_KEY = "xbass:lastJobId";
 const THEME_KEY = "xbass:theme";
 const KEY_PREFIX = "xbass:key:";
 const STAVE_KEY = "xbass:staveProfile";
+const JIANPU_KEY = "xbass:jianpu";
 const PLAYBACK_KEY = "xbass:playback";
 const SIDEBAR_KEY = "xbass:sidebarCollapsed";
 const RAIL_KEY = "xbass:railCollapsed";
 const STEM_HIDDEN_KEY = "xbass:stemHidden";
 const STEM_BAR_KEY = "xbass:stemBarHidden";
 const STEM_SYNC_KEY = "xbass:stemSync";
-const STEM_MENU_WIDTH = 212;
+const APP_PREFS_KEY = "xbass:preferences";
+const SHORTCUTS_KEY = "xbass:shortcuts";
 const PLAYBACK_VERSION = 2;
 
 // How the stem preview relates to the score: no link at all, locate only when
 // the user scrubs the waveform, or also follow the audio while it plays.
 type StemSyncMode = "off" | "scrub" | "follow";
+type BassTuning = 4 | 5;
+type TuningDowngradeCounts = { dropped: number; moved: number };
 
 function loadStemSync(): StemSyncMode {
   try {
@@ -121,24 +147,28 @@ function speedLabel(value: number): string {
   return `${value}x`;
 }
 
-// Demucs/UVR/Moises all put "bass" somewhere in the stem filename; Chinese
-// exports use 贝斯/低音. Only the bass stem is needed to skip separation.
-const BASS_STEM_RE = /(^|[^a-z])(bass|bassline)([^a-z]|$)|贝斯|低音/i;
-
-function fileStem(name: string): string {
-  const dot = name.lastIndexOf(".");
-  return dot > 0 ? name.slice(0, dot) : name;
-}
-
-function pickBassIndex(files: File[]): number {
-  if (files.length <= 1) return 0;
-  const named = files.findIndex((file) => BASS_STEM_RE.test(fileStem(file.name)));
-  return named >= 0 ? named : 0;
-}
-
 // The note editor is still under development. Keep the implementation below
 // intact but hide it until the remaining issues are fixed.
 const NOTE_EDITOR_ENABLED = false;
+
+// alphaTab renders staves in the order Slash → Score → Numbered → Tab. XBass
+// keeps jianpu at the very bottom, below the tablature, so move the numbered
+// renderer to the end of the shared factory list. Rendering must stay on the
+// main thread for this ordering to apply (see core.useWorkers: false below and
+// in renderScorePdf); otherwise the worker keeps alphaTab's default order.
+{
+  const factories = (alphaTab.Environment as any)?.defaultRenderers;
+  if (Array.isArray(factories)) {
+    const numbered = factories.find((factory: any) => factory?.staffId === "numbered");
+    if (numbered) {
+      const index = factories.indexOf(numbered);
+      if (index >= 0 && index !== factories.length - 1) {
+        factories.splice(index, 1);
+        factories.push(numbered);
+      }
+    }
+  }
+}
 
 type StaveMode = "scoreTab" | "tab";
 type RailTab = "score" | "note" | "settings";
@@ -160,6 +190,11 @@ const TIMBRES: { program: number; label: string }[] = [
   { program: 35, label: "无品贝斯" },
   { program: 36, label: "Slap 贝斯" },
   { program: 38, label: "合成贝斯" },
+];
+
+const TIMBRE_OPTIONS = [
+  { value: "auto", label: "跟随乐谱" },
+  ...TIMBRES.map((item) => ({ value: String(item.program), label: item.label })),
 ];
 
 const TIMBRE_IDS = new Set(["auto", ...TIMBRES.map((item) => String(item.program))]);
@@ -196,6 +231,30 @@ function loadPlaybackPrefs(): PlaybackPrefs {
   }
 }
 
+function loadAppPreferences(): AppPreferences {
+  try {
+    const raw = localStorage.getItem(APP_PREFS_KEY);
+    if (!raw) return { ...DEFAULT_APP_PREFS };
+    const data = JSON.parse(raw) as Partial<AppPreferences> | null;
+    return {
+      restoreLastProject: data?.restoreLastProject !== false,
+      completionSound: data?.completionSound !== false,
+    };
+  } catch {
+    return { ...DEFAULT_APP_PREFS };
+  }
+}
+
+function loadShortcuts(): ShortcutMap {
+  try {
+    const raw = localStorage.getItem(SHORTCUTS_KEY);
+    if (!raw) return { ...DEFAULT_SHORTCUTS };
+    return normalizeShortcutMap(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_SHORTCUTS };
+  }
+}
+
 const NOTE_HIGHLIGHT_COLOR = new alphaTab.model.Color(220, 38, 38);
 const NOTE_HIGHLIGHT_ELEMENTS = [
   alphaTab.model.NoteSubElement.StandardNotationNoteHead,
@@ -223,6 +282,50 @@ function playCountInClick(
   gain.connect(context.destination);
   oscillator.start(when);
   oscillator.stop(when + 0.09);
+}
+
+function playTaskDoneChime() {
+  const AudioContextCtor =
+    window.AudioContext ?? (window as any).webkitAudioContext;
+  let context: AudioContext | null = null;
+  try {
+    context = AudioContextCtor ? new AudioContextCtor() : null;
+  } catch {
+    context = null;
+  }
+  if (!context) return;
+  const play = () => {
+    if (!context) return;
+    const start = context.currentTime + 0.03;
+    // Two soft rising tones; generated locally so no audio asset is needed.
+    [659.25, 880].forEach((frequency, index) => {
+      const when = start + index * 0.13;
+      const oscillator = context!.createOscillator();
+      const gain = context!.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.setValueAtTime(frequency, when);
+      gain.gain.setValueAtTime(0.0001, when);
+      gain.gain.exponentialRampToValueAtTime(0.085, when + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001, when + 0.38);
+      oscillator.connect(gain);
+      gain.connect(context!.destination);
+      oscillator.start(when);
+      oscillator.stop(when + 0.42);
+    });
+  };
+  if (context.state === "suspended") {
+    void context
+      .resume()
+      .then(play)
+      .catch(() => {
+        // Autoplay policy or missing audio device; the chime is optional.
+      });
+  } else {
+    play();
+  }
+  window.setTimeout(() => {
+    void context?.close().catch(() => {});
+  }, 1000);
 }
 
 // Natural major and minor keys the UI offers. `sig` matches alphaTab's
@@ -305,13 +408,17 @@ function keyFromScore(score: any): string {
 function KeyOptions({
   mode,
   origin,
+  current,
 }: {
   mode?: KeyMode;
   origin?: string | null;
+  current?: string | null;
 }) {
   const label = (item: KeyOption) =>
     `${item.root} ${item.mode === "minor" ? "小调" : "大调"}${
-      item.id === origin ? "（原调）" : ""
+      // The selected value stays short; the original-key suffix only appears
+      // in the option list after transposing away from it.
+      item.id === origin && item.id !== current ? "（原调）" : ""
     }`;
   // After a score is loaded the list only shows the 12 keys of the score's
   // mode. Before that (pending upload) no mode is known, so both groups stay.
@@ -372,20 +479,20 @@ function hexColor(value: string): any {
 
 const SCORE_COLORS = {
   dark: {
-    main: "#e7ecf5",
-    secondary: "#9aa8bd",
-    staffLine: "#46536a",
-    barSeparator: "#37445a",
-    barNumber: "#93a1b6",
-    scoreInfo: "#c8d2e2",
+    main: "#f5f5f7",
+    secondary: "#a1a1a6",
+    staffLine: "#48484a",
+    barSeparator: "#3a3a3c",
+    barNumber: "#8e8e93",
+    scoreInfo: "#d1d1d6",
   },
   light: {
-    main: "#101828",
-    secondary: "#475569",
-    staffLine: "#8d9aad",
-    barSeparator: "#64748b",
-    barNumber: "#475569",
-    scoreInfo: "#1e293b",
+    main: "#1d1d1f",
+    secondary: "#6e6e73",
+    staffLine: "#c7c7cc",
+    barSeparator: "#aeaeb2",
+    barNumber: "#6e6e73",
+    scoreInfo: "#3a3a3c",
   },
 } as const;
 
@@ -393,15 +500,36 @@ function savedStaveMode(): StaveMode {
   return localStorage.getItem(STAVE_KEY) === "tab" ? "tab" : "scoreTab";
 }
 
-function applyStaveMode(api: any, mode: StaveMode) {
-  api.settings.display.staveProfile =
-    mode === "tab" ? alphaTab.StaveProfile.Tab : alphaTab.StaveProfile.ScoreTab;
-  // StaveProfile only filters renderers: staff.showStandardNotation stays true,
-  // so TabRhythmMode.Automatic would wrongly hide tab rhythm in tab-only view.
-  api.settings.notation.rhythmMode =
-    mode === "tab"
-      ? alphaTab.TabRhythmMode.ShowWithBars
-      : alphaTab.TabRhythmMode.Automatic;
+function savedJianpu(): boolean {
+  try {
+    return localStorage.getItem(JIANPU_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+// Display flags live on the score itself because alphaTab's GP7 exporter and
+// PDF renderer both serialize the score. Keeping them there means the exported
+// GP/PDF matches what is on screen (including numbered notation).
+function applyScoreDisplay(score: any, mode: StaveMode, jianpu: boolean) {
+  for (const track of score?.tracks ?? []) {
+    for (const staff of track.staves ?? []) {
+      staff.showStandardNotation = mode !== "tab";
+      staff.showTablature = true;
+      staff.showNumbered = jianpu;
+    }
+  }
+}
+
+function applyStaveMode(api: any, mode: StaveMode, jianpu: boolean) {
+  // Let the per-staff flags decide which renderers are visible. The profile
+  // itself stays on Default so tab-only + jianpu can show both Tab and
+  // Numbered renderers (StaveProfile.Tab would filter the numbered staff out).
+  api.settings.display.staveProfile = alphaTab.StaveProfile.Default;
+  // TabRhythmMode.Automatic derives the tab rhythm from the score flag:
+  // score hidden -> ShowWithBars, so tab-only and tab+jianpu keep rhythm.
+  api.settings.notation.rhythmMode = alphaTab.TabRhythmMode.Automatic;
+  applyScoreDisplay(api.score, mode, jianpu);
 }
 
 function applyScoreColors(api: any, mode: "dark" | "light") {
@@ -414,6 +542,153 @@ function applyScoreColors(api: any, mode: "dark" | "light") {
   resources.barSeparatorColor = hexColor(palette.barSeparator);
   resources.barNumberColor = hexColor(palette.barNumber);
   resources.scoreInfoColor = hexColor(palette.scoreInfo);
+}
+
+function bassStaff(score: any): any {
+  return score?.tracks?.[0]?.staves?.[0] ?? null;
+}
+
+function scoreBassTuning(score: any): BassTuning {
+  return (bassStaff(score)?.tuning?.length ?? 4) >= 5 ? 5 : 4;
+}
+
+function scoreTuningDowngrade(score: any): TuningDowngradeCounts {
+  const staff = bassStaff(score);
+  if (!staff || (staff.tuning?.length ?? 0) < 5) {
+    return { dropped: 0, moved: 0 };
+  }
+  let dropped = 0;
+  let moved = 0;
+  for (const bar of staff.bars ?? []) {
+    for (const voice of bar.voices ?? []) {
+      for (const beat of voice.beats ?? []) {
+        for (const note of beat.notes ?? []) {
+          if (note.string !== 1) continue;
+          if (note.fret >= 5) moved += 1;
+          else dropped += 1;
+        }
+      }
+    }
+  }
+  return { dropped, moved };
+}
+
+function clearRemovedNoteTechniques(notes: any[], removed: Set<any>) {
+  const broken = (ref: any) => Boolean(ref && removed.has(ref));
+  for (const note of notes) {
+    // A tie/hammer/slide origin or destination that is no longer in the score
+    // must not keep a dangling flag: GP7 export serializes flags, not links.
+    if (broken(note.tieOrigin)) {
+      note.tieOrigin = null;
+      note.isTieDestination = false;
+    }
+    if (broken(note.tieDestination)) note.tieDestination = null;
+    if (broken(note.bendOrigin)) {
+      note.bendOrigin = null;
+      note.isContinuedBend = false;
+    }
+    if (broken(note.hammerPullOrigin)) note.hammerPullOrigin = null;
+    if (broken(note.hammerPullDestination)) {
+      note.hammerPullDestination = null;
+      note.isHammerPullOrigin = false;
+    }
+    if (broken(note.slideOrigin)) note.slideOrigin = null;
+    if (broken(note.slideTarget)) {
+      note.slideTarget = null;
+      if (note.slideOutType === 1 || note.slideOutType === 2) {
+        note.slideOutType = 0;
+      }
+    }
+    if (broken(note.slurOrigin)) {
+      note.slurOrigin = null;
+      note.isSlurDestination = false;
+    }
+    if (broken(note.slurDestination)) note.slurDestination = null;
+    if (broken(note.letRingDestination)) {
+      note.letRingDestination = null;
+      note.isLetRing = false;
+    }
+    if (broken(note.palmMuteDestination)) {
+      note.palmMuteDestination = null;
+      note.isPalmMute = false;
+    }
+    if (broken(note.effectSlurOrigin)) note.effectSlurOrigin = null;
+    if (broken(note.effectSlurDestination)) {
+      note.effectSlurDestination = null;
+      note.isEffectSlurOrigin = false;
+      note.hasEffectSlur = false;
+      note.effectSlur = null;
+      note.effectSlurSegment = null;
+    }
+  }
+}
+
+function convertScoreTuning(
+  score: any,
+  target: BassTuning,
+): TuningDowngradeCounts & { changed: boolean } {
+  const staff = bassStaff(score);
+  if (!staff) return { changed: false, dropped: 0, moved: 0 };
+  const current = staff.tuning?.length ?? 0;
+
+  if (target === 5 && current === 4) {
+    const tunings = staff.stringTuning?.tunings;
+    if (!Array.isArray(tunings)) return { changed: false, dropped: 0, moved: 0 };
+    // Standard five-string adds low B0; existing strings shift one position
+    // away from the top, keeping fret and pitch unchanged.
+    tunings.push(23);
+    for (const bar of staff.bars ?? []) {
+      for (const voice of bar.voices ?? []) {
+        for (const beat of voice.beats ?? []) {
+          for (const note of beat.notes ?? []) note.string += 1;
+        }
+      }
+    }
+    return { changed: true, dropped: 0, moved: 0 };
+  }
+
+  if (target === 4 && current === 5) {
+    const removed = new Set<any>();
+    const keptNotes: any[] = [];
+    let dropped = 0;
+    let moved = 0;
+    for (const bar of staff.bars ?? []) {
+      for (const voice of bar.voices ?? []) {
+        for (const beat of voice.beats ?? []) {
+          const original: any[] = beat.notes ?? [];
+          const kept: any[] = [];
+          for (const note of original) {
+            if (note.string === 1) {
+              // Notes on the low B string at fret >= 5 are the same pitch on
+              // the four-string's low E string five frets lower.
+              if (note.fret >= 5) {
+                note.fret -= 5;
+                note.string = 1;
+                kept.push(note);
+                moved += 1;
+              } else {
+                removed.add(note);
+                dropped += 1;
+              }
+            } else {
+              note.string -= 1;
+              kept.push(note);
+            }
+          }
+          if (kept.length !== original.length) {
+            beat.notes = kept;
+            if (kept.length === 0) beat.isEmpty = true;
+          }
+          keptNotes.push(...kept);
+        }
+      }
+    }
+    staff.stringTuning.tunings.pop();
+    if (removed.size > 0) clearRemovedNoteTechniques(keptNotes, removed);
+    return { changed: true, dropped, moved };
+  }
+
+  return { changed: false, dropped: 0, moved: 0 };
 }
 
 function transposeScore(score: any, semitones: number) {
@@ -517,6 +792,35 @@ function restoreTimbreBase(base: TimbreBase | null) {
   if (!base) return;
   for (const entry of base.tracks) entry.playbackInfo.program = entry.program;
   for (const entry of base.automations) entry.automation.value = entry.value;
+}
+
+const TIMBRE_PREVIEW_MS = 2700;
+const TIMBRE_PREVIEW_END_TICK = 4860;
+
+// A short bass phrase for auditioning a timbre without touching the loaded
+// score or the player's main MIDI. One-time playback keeps the main cursor,
+// playback position and scroll unchanged (alphaTab documents this for playBeat
+// / playOneTimeMidiFile).
+function buildTimbreAuditionMidi(program: number): any {
+  const midi = new alphaTab.midi.MidiFile();
+  midi.division = 960;
+  midi.addEvent(new alphaTab.midi.ProgramChangeEvent(0, 0, 0, program));
+  const notes: [number, number, number][] = [
+    [40, 0, 420],
+    [40, 480, 420],
+    [43, 960, 420],
+    [45, 1440, 420],
+    [47, 1920, 420],
+    [45, 2400, 720],
+    [43, 3120, 420],
+    [40, 3600, 900],
+  ];
+  for (const [pitch, start, duration] of notes) {
+    midi.addEvent(new alphaTab.midi.NoteOnEvent(0, start, 0, pitch, 105));
+    midi.addEvent(new alphaTab.midi.NoteOffEvent(0, start + duration, 0, pitch, 0));
+  }
+  midi.addEvent(new alphaTab.midi.EndOfTrackEvent(0, TIMBRE_PREVIEW_END_TICK));
+  return midi;
 }
 
 function applyKeySignature(score: any, keyName: string) {
@@ -726,7 +1030,35 @@ const PDF_MARGIN_X = 45.4; // 12 mm
 const PDF_MARGIN_Y = 52.9; // 14 mm
 const PDF_RASTER_SCALE = 2;
 
+// alphaTab draws music symbols (clefs, rests, noteheads, flags, dots, ...)
+// with the SMuFL font (Bravura). Rasterising the score SVG through an <img>
+// isolates it from the page stylesheet and its relative font URL, so all those
+// glyphs silently disappear unless the font and `.at` rules are inlined.
+let pdfMusicFontPromise: Promise<string> | null = null;
+
+function loadPdfMusicFont(): Promise<string> {
+  if (!pdfMusicFontPromise) {
+    pdfMusicFontPromise = (async () => {
+      const url = `${import.meta.env.BASE_URL}font/Bravura.woff2`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`音乐字体加载失败 (${res.status})`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      return btoa(binary);
+    })().catch((err) => {
+      pdfMusicFontPromise = null;
+      throw err;
+    });
+  }
+  return pdfMusicFontPromise;
+}
+
 async function renderScorePdf(api: any): Promise<Blob> {
+  const musicFontBase64 = await loadPdfMusicFont();
   const host = document.createElement("div");
   host.style.cssText =
     "position:fixed;left:-20000px;top:0;width:210mm;background:#fff;color:#000;pointer-events:none;";
@@ -737,7 +1069,9 @@ async function renderScorePdf(api: any): Promise<Blob> {
       fontDirectory: `${import.meta.env.BASE_URL}font/`,
       includeNoteBounds: false,
       enableLazyLoading: false,
-      useWorkers: true,
+      // Main-thread rendering keeps the custom staff order (score → tab →
+      // numbered) applied for PDF output as well.
+      useWorkers: false,
     },
     display: {
       layoutMode: alphaTab.LayoutMode.Page,
@@ -829,6 +1163,16 @@ async function renderScorePdf(api: any): Promise<Blob> {
         image.src = url;
       });
 
+    const musicFontSize =
+      Number(
+        printApi.settings?.display?.resources?.engravingSettings?.musicFontSize,
+      ) || 36;
+    const musicCss =
+      `@font-face{font-family:'xbassPdfMusic';src:url("data:font/woff2;base64,${musicFontBase64}") format('woff2');font-weight:normal;font-style:normal;font-display:block;}` +
+      `.at{font-family:'xbassPdfMusic';speak:none;font-style:normal;font-weight:normal;font-variant:normal;text-transform:none;line-height:1;font-size:${musicFontSize}px;overflow:visible!important;}` +
+      `.at-surface *{vertical-align:top;overflow:visible;}` +
+      `.at-surface-svg text{dominant-baseline:alphabetic;white-space:pre;}`;
+
     const pageImages: string[] = [];
     for (const items of pages) {
       const body = items
@@ -838,7 +1182,8 @@ async function renderScorePdf(api: any): Promise<Blob> {
         )
         .join("");
       const svg =
-        `<svg xmlns="http://www.w3.org/2000/svg" width="${PDF_PAGE_W}" height="${PDF_PAGE_H}" viewBox="0 0 ${PDF_PAGE_W} ${PDF_PAGE_H}">` +
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${PDF_PAGE_W}" height="${PDF_PAGE_H}" viewBox="0 0 ${PDF_PAGE_W} ${PDF_PAGE_H}" class="at-surface at-surface-svg">` +
+        `<style>${musicCss}</style>` +
         `<rect width="${PDF_PAGE_W}" height="${PDF_PAGE_H}" fill="#ffffff"/>` +
         `<g transform="translate(${PDF_MARGIN_X},${PDF_MARGIN_Y}) scale(${scale})">${body}</g>` +
         `</svg>`;
@@ -846,6 +1191,7 @@ async function renderScorePdf(api: any): Promise<Blob> {
       const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
       try {
         const image = await loadImage(url);
+        await image.decode().catch(() => undefined);
         const canvas = document.createElement("canvas");
         canvas.width = Math.round(PDF_PAGE_W * PDF_RASTER_SCALE);
         canvas.height = Math.round(PDF_PAGE_H * PDF_RASTER_SCALE);
@@ -910,7 +1256,6 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const exportRef = useRef<HTMLDivElement>(null);
   const speedRef = useRef<HTMLDivElement>(null);
-  const stemMenuRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<any>(null);
   const pollRef = useRef<number | null>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
@@ -922,6 +1267,9 @@ export default function App() {
   } | null>(null);
   const barSyncRef = useRef<number | null>(null);
   const barHighlightRef = useRef<HTMLDivElement | null>(null);
+  const loopRangeRef = useRef<BarLoopRange | null>(null);
+  const displayLoopRef = useRef<BarLoopRange | null>(null);
+  const loopingRef = useRef(false);
   const historyRef = useRef<HistoryItem[]>([]);
   const jobRef = useRef<Job | null>(null);
   const jobIdRef = useRef<string | null>(null);
@@ -931,6 +1279,7 @@ export default function App() {
   const countInTimersRef = useRef<number[]>([]);
   const countInAudioRef = useRef<AudioContext | null>(null);
   const countInTokenRef = useRef(0);
+  const chimeJobRef = useRef<string | null>(null);
 
   const [jobId, setJobId] = useState<string | null>(null);
   const [job, setJob] = useState<Job | null>(null);
@@ -945,9 +1294,21 @@ export default function App() {
   const [speed, setSpeed] = useState(() => loadPlaybackPrefs().speed);
   const [timbre, setTimbre] = useState(() => loadPlaybackPrefs().timbre);
   const timbreRef = useRef(timbre);
+  const [timbreOpen, setTimbreOpen] = useState(false);
+  const timbreMenuRef = useRef<HTMLDivElement>(null);
+  const [auditioning, setAuditioning] = useState(false);
+  const auditioningRef = useRef(false);
+  const auditionTimerRef = useRef<number | null>(null);
+  const timbreScrollTokenRef = useRef(0);
   const [metronome, setMetronome] = useState(() => loadPlaybackPrefs().metronome);
   const [countIn, setCountIn] = useState(() => loadPlaybackPrefs().countIn);
   const [looping, setLooping] = useState(() => loadPlaybackPrefs().looping);
+  const [loopRange, setLoopRange] = useState<BarLoopRange | null>(null);
+  const [previewLoop, setPreviewLoop] = useState<BarLoopRange | null>(null);
+  const displayLoop = previewLoop ?? loopRange;
+  loopRangeRef.current = loopRange;
+  displayLoopRef.current = displayLoop;
+  loopingRef.current = looping;
   const [countInBeat, setCountInBeat] = useState(0);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem(SIDEBAR_KEY) === "1",
@@ -956,14 +1317,21 @@ export default function App() {
     () => localStorage.getItem(RAIL_KEY) === "1",
   );
   const [exportOpen, setExportOpen] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [appPrefs, setAppPrefs] = useState<AppPreferences>(loadAppPreferences);
+  const initialPrefsRef = useRef(appPrefs);
+  const appPrefsRef = useRef(appPrefs);
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(loadShortcuts);
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [pendingKey, setPendingKey] = useState("auto");
-  const [inputMode, setInputMode] = useState<"auto" | "bass">("auto");
-  const [stemFiles, setStemFiles] = useState<File[]>([]);
-  const [bassIndex, setBassIndex] = useState(0);
+  const [pendingTuning, setPendingTuning] = useState<BassTuning>(4);
+  const [scoreTuning, setScoreTuning] = useState<BassTuning>(4);
+  const [confirmTuning, setConfirmTuning] = useState<TuningDowngradeCounts | null>(
+    null,
+  );
   const [pdfBusy, setPdfBusy] = useState(false);
   const [stems, setStems] = useState<StemInfo[]>([]);
   const [hiddenStems, setHiddenStems] = useState<string[]>(() => {
@@ -982,13 +1350,6 @@ export default function App() {
   );
   const [stemSync, setStemSync] = useState<StemSyncMode>(loadStemSync);
   const [speedOpen, setSpeedOpen] = useState(false);
-  const [stemMenuOpen, setStemMenuOpen] = useState(false);
-  // The popover is `position: fixed` so the scrollable rail body cannot clip it
-  // (and does not grow a scrollbar when it opens). Coordinates come from the
-  // trigger's viewport rect at open time.
-  const [stemMenuPos, setStemMenuPos] = useState<{ left: number; top: number } | null>(
-    null,
-  );
   const stemMixerRef = useRef<StemMixerHandle | null>(null);
   const [currentKey, setCurrentKey] = useState("C");
   const [logOpen, setLogOpen] = useState(false);
@@ -1005,6 +1366,8 @@ export default function App() {
   const [titleDraft, setTitleDraft] = useState("");
   const [artistDraft, setArtistDraft] = useState("");
   const [staveMode, setStaveMode] = useState<StaveMode>(savedStaveMode);
+  const [jianpu, setJianpu] = useState<boolean>(savedJianpu);
+  const displayPrefsRef = useRef({ staveMode, jianpu });
   const [theme, setTheme] = useState<"dark" | "light">(() =>
     document.documentElement.dataset.theme === "light" ? "light" : "dark",
   );
@@ -1023,17 +1386,40 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    localStorage.setItem(STAVE_KEY, staveMode);
+    displayPrefsRef.current = { staveMode, jianpu };
+    try {
+      localStorage.setItem(STAVE_KEY, staveMode);
+      localStorage.setItem(JIANPU_KEY, jianpu ? "1" : "0");
+    } catch {
+      // Storage is best-effort.
+    }
     const api = apiRef.current;
     if (!api) return;
-    applyStaveMode(api, staveMode);
+    applyStaveMode(api, staveMode, jianpu);
     try {
       api.updateSettings();
       if (api.score) api.render();
     } catch {
       // The renderer may be between loads; settings stay applied for next time.
     }
-  }, [staveMode]);
+  }, [staveMode, jianpu]);
+
+  useEffect(() => {
+    appPrefsRef.current = appPrefs;
+    try {
+      localStorage.setItem(APP_PREFS_KEY, JSON.stringify(appPrefs));
+    } catch {
+      // Storage is best-effort.
+    }
+  }, [appPrefs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(shortcuts));
+    } catch {
+      // Storage is best-effort.
+    }
+  }, [shortcuts]);
 
   useEffect(() => {
     jobRef.current = job;
@@ -1094,12 +1480,56 @@ export default function App() {
     setCountInBeat(0);
   }, []);
 
+  const clearAudition = useCallback(() => {
+    if (auditionTimerRef.current !== null) {
+      window.clearTimeout(auditionTimerRef.current);
+      auditionTimerRef.current = null;
+    }
+    if (auditioningRef.current) {
+      auditioningRef.current = false;
+      setAuditioning(false);
+    }
+  }, []);
+
   const clearBarHighlight = useCallback(() => {
     barSyncRef.current = null;
     barHighlightRef.current?.remove();
     barHighlightRef.current = null;
     // Hand the blue playback cursor back to alphaTab.
     hostRef.current?.classList.remove("has-stem-highlight");
+  }, []);
+
+  const clearLoopRange = useCallback((restoreLooping = loopingRef.current) => {
+    const hadRange = loopRangeRef.current !== null;
+    loopRangeRef.current = null;
+    setPreviewLoop(null);
+    if (!hadRange) return;
+    setLoopRange(null);
+    const api = apiRef.current;
+    if (api) {
+      api.playbackRange = null;
+      api.isLooping = restoreLooping;
+    }
+  }, []);
+
+  const commitLoopRange = useCallback((range: BarLoopRange) => {
+    loopRangeRef.current = range;
+    setLoopRange(range);
+    setPreviewLoop(null);
+    const api = apiRef.current;
+    if (!api?.score) return;
+    const ticks = loopTicksForRange(api.score, range);
+    if (!ticks) return;
+    api.playbackRange = { startTick: ticks.startTick, endTick: ticks.endTick };
+    api.isLooping = true;
+    // alphaTab handles mouseup as a click-seek after our pointerup listener.
+    // Put the playhead at the loop start on the next task so the click seek
+    // cannot leave it on the end bar of the new range.
+    window.setTimeout(() => {
+      const current = apiRef.current;
+      if (current !== api || loopRangeRef.current !== range) return;
+      current.tickPosition = ticks.startTick;
+    }, 0);
   }, []);
 
   // Draws a bar-sized rectangle over the rendered notation. alphaTab only
@@ -1247,27 +1677,85 @@ export default function App() {
       cancelCountIn();
       return;
     }
+    if (auditioningRef.current) {
+      // The preview occupies the synth in a "playing" state of its own; cut it
+      // first so the queued Play starts the main song from the saved position.
+      clearAudition();
+      try {
+        api.player?.pause();
+      } catch {
+        // Ignore a still-starting player.
+      }
+      stemMixerRef.current?.pause();
+      api.play();
+      return;
+    }
     if (playing) {
       api.pause();
       return;
     }
-    if (countIn && positionMs < 40) {
+    const ticks = loopTicksForRange(api.score, loopRangeRef.current);
+    if (ticks) {
+      const tick = Number(api.tickPosition) || 0;
+      if (tick < ticks.startTick || tick >= ticks.endTick) {
+        api.tickPosition = ticks.startTick;
+      }
+    }
+    // Starting at the top of the selected range is a fresh practice pass too,
+    // so the half-bar count-in applies there just like at song start. The loop
+    // wrap itself is handled by the player and never restarts the count-in.
+    const atLoopStart =
+      ticks != null && Math.abs((Number(api.tickPosition) || 0) - ticks.startTick) < 24;
+    if (countIn && (positionMs < 40 || atLoopStart)) {
       startCountIn();
       return;
     }
     // The stem preview and the score player share the speakers; never both.
     stemMixerRef.current?.pause();
     api.playPause();
-  }, [cancelCountIn, countIn, countInBeat, playing, positionMs, startCountIn]);
+  }, [cancelCountIn, clearAudition, countIn, countInBeat, playing, positionMs, startCountIn]);
 
-  // Space anywhere on the page mirrors the transport play/pause button. Text
-  // fields keep their native behavior; focused buttons are overridden so the
-  // shortcut always means play/pause. Native selects are blurred after a mouse
-  // pick below, so Space reaches this handler again.
+  const goToStart = useCallback(() => {
+    const api = apiRef.current;
+    if (!api?.score) return;
+    cancelCountIn();
+    api.stop();
+    api.tickPosition = 0;
+    setPositionMs(0);
+  }, [cancelCountIn]);
+
+  const toggleLoop = useCallback(() => {
+    // The top button is the whole-song loop toggle, but while a bar range is
+    // active it represents that range too. Clicking it always turns looping
+    // off and clears the range; the next click enables whole-song looping.
+    if (loopRangeRef.current) {
+      clearLoopRange(false);
+      setLooping(false);
+      return;
+    }
+    setLooping((value) => !value);
+  }, [clearLoopRange]);
+
+  const stepSpeed = useCallback((direction: -1 | 1) => {
+    setSpeed((current) => {
+      const snapped = snapSpeed(current);
+      const found = SPEED_OPTIONS.findIndex((option) => option === snapped);
+      const safeIndex = found >= 0 ? found : 2;
+      const nextIndex = Math.min(
+        SPEED_OPTIONS.length - 1,
+        Math.max(0, safeIndex + direction),
+      );
+      return SPEED_OPTIONS[nextIndex];
+    });
+  }, []);
+
+  // Playback shortcuts are customizable in Preferences. Text fields keep their
+  // native behavior; focused buttons are overridden so the shortcut always
+  // reaches transport control. Native selects are blurred after a mouse pick
+  // below, so shortcuts reach this handler again.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.code !== "Space" || event.repeat || event.isComposing) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.repeat || event.isComposing) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -1280,19 +1768,34 @@ export default function App() {
       }
       // Another capture-stage handler may already have dealt with the event.
       if (event.defaultPrevented) return;
-      // Modal overlays (trash / log / confirms) own the keyboard while they are
-      // open. Non-modal menus such as the stem popover must not block playback.
+      // Modal overlays (preferences / log / confirm) own the keyboard while
+      // they are open. Non-modal menus such as the stem popover must not block
+      // playback shortcuts.
       if (document.querySelector('[aria-modal="true"]')) return;
-      if (!apiRef.current?.score) return;
+      const pressed = bindingFromKeyboardEvent(event);
+      if (!pressed) return;
+      const action = SHORTCUT_DEFS.find(
+        (def) => shortcuts[def.id] === pressed,
+      )?.id;
+      if (!action) return;
+      if (action === "trackPlayPause") {
+        if (!stemMixerRef.current) return;
+      } else if (!apiRef.current?.score) {
+        return;
+      }
       event.preventDefault();
       // Capture phase: stop a focused task card / button from also acting on
-      // Space, so the shortcut always means play/pause.
+      // the same key.
       event.stopPropagation();
-      togglePlay();
+      if (action === "playPause") togglePlay();
+      else if (action === "trackPlayPause") stemMixerRef.current?.togglePlay();
+      else if (action === "goToStart") goToStart();
+      else if (action === "speedDown") stepSpeed(-1);
+      else if (action === "speedUp") stepSpeed(1);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [togglePlay]);
+  }, [goToStart, shortcuts, stepSpeed, togglePlay]);
 
   // macOS keeps focus on a native <select> after a mouse pick, so the next
   // Space opens the option list instead of playing. Drop focus once the value
@@ -1321,6 +1824,15 @@ export default function App() {
   }, []);
 
   useEffect(() => () => cancelCountIn(), [cancelCountIn]);
+
+  useEffect(
+    () => () => {
+      if (auditionTimerRef.current !== null) {
+        window.clearTimeout(auditionTimerRef.current);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     localStorage.setItem(SIDEBAR_KEY, sidebarCollapsed ? "1" : "0");
@@ -1362,7 +1874,9 @@ export default function App() {
         if (!res.ok) return;
         const data = (await res.json()) as { stems?: StemInfo[] };
         if (cancelled) return;
-        const list = Array.isArray(data.stems) ? data.stems : [];
+        const list = Array.isArray(data.stems)
+          ? data.stems.filter((stem) => stem.name !== "original")
+          : [];
         setStems(list);
       } catch {
         // Preview is optional; the score stays usable when it fails.
@@ -1376,12 +1890,15 @@ export default function App() {
   useEffect(() => {
     if (!hostRef.current) return;
 
-    const savedStave = savedStaveMode();
+    const saved = displayPrefsRef.current;
     const api = new alphaTab.AlphaTabApi(hostRef.current, {
       core: {
         fontDirectory: `${import.meta.env.BASE_URL}font/`,
         // Required for the noteMouseDown / noteMouseUp hit-testing events.
         includeNoteBounds: true,
+        // Keep rendering on the main thread so the jianpu-below-tab factory
+        // order above is used (workers have their own default renderer list).
+        useWorkers: false,
       },
       player: {
         enablePlayer: true,
@@ -1389,6 +1906,11 @@ export default function App() {
         enableCursor: true,
         enableAnimatedBeatCursor: true,
         enableElementHighlighting: true,
+        enableSeekToClick: true,
+        // XBass selects whole bars with its own pointer drag; alphaTab's
+        // built-in beat-level range selection would fight it and duplicate the
+        // highlight. Keep click-to-seek, disable only the built-in drag range.
+        enablePlaybackRangeSelection: false,
         scrollElement: ".viewer",
         scrollMode: alphaTab.ScrollMode.OffScreen,
         scrollOffsetY: 48,
@@ -1398,18 +1920,13 @@ export default function App() {
         scale: 1.0,
         // alphaTab.BarNumberDisplay.AllBars (the enum is not exported).
         barNumberDisplay: 0,
-        staveProfile:
-          savedStave === "tab"
-            ? alphaTab.StaveProfile.Tab
-            : alphaTab.StaveProfile.ScoreTab,
+        staveProfile: alphaTab.StaveProfile.Default,
       },
       notation: {
-        rhythmMode:
-          savedStave === "tab"
-            ? alphaTab.TabRhythmMode.ShowWithBars
-            : alphaTab.TabRhythmMode.Automatic,
+        rhythmMode: alphaTab.TabRhythmMode.Automatic,
       },
     } as any);
+    applyStaveMode(api, saved.staveMode, saved.jianpu);
 
     apiRef.current = api;
     if (import.meta.env.DEV) {
@@ -1418,8 +1935,11 @@ export default function App() {
     applyScoreColors(api, document.documentElement.dataset.theme === "light" ? "light" : "dark");
 
     api.scoreLoaded.on((s: any) => {
-      // A new score invalidates any bar highlight from the previous project.
+      // A new score invalidates highlights and the loop range from the
+      // previous project.
       clearBarHighlight();
+      clearLoopRange();
+      clearLoopOverlay(hostRef.current);
       // The score is loaded before the player generates its MIDI, so applying
       // the saved timbre here is enough for playback to pick it up.
       const tracks: any[] = s.tracks ?? [];
@@ -1447,12 +1967,17 @@ export default function App() {
       s.stylesheet.barNumberDisplay = 0;
       if (s.stylesheet.scoreConfig) s.stylesheet.scoreConfig.barNumber = 0;
       if (s.stylesheet.tabConfig) s.stylesheet.tabConfig.barNumber = 0;
+      // Apply the current view preferences after every load (including GP
+      // reloads after tuning changes) so the displayed staves match the UI.
+      const displayPrefs = displayPrefsRef.current;
+      applyScoreDisplay(s, displayPrefs.staveMode, displayPrefs.jianpu);
       currentKeyRef.current = targetKey;
       setCurrentKey(targetKey);
       setPositionMs(0);
       setDurationMs(scoreDurationMs(s));
       setTitleDraft(s.title ?? "");
       setArtistDraft(s.artist ?? "");
+      setScoreTuning(scoreBassTuning(s));
       setScore(s);
       // The renderer may briefly use its default (dark-theme) glyph colors when
       // a new score replaces the old one. Re-apply the current palette right
@@ -1477,7 +2002,13 @@ export default function App() {
     api.playerStateChanged.on((args: any) => {
       const isPlaying = args.state === alphaTab.synth.PlayerState.Playing;
       // Once the score player runs, its own bar cursor takes over.
-      if (isPlaying) clearBarHighlight();
+      if (isPlaying) {
+        clearBarHighlight();
+        // Starting the main song ends any running timbre audition and
+        // dismisses the timbre menu so the score stays unobstructed.
+        clearAudition();
+        setTimbreOpen(false);
+      }
       setPlaying(isPlaying);
     });
     api.playerPositionChanged.on((args: any) => {
@@ -1489,26 +2020,36 @@ export default function App() {
         setPositionMs(args.currentTime ?? 0);
       }
     });
+    // Clicking a beat hands "current position" feedback back to the blue
+    // playback cursor. The seek that follows the click is alphaTab's own
+    // beatMouseUp path, so the same beat-level event is the reliable hook: a
+    // lingering amber stem-preview box would otherwise keep the cursor hidden
+    // (opacity 0) even after the stem audio stopped, so the seek worked but
+    // nothing visible marked the clicked note. noteMouseDown only fires on
+    // exact note-head hits and misses most score clicks.
+    api.beatMouseDown.on(() => clearBarHighlight());
     if (NOTE_EDITOR_ENABLED) {
       api.noteMouseDown.on((note: any) => selectNote(note));
     }
     api.error.on((e: any) => setError(String(e)));
     // A re-render (theme, stave profile, edited note) changes the layout, so
-    // keep the bar highlight glued to the freshly rendered bounds.
+    // keep the bar highlight and loop range glued to the fresh bounds.
     api.renderFinished.on(() => {
       const pending = barSyncRef.current;
       if (pending != null) placeBarHighlight(api, pending, false);
+      renderLoopOverlay(hostRef.current, api, displayLoopRef.current);
     });
 
     return () => {
       clearBarHighlight();
+      clearLoopOverlay(hostRef.current);
       api.destroy();
       apiRef.current = null;
       if (import.meta.env.DEV && (window as any).__xbassApi === api) {
         delete (window as any).__xbassApi;
       }
     };
-  }, [clearBarHighlight, placeBarHighlight, selectNote]);
+  }, [clearAudition, clearBarHighlight, clearLoopRange, placeBarHighlight, selectNote]);
 
   useEffect(() => {
     if (import.meta.env.DEV) {
@@ -1522,6 +2063,300 @@ export default function App() {
       }
     };
   }, [selectNote]);
+
+  // A different project (or a freshly uploaded job) never carries a bar loop
+  // from the previous score, even before the next score finishes loading.
+  useEffect(() => {
+    clearLoopRange();
+  }, [jobId, clearLoopRange]);
+
+  // Leaving the current project stops any preview phrase that is still going.
+  useEffect(() => {
+    if (!auditioningRef.current) return;
+    try {
+      apiRef.current?.player?.pause();
+    } catch {
+      // The player may already be shutting down with the old score.
+    }
+    clearAudition();
+  }, [jobId, clearAudition]);
+
+  // Redraw the range overlay whenever the displayed selection, score or
+  // layout settings change; renderFinished also refreshes it after async
+  // alphaTab layout passes.
+  useEffect(() => {
+    renderLoopOverlay(hostRef.current, apiRef.current, displayLoop);
+  }, [displayLoop, score, theme, staveMode, jianpu]);
+
+  // Width changes trigger alphaTab's own relayout/renderFinished, but observe
+  // the host as well so the overlay never sits at stale bounds while a resize
+  // is still settling.
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || typeof ResizeObserver === "undefined") return;
+    let frame: number | null = null;
+    const observer = new ResizeObserver(() => {
+      if (frame != null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        renderLoopOverlay(hostRef.current, apiRef.current, displayLoopRef.current);
+      });
+    });
+    observer.observe(host);
+    return () => {
+      observer.disconnect();
+      if (frame != null) window.cancelAnimationFrame(frame);
+    };
+  }, []);
+
+  // Whole-bar loop selection: pointerdown/up are handled here while alphaTab
+  // keeps its ordinary click-to-seek behavior. A click without movement clears
+  // the range; a drag selects every bar from the start bar to the bar under
+  // the pointer, in either direction and across staff systems.
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
+    type DragSession = {
+      pointerId: number;
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastY: number;
+      startBar: number;
+      currentBar: number;
+      dragging: boolean;
+      cancelled: boolean;
+      raf: number | null;
+    };
+
+    let active: DragSession | null = null;
+
+    const stopAutoScroll = (session: DragSession) => {
+      if (session.raf != null) {
+        window.cancelAnimationFrame(session.raf);
+        session.raf = null;
+      }
+    };
+
+    const setPreview = (session: DragSession, bar: number) => {
+      session.currentBar = bar;
+      const range = normalizeBarRange(session.startBar, bar);
+      setPreviewLoop((previous) =>
+        sameBarRange(previous, range) ? previous : range,
+      );
+    };
+
+    const startAutoScroll = (session: DragSession) => {
+      if (session.raf != null) return;
+      const step = () => {
+        if (active !== session) {
+          session.raf = null;
+          return;
+        }
+        const viewer = viewerRef.current;
+        if (!viewer) {
+          session.raf = null;
+          return;
+        }
+        const rect = viewer.getBoundingClientRect();
+        const margin = 44;
+        const canUp = viewer.scrollTop > 0;
+        const canDown =
+          viewer.scrollTop + viewer.clientHeight < viewer.scrollHeight - 1;
+        const dir =
+          session.lastY < rect.top + margin && canUp
+            ? -1
+            : session.lastY > rect.bottom - margin && canDown
+              ? 1
+              : 0;
+        if (dir === 0) {
+          session.raf = null;
+          return;
+        }
+        const depth =
+          dir < 0
+            ? rect.top + margin - session.lastY
+            : session.lastY - (rect.bottom - margin);
+        const amount = Math.min(26, Math.max(4, Math.ceil(depth / 2) + 4));
+        viewer.scrollTop += dir * amount;
+        const bar = findBarIndexAtPoint(
+          apiRef.current,
+          host,
+          session.lastX,
+          session.lastY,
+          { clamp: true },
+        );
+        if (bar != null) setPreview(session, bar);
+        session.raf = window.requestAnimationFrame(step);
+      };
+      session.raf = window.requestAnimationFrame(step);
+    };
+
+    const onMove = (event: PointerEvent) => {
+      const session = active;
+      if (!session || event.pointerId !== session.pointerId) return;
+      session.lastX = event.clientX;
+      session.lastY = event.clientY;
+      if (!session.dragging) {
+        const dx = event.clientX - session.startX;
+        const dy = event.clientY - session.startY;
+        if (dx * dx + dy * dy < 25) return;
+        session.dragging = true;
+        cancelCountIn();
+        clearBarHighlight();
+        host.classList.add("is-loop-selecting");
+        document.body.classList.add("is-loop-dragging");
+      }
+      const bar = findBarIndexAtPoint(
+        apiRef.current,
+        host,
+        event.clientX,
+        event.clientY,
+        { clamp: true },
+      );
+      if (bar != null) setPreview(session, bar);
+      startAutoScroll(session);
+    };
+
+    const finishSession = () => {
+      const session = active;
+      if (!session) return null;
+      stopAutoScroll(session);
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("keydown", onKeyDown, true);
+      host.classList.remove("is-loop-selecting");
+      document.body.classList.remove("is-loop-dragging");
+      active = null;
+      return session;
+    };
+
+    const onUp = (event: PointerEvent) => {
+      const session = active;
+      if (!session || event.pointerId !== session.pointerId) return;
+      if (session.cancelled) {
+        // Escape cancelled the selection, but alphaTab still saw the original
+        // mousedown. Suppress its click-seek for the matching mouseup so the
+        // cancelled drag does not jump the playhead when the button is released.
+        const api = apiRef.current;
+        if (api?.settings?.player) {
+          const previous = api.settings.player.enableSeekToClick;
+          api.settings.player.enableSeekToClick = false;
+          window.setTimeout(() => {
+            api.settings.player.enableSeekToClick = previous;
+          }, 0);
+        }
+        finishSession();
+        return;
+      }
+      session.lastX = event.clientX;
+      session.lastY = event.clientY;
+      if (!session.dragging) {
+        finishSession();
+        clearLoopRange();
+        return;
+      }
+      const bar = findBarIndexAtPoint(
+        apiRef.current,
+        host,
+        event.clientX,
+        event.clientY,
+        { clamp: true },
+      );
+      if (bar != null) session.currentBar = bar;
+      const range = normalizeBarRange(session.startBar, session.currentBar);
+      finishSession();
+      commitLoopRange(range);
+    };
+
+    const cancelDrag = (keepForRelease: boolean) => {
+      const session = active;
+      if (!session) return;
+      setPreviewLoop(null);
+      if (!keepForRelease) {
+        finishSession();
+        return;
+      }
+      // Keep the pointerup listener to swallow the release, but stop tracking
+      // movement and release modifiers immediately.
+      session.cancelled = true;
+      stopAutoScroll(session);
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("keydown", onKeyDown, true);
+      host.classList.remove("is-loop-selecting");
+      document.body.classList.remove("is-loop-dragging");
+    };
+
+    const onCancel = (event: PointerEvent) => {
+      if (!active || event.pointerId !== active.pointerId) return;
+      cancelDrag(false);
+    };
+
+    const onBlur = () => cancelDrag(false);
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !active) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelDrag(true);
+    };
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (
+        event.button !== 0 ||
+        !event.isPrimary ||
+        event.pointerType === "touch" ||
+        active
+      ) {
+        return;
+      }
+      const bar = findBarIndexAtPoint(
+        apiRef.current,
+        host,
+        event.clientX,
+        event.clientY,
+      );
+      if (bar == null) return;
+      active = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        lastX: event.clientX,
+        lastY: event.clientY,
+        startBar: bar,
+        currentBar: bar,
+        dragging: false,
+        cancelled: false,
+        raf: null,
+      };
+      window.addEventListener("pointermove", onMove, true);
+      window.addEventListener("pointerup", onUp, true);
+      window.addEventListener("pointercancel", onCancel, true);
+      window.addEventListener("blur", onBlur);
+      window.addEventListener("keydown", onKeyDown, true);
+    };
+
+    host.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      host.removeEventListener("pointerdown", onPointerDown);
+      if (active) {
+        stopAutoScroll(active);
+        active = null;
+      }
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("keydown", onKeyDown, true);
+      host.classList.remove("is-loop-selecting");
+      document.body.classList.remove("is-loop-dragging");
+    };
+  }, [cancelCountIn, clearBarHighlight, clearLoopRange, commitLoopRange]);
 
   useEffect(() => {
     if (apiRef.current) {
@@ -1555,8 +2390,14 @@ export default function App() {
     // The built-in count-in is always one full bar; the custom count-in above
     // implements the requested half-bar instead.
     api.countInVolume = 0;
-    api.isLooping = looping;
-  }, [metronome, looping, score]);
+    const ticks = loopTicksForRange(score, loopRange);
+    api.playbackRange = ticks
+      ? { startTick: ticks.startTick, endTick: ticks.endTick }
+      : null;
+    // A selected bar range always loops while it exists; clearing it hands
+    // control back to the persisted whole-song loop preference.
+    api.isLooping = looping || Boolean(ticks);
+  }, [metronome, looping, score, loopRange]);
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -1591,32 +2432,22 @@ export default function App() {
   }, [speedOpen]);
 
   useEffect(() => {
-    if (!stemMenuOpen) return;
-    const onPointerDown = (event: MouseEvent) => {      if (!stemMenuRef.current?.contains(event.target as Node)) setStemMenuOpen(false);
+    if (!timbreOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!timbreMenuRef.current?.contains(event.target as Node)) {
+        setTimbreOpen(false);
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setStemMenuOpen(false);
+      if (event.key === "Escape") setTimbreOpen(false);
     };
-    // Fixed coordinates go stale as soon as anything scrolls, so dismiss
-    // instead of trying to chase the trigger.
-    const onScroll = () => setStemMenuOpen(false);
     document.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onScroll);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onScroll);
     };
-  }, [stemMenuOpen]);
-
-  // The popover uses viewport coordinates captured on open; a new project or
-  // tab invalidates them, so never carry it across.
-  useEffect(() => {
-    setStemMenuOpen(false);
-  }, [jobId, railTab]);
+  }, [timbreOpen]);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current !== null) {
@@ -1667,7 +2498,10 @@ export default function App() {
   }, [logText]);
 
   const loadProject = useCallback(async (id: string) => {
-    const res = await fetch(`/api/projects/${id}/gp`);
+    const res = await fetch(
+      `/api/projects/${id}/gp`,
+      import.meta.env.DEV ? { cache: "no-store" } : undefined,
+    );
     if (!res.ok) {
       setError(`加载 GP 失败：${res.status}`);
       return;
@@ -1701,6 +2535,13 @@ export default function App() {
           if (next.status === "done") {
             setBusy(false);
             localStorage.setItem(LAST_JOB_KEY, id);
+            if (
+              appPrefsRef.current.completionSound &&
+              chimeJobRef.current !== id
+            ) {
+              chimeJobRef.current = id;
+              playTaskDoneChime();
+            }
             await loadProject(id);
             void refreshRecent();
             return;
@@ -1736,8 +2577,6 @@ export default function App() {
       setLogText("");
       localStorage.setItem(LAST_JOB_KEY, id);
       setPendingFile(null);
-      setStemFiles([]);
-      setBassIndex(0);
       setScore(null);
       setPositionMs(0);
       setDurationMs(0);
@@ -1789,8 +2628,7 @@ export default function App() {
       setError(null);
       setPendingFile(file);
       setPendingKey("auto");
-      setStemFiles([]);
-      setBassIndex(0);
+      setPendingTuning(4);
       setJob(null);
       setJobId(null);
       jobRef.current = null;
@@ -1813,42 +2651,6 @@ export default function App() {
     [busy, cancelCountIn, stopPolling],
   );
 
-  const prepareBassFiles = useCallback(
-    (files: File[]) => {
-      if (busy || files.length === 0) return;
-      const index = pickBassIndex(files);
-      prepareFile(files[index]);
-      setStemFiles(files);
-      setBassIndex(index);
-    },
-    [busy, prepareFile],
-  );
-
-  const chooseBassFile = useCallback(
-    (index: number) => {
-      const file = stemFiles[index];
-      if (!file || busy) return;
-      prepareFile(file);
-      // prepareFile clears the candidate list; restore it so the selector can
-      // still switch between the other files the user dropped.
-      setStemFiles(stemFiles);
-      setBassIndex(index);
-    },
-    [busy, prepareFile, stemFiles],
-  );
-
-  const changeInputMode = useCallback(
-    (mode: "auto" | "bass") => {
-      if (busy || mode === inputMode) return;
-      setInputMode(mode);
-      setPendingFile(null);
-      setStemFiles([]);
-      setBassIndex(0);
-      setError(null);
-    },
-    [busy, inputMode],
-  );
-
   const startJob = useCallback(() => {
     if (!pendingFile || busy) return;
     const file = pendingFile;
@@ -1858,7 +2660,6 @@ export default function App() {
     setBusy(true);
     setUploadPct(0);
     setPendingFile(null);
-    setStemFiles([]);
     setScore(null);
     setPositionMs(0);
     setDurationMs(0);
@@ -1885,11 +2686,12 @@ export default function App() {
     const fd = new FormData();
     fd.append("file", file);
     if (key !== "auto") fd.append("key", key);
-    if (inputMode !== "bass") fd.append("separate", "1");
+    fd.append("separate", "1");
+    fd.append("tuning", String(pendingTuning));
 
     const xhr = new XMLHttpRequest();
     xhrRef.current = xhr;
-    xhr.open("POST", inputMode === "bass" ? "/api/transcribe/bass" : "/api/transcribe");
+    xhr.open("POST", "/api/transcribe");
     xhr.upload.onprogress = (event) => {
       if (!event.lengthComputable) return;
       const pct = Math.round((event.loaded / event.total) * 100);
@@ -1932,11 +2734,13 @@ export default function App() {
       xhrRef.current = null;
     };
     xhr.send(fd);
-  }, [busy, inputMode, pendingFile, pendingKey, pollJob, refreshRecent]);
+  }, [busy, pendingFile, pendingKey, pendingTuning, pollJob, refreshRecent]);
 
   useEffect(() => {
     const saved = localStorage.getItem(LAST_JOB_KEY);
-    if (saved) void restoreJob(saved);
+    if (saved && initialPrefsRef.current.restoreLastProject) {
+      void restoreJob(saved);
+    }
     void refreshRecent();
     void refreshTrash();
     return () => {
@@ -1961,24 +2765,16 @@ export default function App() {
   }, [logOpen]);
 
   const onFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    if (inputMode === "bass") {
-      prepareBassFiles(files);
-    } else if (files[0]) {
-      prepareFile(files[0]);
-    }
+    const file = e.target.files?.[0];
+    if (file) prepareFile(file);
     e.target.value = "";
   };
 
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     if (busy) return;
-    const files = Array.from(e.dataTransfer.files ?? []);
-    if (inputMode === "bass") {
-      prepareBassFiles(files);
-    } else if (files[0]) {
-      prepareFile(files[0]);
-    }
+    const file = e.dataTransfer.files?.[0];
+    if (file) prepareFile(file);
   };
 
   const toggleLog = () => {
@@ -2219,24 +3015,170 @@ export default function App() {
     [],
   );
 
-  const changeTimbre = useCallback((value: string) => {
-    setTimbre(value);
-    timbreRef.current = value;
-    const api = apiRef.current;
-    if (!api?.score) return;
-    if (value === "auto") {
-      restoreTimbreBase(timbreBaseRef.current);
-    } else {
+  const applyScoreTuning = useCallback(
+    (target: BassTuning) => {
+      const api = apiRef.current;
+      if (!api?.score) return;
+      if (scoreBassTuning(api.score) === target) {
+        setScoreTuning(target);
+        return;
+      }
+      setError(null);
+      const result = convertScoreTuning(api.score, target);
+      if (!result.changed) return;
+      setScoreTuning(target);
+      selectedRef.current = null;
+      setSelected(null);
+      highlightRef.current = null;
+      historyRef.current = [];
+      setHistoryLen(0);
+      clearBarHighlight();
+      api.stop();
+      stemMixerRef.current?.pause();
+      try {
+        // Export and reload so alphaTab rebuilds all tie/hammer/slide links
+        // and empty beats become proper rests, matching a reopened project.
+        const bytes: Uint8Array = new alphaTab.exporter.Gp7Exporter().export(
+          api.score,
+          api.settings,
+        );
+        const id = jobIdRef.current;
+        if (id) {
+          void fetch(`/api/projects/${id}/gp`, {
+            method: "PUT",
+            body: bytes as unknown as BodyInit,
+          }).catch(() => {
+            // Switching still works even if saving best-effort fails.
+          });
+        }
+        api.load(bytes);
+      } catch (e) {
+        setError(`切换弦数失败：${e instanceof Error ? e.message : String(e)}`);
+        api.render();
+      }
+    },
+    [clearBarHighlight],
+  );
+
+  const requestTuningChange = useCallback(
+    (target: BassTuning) => {
+      const api = apiRef.current;
+      if (!api?.score || target === scoreTuning) return;
+      if (target === 4) {
+        const counts = scoreTuningDowngrade(api.score);
+        if (counts.dropped > 0) {
+          setConfirmTuning(counts);
+          return;
+        }
+      }
+      applyScoreTuning(target);
+    },
+    [applyScoreTuning, scoreTuning],
+  );
+
+  const resolveAuditionProgram = useCallback((value: string): number => {
+    if (value !== "auto") {
       const program = Number(value);
-      if (!Number.isFinite(program)) return;
-      applyTimbreToScore(api.score, program);
+      if (Number.isFinite(program)) return program;
     }
-    try {
-      api.loadMidiForScore();
-    } catch {
-      // The player may still be starting up; the next load applies the program.
-    }
+    const baseProgram = timbreBaseRef.current?.tracks?.[0]?.program;
+    if (typeof baseProgram === "number") return baseProgram;
+    const scoreProgram = apiRef.current?.score?.tracks?.[0]?.playbackInfo?.program;
+    return typeof scoreProgram === "number" ? scoreProgram : 33;
   }, []);
+
+  const startTimbreAudition = useCallback(
+    (program?: number) => {
+      const api = apiRef.current;
+      if (!api?.score || !api.player || !api.isReadyForPlayback) return;
+      cancelCountIn();
+      // Audition shares the synth with score playback; pause the song in place
+      // so the main cursor and scroll position stay untouched.
+      if (api.playerState === alphaTab.synth.PlayerState.Playing) {
+        api.pause();
+      }
+      stemMixerRef.current?.pause();
+      try {
+        api.player.playOneTimeMidiFile(
+          buildTimbreAuditionMidi(program ?? resolveAuditionProgram(timbreRef.current)),
+        );
+      } catch {
+        return;
+      }
+      if (auditionTimerRef.current !== null) {
+        window.clearTimeout(auditionTimerRef.current);
+      }
+      auditioningRef.current = true;
+      setAuditioning(true);
+      auditionTimerRef.current = window.setTimeout(() => {
+        auditionTimerRef.current = null;
+        auditioningRef.current = false;
+        setAuditioning(false);
+      }, TIMBRE_PREVIEW_MS);
+    },
+    [cancelCountIn, resolveAuditionProgram],
+  );
+
+  const toggleTimbreAudition = useCallback(() => {
+    if (auditioningRef.current) {
+      // Main playback is paused during an audition; pausing the synth cuts the
+      // one-time phrase without moving the main tick or cursor.
+      try {
+        apiRef.current?.player?.pause();
+      } catch {
+        // Ignore a player that is still shutting down.
+      }
+      clearAudition();
+      return;
+    }
+    startTimbreAudition();
+  }, [clearAudition, startTimbreAudition]);
+
+  const changeTimbre = useCallback(
+    (value: string) => {
+      setTimbre(value);
+      timbreRef.current = value;
+      const api = apiRef.current;
+      if (!api?.score) return;
+      // Regenerating the MIDI file stops the player, so changing the timbre
+      // also pauses any running song. Keep the tick, cursor and scroll exactly
+      // where they were; the next Play continues from there with the new sound.
+      cancelCountIn();
+      if (api.playerState === alphaTab.synth.PlayerState.Playing) {
+        api.pause();
+      }
+      const viewer = viewerRef.current;
+      const savedTick = api.tickPosition;
+      const savedScroll = viewer?.scrollTop ?? 0;
+      if (value === "auto") {
+        restoreTimbreBase(timbreBaseRef.current);
+      } else {
+        const program = Number(value);
+        if (!Number.isFinite(program)) return;
+        applyTimbreToScore(api.score, program);
+      }
+      const token = ++timbreScrollTokenRef.current;
+      const restoreView = () => {
+        if (timbreScrollTokenRef.current !== token) return;
+        if (viewer?.isConnected) viewer.scrollTop = savedScroll;
+      };
+      try {
+        api.loadMidiForScore();
+        api.tickPosition = savedTick;
+        setPositionMs(api.timePosition);
+        restoreView();
+      } catch {
+        // The player may still be starting up; the next load applies the program.
+      }
+      window.requestAnimationFrame(restoreView);
+      window.setTimeout(restoreView, 120);
+      // If a preview phrase is running, restart it with the newly picked tone.
+      if (auditioningRef.current) {
+        startTimbreAudition(resolveAuditionProgram(value));
+      }
+    },
+    [cancelCountIn, resolveAuditionProgram, startTimbreAudition],
+  );
 
   const toggleStemVisibility = useCallback((name: string) => {
     setHiddenStems((current) =>
@@ -2255,20 +3197,38 @@ export default function App() {
     setHiddenStems(stems.map((stem) => stem.name));
   }, [stems]);
 
-  const closeStemMenu = useCallback(() => setStemMenuOpen(false), []);
+  const closePreferences = useCallback(() => setPrefsOpen(false), []);
 
-  const openStemMenu = useCallback(() => {
-    const trigger = stemMenuRef.current;
-    if (!trigger) return;
-    const rect = trigger.getBoundingClientRect();
-    setStemMenuPos({
-      left: Math.min(
-        Math.max(8, rect.left),
-        window.innerWidth - STEM_MENU_WIDTH - 8,
-      ),
-      top: rect.bottom + 6,
+  const changePreferences = useCallback((patch: Partial<AppPreferences>) => {
+    setAppPrefs((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const changeShortcut = useCallback(
+    (action: ShortcutAction, binding: string) => {
+      setShortcuts((current) => ({ ...current, [action]: binding }));
+    },
+    [],
+  );
+
+  const resetShortcut = useCallback((action: ShortcutAction) => {
+    setShortcuts((current) => {
+      const def = SHORTCUT_DEFS.find((item) => item.id === action);
+      if (!def) return current;
+      const target = def.defaultKey;
+      const occupied = SHORTCUT_DEFS.find(
+        (item) => item.id !== action && current[item.id] === target,
+      );
+      const next = { ...current, [action]: target };
+      if (occupied) next[occupied.id] = current[action];
+      return next;
     });
-    setStemMenuOpen(true);
+  }, []);
+
+  const resetPreferences = useCallback(() => {
+    // Preferences owns only these app-level settings and shortcuts. Theme,
+    // playback, right-panel settings and project data stay untouched.
+    setAppPrefs({ ...DEFAULT_APP_PREFS });
+    setShortcuts({ ...DEFAULT_SHORTCUTS });
   }, []);
 
   const setStemMixerVisible = useCallback(
@@ -2389,6 +3349,8 @@ export default function App() {
           : stemHiddenCount > 0
             ? `隐藏 ${stemHiddenCount} 轨`
             : "全部显示";
+  const timbreLabel =
+    TIMBRE_OPTIONS.find((option) => option.value === timbre)?.label ?? "跟随乐谱";
   const statusMain =
     uploading && uploadPct > 0
       ? `上传中 ${uploadPct}%`
@@ -2411,7 +3373,7 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <span className="logo">XB</span>
+          <BrandMark className="logo" />
           <div className="brand-copy">
             <div className="brand-title">
               <h1>XBass</h1>
@@ -2515,10 +3477,16 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={`transport-option ${looping ? "active" : ""}`}
-            aria-pressed={looping}
-            title={looping ? "关闭循环播放" : "开启循环播放"}
-            onClick={() => setLooping((value) => !value)}
+            className={`transport-option ${looping || loopRange ? "active" : ""}`}
+            aria-pressed={looping || loopRange !== null}
+            title={
+              loopRange
+                ? "清除片段循环并关闭循环播放"
+                : looping
+                  ? "关闭循环播放"
+                  : "开启循环播放"
+            }
+            onClick={toggleLoop}
           >
             循环
           </button>
@@ -2565,8 +3533,95 @@ export default function App() {
               </div>
             )}
           </div>
+          <span className="transport-divider" aria-hidden="true" />
+          <div
+            className={`transport-timbre ${timbreOpen ? "is-open" : ""}`}
+            ref={timbreMenuRef}
+          >
+            <button
+              type="button"
+              className="transport-timbre-trigger"
+              onClick={() => setTimbreOpen((open) => !open)}
+              aria-haspopup="listbox"
+              aria-expanded={timbreOpen}
+              aria-label={`贝斯音色：${timbreLabel}`}
+              title="贝斯音色"
+            >
+              <span className="transport-timbre-label">音色</span>
+              <span className="transport-timbre-value">{timbreLabel}</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            {timbreOpen && (
+              <div className="timbre-popover" role="listbox" aria-label="贝斯音色">
+                {TIMBRE_OPTIONS.map((option) => {
+                  const active = timbre === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      className={`timbre-option ${active ? "is-active" : ""}`}
+                      onClick={() => {
+                        changeTimbre(option.value);
+                        if (!auditioningRef.current) setTimbreOpen(false);
+                      }}
+                    >
+                      <span>{option.label}</span>
+                      {active && (
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="m5 12.5 4.5 4.5L19 7.5" />
+                        </svg>
+                      )}
+                    </button>
+                  );
+                })}
+                <div className="timbre-popover-sep" aria-hidden="true" />
+                <button
+                  type="button"
+                  className={`timbre-audition-item ${auditioning ? "is-playing" : ""}`}
+                  disabled={!score}
+                  aria-pressed={auditioning}
+                  title={
+                    !score
+                      ? "生成乐谱后可试听音色"
+                      : auditioning
+                        ? "停止试听"
+                        : "试听当前音色"
+                  }
+                  onClick={toggleTimbreAudition}
+                >
+                  {auditioning ? (
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M7 6h10v12H7z" />
+                    </svg>
+                  ) : (
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M8 5.2v13.6L19 12z" />
+                    </svg>
+                  )}
+                  <span>{auditioning ? "停止试听" : "试听当前音色"}</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
         <div className="top-actions">
+          <button
+            type="button"
+            className="theme-toggle prefs-toggle"
+            onClick={() => setPrefsOpen(true)}
+            title="首选项"
+            aria-label="首选项"
+            aria-haspopup="dialog"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
           <button
             type="button"
             className="theme-toggle"
@@ -2636,8 +3691,8 @@ export default function App() {
           <button
             type="button"
             className="sidebar-restore"
-            title="展开侧栏"
-            aria-label="展开侧栏"
+            title="点击展开"
+            aria-label="点击展开"
             onClick={() => setSidebarCollapsed(false)}
           >
             »
@@ -2648,47 +3703,20 @@ export default function App() {
               className="file-input"
               type="file"
               accept="audio/*"
-              multiple={inputMode === "bass"}
               onChange={onFile}
               disabled={busy}
             />
             <div className="panel-head">
               <h2>项目</h2>
               <div className="panel-head-side">
-                <span className="panel-hint">本机处理</span>
                 <button
                   type="button"
                   className="panel-collapse"
-                  title="收起侧栏"
-                  aria-label="收起侧栏"
+                  title="点击折叠"
+                  aria-label="点击折叠"
                   onClick={() => setSidebarCollapsed(true)}
                 >
                   «
-                </button>
-              </div>
-            </div>
-            <div className="input-mode">
-              <span className="input-mode-label">输入</span>
-              <div
-                className="segmented input-mode-switch"
-                role="group"
-                aria-label="输入方式"
-              >
-                <button
-                  type="button"
-                  className={inputMode === "auto" ? "active" : ""}
-                  disabled={busy}
-                  onClick={() => changeInputMode("auto")}
-                >
-                  自动分轨
-                </button>
-                <button
-                  type="button"
-                  className={inputMode === "bass" ? "active" : ""}
-                  disabled={busy}
-                  onClick={() => changeInputMode("bass")}
-                >
-                  已有贝斯轨
                 </button>
               </div>
             </div>
@@ -2696,7 +3724,7 @@ export default function App() {
               className={`dropzone ${busy ? "disabled" : ""}`}
               role="button"
               tabIndex={0}
-              aria-label={inputMode === "bass" ? "选择贝斯轨文件" : "选择音频文件"}
+              aria-label="选择音频文件"
               onClick={() => !busy && fileInputRef.current?.click()}
               onKeyDown={(e) => {
                 if (!busy && (e.key === "Enter" || e.key === " ")) {
@@ -2711,45 +3739,32 @@ export default function App() {
                 <path d="M12 15V3m0 0L8 7m4-4 4 4M5 20h14" />
               </svg>
               <p className="dropzone-title">
-                {pendingFile
-                  ? pendingFile.name
-                  : inputMode === "bass"
-                    ? "拖入贝斯轨"
-                    : "拖入音频"}
+                {pendingFile ? pendingFile.name : "拖入音频"}
               </p>
               <p className="hint">
                 {pendingFile
-                  ? inputMode === "bass" && stemFiles.length > 1
-                    ? `${fmtBytes(pendingFile.size)} · 已选 ${stemFiles.length} 个，使用第 ${bassIndex + 1} 个 · 点击更换`
-                    : `${fmtBytes(pendingFile.size)} · 点击更换文件`
-                  : inputMode === "bass"
-                    ? "只使用贝斯轨，跳过分轨 · 可多选自动识别"
-                    : "mp3 / wav / flac · 点击也可以选择"}
+                  ? `${fmtBytes(pendingFile.size)} · 点击更换文件`
+                  : "mp3 / wav / flac · 点击也可以选择"}
               </p>
             </div>
-            {inputMode === "bass" && (
-              <div className="bass-mode">
-                <p className="bass-mode-hint">
-                  跳过分轨，BPM 用贝斯轨检测，结果可能偏快或偏慢。
-                </p>
-                {stemFiles.length > 1 && (
-                  <label className="bass-pick">
-                    <span>贝斯轨</span>
-                    <select
-                      value={bassIndex}
-                      disabled={busy}
-                      onChange={(event) => chooseBassFile(Number(event.target.value))}
-                    >
-                      {stemFiles.map((file, index) => (
-                        <option key={`${file.name}-${index}`} value={index}>
-                          {file.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
+            <div className={`tuning-picker ${pendingFile && !busy ? "" : "is-disabled"}`}>
+              <span className="tuning-picker-label">贝斯弦数</span>
+              <div className="tuning-switch" role="group" aria-label="贝斯弦数">
+                {([4, 5] as const).map((tuning) => (
+                  <button
+                    key={tuning}
+                    type="button"
+                    className={pendingTuning === tuning ? "active" : ""}
+                    aria-pressed={pendingTuning === tuning}
+                    disabled={!pendingFile || busy}
+                    onClick={() => setPendingTuning(tuning)}
+                  >
+                    <strong>{tuning} 弦</strong>
+                    <span>{tuning === 4 ? "EADG" : "BEADG"}</span>
+                  </button>
+                ))}
               </div>
-            )}
+            </div>
             {error && <pre className="error">{error}</pre>}
           </section>
 
@@ -2906,12 +3921,7 @@ export default function App() {
                 <div className="flow-head">
                   <div className="pipeline-actions">
                     {job?.bpm != null && (
-                      <span className="chip bpm">♪ {Number(job.bpm).toFixed(1)} BPM</span>
-                    )}
-                    {job?.bpmInput === "bass" && (
-                      <span className="chip" title="没有用原曲/鼓轨测速，BPM 可能偏快或偏慢">
-                        BPM 来自贝斯轨
-                      </span>
+                      <span className="chip bpm">♪ {Math.round(Number(job.bpm))} BPM</span>
                     )}
                     {job?.status === "running" && eta != null && (
                       <span className="chip">
@@ -2993,7 +4003,7 @@ export default function App() {
                     className={railTab === "settings" ? "active" : ""}
                     onClick={() => setRailTab("settings")}
                   >
-                    设置
+                    乐谱设置
                   </button>
                 </div>
                 <button
@@ -3050,27 +4060,19 @@ export default function App() {
                           <i>小节</i>
                           <b>{score.masterBars.length}</b>
                         </span>
-                        <label className="score-key">
-                          <i>
-                            调式
-                            {originalKey && (
-                              <span
-                                className={`key-origin ${
-                                  keyShift !== 0 ? "is-transposed" : ""
-                                }`}
-                                title={keyTitle}
-                              >
-                                {keyHint}
-                              </span>
-                            )}
-                          </i>
-                          <span className="score-key-control">
+                        <div className="score-key">
+                          <div className="score-key-control">
                             <select
                               value={currentKey}
                               aria-label="调式"
+                              title={keyTitle}
                               onChange={(e) => changeKey(e.target.value)}
                             >
-                              <KeyOptions mode={keyMode} origin={originalKey} />
+                              <KeyOptions
+                                mode={keyMode}
+                                origin={originalKey}
+                                current={currentKey}
+                              />
                             </select>
                             {originalKey && keyShift !== 0 && (
                               <button
@@ -3083,14 +4085,38 @@ export default function App() {
                                 ↺
                               </button>
                             )}
-                          </span>
-                        </label>
+                          </div>
+                        </div>
+                        <div className="score-tuning">
+                          <select
+                            value={scoreTuning}
+                            aria-label="贝斯弦数"
+                            title={
+                              scoreTuning === 5
+                                ? "标准五弦 BEADG"
+                                : "标准四弦 EADG"
+                            }
+                            onChange={(e) =>
+                              requestTuningChange(
+                                Number(e.target.value) === 5 ? 5 : 4,
+                              )
+                            }
+                            disabled={busy}
+                          >
+                            <option value={4} title="标准四弦 EADG">
+                              4 弦
+                            </option>
+                            <option value={5} title="标准五弦 BEADG">
+                              5 弦
+                            </option>
+                          </select>
+                        </div>
                       </div>
                     </>
                   ) : pendingFile ? (
                     <>
                       <p className="muted rail-empty">待开始 · 选好调式后开始</p>
-                      <div className="score-line">
+                      <div className="score-line pending-key-line">
                         <select
                           value={pendingKey}
                           aria-label="调式"
@@ -3173,22 +4199,6 @@ export default function App() {
               ) : (
                 <div className="rail-section settings-panel">
                   <div className="settings-pair">
-                    <label className="setting-field">
-                      <span>音色</span>
-                      <select
-                        value={timbre}
-                        aria-label="贝斯音色"
-                        onChange={(e) => changeTimbre(e.target.value)}
-                      >
-                        <option value="auto">跟随乐谱</option>
-                        {TIMBRES.map((item) => (
-                          <option key={item.program} value={String(item.program)}>
-                            {item.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-
                     <div className="setting-field">
                       <span>谱面显示</span>
                       <div className="segmented setting-segmented">
@@ -3208,145 +4218,64 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+
+                    <div className="setting-field">
+                      <span>简谱</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={jianpu}
+                        aria-label="简谱开关"
+                        className={`setting-switch ${jianpu ? "is-on" : ""}`}
+                        title={jianpu ? "关闭简谱" : "在谱面最下方显示简谱"}
+                        onClick={() => setJianpu((value) => !value)}
+                      >
+                        <span className="setting-switch-track" aria-hidden="true">
+                          <i />
+                        </span>
+                        <span className="setting-switch-text">
+                          {jianpu ? "开启" : "关闭"}
+                        </span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="settings-divider" aria-hidden="true" />
 
-                  <div className="settings-pair">
-                    <div className="setting-field">
-                      <span title="分轨显示与试听">分轨试听</span>
-                      {stems.length > 0 ? (
-                        <div className="stem-menu" ref={stemMenuRef}>
-                          <button
-                            type="button"
-                            className={`stem-select ${stemMenuOpen ? "is-open" : ""}`}
-                            onClick={() =>
-                              stemMenuOpen ? closeStemMenu() : openStemMenu()
-                            }
-                            aria-haspopup="dialog"
-                            aria-expanded={stemMenuOpen}
-                            title="分轨显示与试听栏"
-                          >
-                            <span>{stemMenuSummary}</span>
-                            <svg viewBox="0 0 24 24" aria-hidden="true">
-                              <path d="m6 9 6 6 6-6" />
-                            </svg>
-                          </button>
-                          {stemMenuOpen && (
-                            <div
-                              className="stem-popover"
-                              role="dialog"
-                              aria-label="分轨与试听"
-                              style={{
-                                left: stemMenuPos?.left ?? 0,
-                                top: stemMenuPos?.top ?? 0,
-                              }}
-                            >
-                              <div className="stem-popover-head">
-                                <span>试听栏</span>
-                                <button
-                                  type="button"
-                                  role="switch"
-                                  aria-checked={stemMixerVisible}
-                                  className={`stem-bar-switch ${stemMixerVisible ? "is-on" : ""}`}
-                                  title={
-                                    stemMixerVisible
-                                      ? "隐藏整条分轨试听栏"
-                                      : "显示整条分轨试听栏"
-                                  }
-                                  onClick={() =>
-                                    setStemMixerVisible(!stemMixerVisible)
-                                  }
-                                >
-                                  <i aria-hidden="true" />
-                                </button>
-                              </div>
-                              <div className="stem-popover-sep" aria-hidden="true" />
-                              {stems.map((stem) => {
-                                const visible = !hiddenStems.includes(stem.name);
-                                return (
-                                  <button
-                                    key={stem.name}
-                                    type="button"
-                                    aria-pressed={visible}
-                                    className={`stem-popover-item ${visible ? "" : "is-off"}`}
-                                    onClick={() => toggleStemVisibility(stem.name)}
-                                  >
-                                    <span
-                                      className={`stem-check ${visible ? "is-on" : ""}`}
-                                      aria-hidden="true"
-                                    >
-                                      {visible ? "✓" : ""}
-                                    </span>
-                                    <span
-                                      className="stem-dot"
-                                      style={{
-                                        background:
-                                          STEM_COLORS[stem.name] ?? "var(--blue)",
-                                      }}
-                                      aria-hidden="true"
-                                    />
-                                    <span>{stem.label}</span>
-                                  </button>
-                                );
-                              })}
-                              <div className="stem-popover-sep" aria-hidden="true" />
-                              {originalKey && keyShift !== 0 && (
-                                <p className="stem-popover-note">
-                                  分轨试听保持原调 {originalKeyLabel}
-                                </p>
-                              )}
-                              <div className="stem-popover-foot">
-                                <button type="button" onClick={showAllStems}>
-                                  全部显示
-                                </button>
-                                <button type="button" onClick={hideAllStems}>
-                                  全部隐藏
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <p className="muted settings-hint">生成分轨后可配置。</p>
-                      )}
-                    </div>
-
-                    <div className="setting-field">
-                      <span title="分轨乐谱联动">分轨乐谱联动</span>
-                      <div
-                        className="segmented setting-segmented"
-                        role="group"
-                        aria-label="分轨乐谱联动"
+                  <div className="setting-field">
+                    <span title="分轨乐谱联动">分轨乐谱联动</span>
+                    <div
+                      className="segmented setting-segmented"
+                      role="group"
+                      aria-label="分轨乐谱联动"
+                    >
+                      <button
+                        type="button"
+                        className={stemSync === "off" ? "active" : ""}
+                        aria-pressed={stemSync === "off"}
+                        title="关闭：试听不影响谱面"
+                        onClick={() => setStemSync("off")}
                       >
-                        <button
-                          type="button"
-                          className={stemSync === "off" ? "active" : ""}
-                          aria-pressed={stemSync === "off"}
-                          title="关闭：试听不影响谱面"
-                          onClick={() => setStemSync("off")}
-                        >
-                          关闭
-                        </button>
-                        <button
-                          type="button"
-                          className={stemSync === "scrub" ? "active" : ""}
-                          aria-pressed={stemSync === "scrub"}
-                          title="拖动定位：拖动波形才定位，播放时不跟随"
-                          onClick={() => setStemSync("scrub")}
-                        >
-                          拖动
-                        </button>
-                        <button
-                          type="button"
-                          className={stemSync === "follow" ? "active" : ""}
-                          aria-pressed={stemSync === "follow"}
-                          title="跟随播放：拖动定位，并在试听播放时逐小节跟随"
-                          onClick={() => setStemSync("follow")}
-                        >
-                          跟随
-                        </button>
-                      </div>
+                        关闭
+                      </button>
+                      <button
+                        type="button"
+                        className={stemSync === "scrub" ? "active" : ""}
+                        aria-pressed={stemSync === "scrub"}
+                        title="拖动定位：拖动波形才定位，播放时不跟随"
+                        onClick={() => setStemSync("scrub")}
+                      >
+                        拖动
+                      </button>
+                      <button
+                        type="button"
+                        className={stemSync === "follow" ? "active" : ""}
+                        aria-pressed={stemSync === "follow"}
+                        title="跟随播放：拖动定位，并在试听播放时逐小节跟随"
+                        onClick={() => setStemSync("follow")}
+                      >
+                        跟随
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -3376,14 +4305,31 @@ export default function App() {
             ref={viewerRef}
             className={`viewer ${score ? "has-score" : "is-empty"}`}
           >
+            {score && displayLoop && (
+              <div className="loop-pill-anchor">
+                <div className="loop-pill" role="status" aria-live="polite">
+                  <span>
+                    循环 小节 {displayLoop.startBar + 1}–{displayLoop.endBar + 1} ·{" "}
+                    {displayLoop.endBar - displayLoop.startBar + 1} 小节
+                  </span>{" "}
+                  <button
+                    type="button"
+                    className="loop-pill-clear"
+                    aria-label="清除片段循环"
+                    title="清除片段循环"
+                    onClick={() => clearLoopRange()}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            )}
             <div ref={hostRef} className="alphaTab" />
             {!score && (
               <div className="empty">
                 {pendingFile ? (
                   <p className="pending-note">
-                    {inputMode === "bass" ? "已选择贝斯轨" : "已选择"} “
-                    {pendingFile.name}”，点上方「开始转谱」后开始处理。
-                    {inputMode === "bass" ? "（跳过分轨，BPM 用贝斯轨检测）" : ""}
+                    已选择 “{pendingFile.name}”，点上方「开始转谱」后开始处理。
                   </p>
                 ) : busy ? (
                   <p className="pending-note">流程进行中，完成后自动显示乐谱。</p>
@@ -3395,27 +4341,18 @@ export default function App() {
                       ))}
                     </div>
                     <p className="eyebrow">LOCAL TRANSCRIPTION</p>
-                    <h2>
-                      {inputMode === "bass"
-                        ? "导入贝斯轨，直接生成谱面"
-                        : "导入一首歌，先出贝斯草稿"}
-                    </h2>
+                    <h2>导入一首歌，先出贝斯草稿</h2>
                     <p className="hero-detail">
-                      {inputMode === "bass"
-                        ? "已有贝斯轨 · 跳过分轨 · BPM 用贝斯轨检测"
-                        : "mp3 / wav / flac · 本机处理 · 长音频自动分段"}
+                      mp3 / wav / flac · 长音频自动分段
                     </p>
                     <button
                       className="primary hero-button"
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
                     >
-                      {inputMode === "bass" ? "选择贝斯轨" : "选择音频"}
+                      选择音频
                     </button>
-                    <p className="hero-hint">
-                      或把文件拖到左侧
-                      {inputMode === "bass" ? "“拖入贝斯轨”" : "“拖入音频”"}区域
-                    </p>
+                    <p className="hero-hint">或把文件拖到左侧“拖入音频”区域</p>
                   </div>
                 )}
               </div>
@@ -3486,6 +4423,44 @@ export default function App() {
         </div>
       )}
 
+      {confirmTuning && (
+        <div
+          className="log-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="切换为 4 弦谱"
+          onClick={() => setConfirmTuning(null)}
+        >
+          <div className="confirm-card" onClick={(event) => event.stopPropagation()}>
+            <p className="eyebrow">CONVERT TUNING</p>
+            <h2>切换为 4 弦谱？</h2>
+            <p className="confirm-copy">
+              当前谱面有 {confirmTuning.dropped} 个音符位于五弦低音 B 弦 0–4
+              品，切换为四弦后无法演奏，将移除这些音符并把所在拍转为休止符。
+              {confirmTuning.moved > 0
+                ? ` 另有 ${confirmTuning.moved} 个音符会移到四弦低音 E 弦（品位降低 5，音高不变）。`
+                : ""}
+              切换后会立即保存到当前项目。
+            </p>
+            <div className="confirm-actions">
+              <button type="button" onClick={() => setConfirmTuning(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="danger"
+                onClick={() => {
+                  setConfirmTuning(null);
+                  applyScoreTuning(4);
+                }}
+              >
+                移除并切换
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {confirmClearTrash && (
         <div
           className="log-modal"
@@ -3510,6 +4485,32 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {prefsOpen && (
+        <PreferencesModal
+          prefs={appPrefs}
+          shortcuts={shortcuts}
+          stemPreview={{
+            stems,
+            hidden: hiddenStems,
+            summary: stemMenuSummary,
+            mixerVisible: stemMixerVisible,
+            originalKeyNote:
+              originalKey && keyShift !== 0
+                ? `分轨试听保持原调 ${originalKeyLabel}`
+                : null,
+            onToggleMixer: setStemMixerVisible,
+            onToggleStem: toggleStemVisibility,
+            onShowAll: showAllStems,
+            onHideAll: hideAllStems,
+          }}
+          onChangePrefs={changePreferences}
+          onChangeShortcut={changeShortcut}
+          onResetShortcut={resetShortcut}
+          onReset={resetPreferences}
+          onClose={closePreferences}
+        />
       )}
 
       {logOpen && (

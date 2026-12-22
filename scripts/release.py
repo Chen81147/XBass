@@ -430,14 +430,37 @@ ICON_HTML = """<!doctype html>
 html,body{margin:0;width:1024px;height:1024px;background:transparent}
 body{display:flex;align-items:center;justify-content:center}
 </style></head><body>
-<svg xmlns="http://www.w3.org/2000/svg" width="824" height="824" viewBox="0 0 64 64">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-    <stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#8b5cf6"/>
-  </linearGradient></defs>
-  <rect width="64" height="64" rx="14" fill="url(#g)"/>
-  <text x="32" y="42" text-anchor="middle"
-        font-family="ui-sans-serif, system-ui, sans-serif"
-        font-size="26" font-weight="800" fill="#fff">XB</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="824" height="824" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="c"><rect width="1024" height="1024" rx="224"/></clipPath>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0E1116"/>
+      <stop offset="1" stop-color="#07090C"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#c)">
+    <rect width="1024" height="1024" fill="url(#g)"/>
+    <g fill="none" stroke="#5AA2FF" stroke-width="108" stroke-linejoin="miter" opacity="0.38">
+      <path d="M 157.6 162 H 283.6 L 740.4 862 H 866.4"/>
+      <path d="M 989.6 162 H 863.6 L 160.4 862 H 34.4"/>
+    </g>
+    <g fill="#F5F5F7">
+      <g transform="translate(0 590) skewX(-10) translate(0 -590)">
+        <text x="512" y="590" text-anchor="middle"
+              font-family="'Helvetica Neue', Helvetica, Arial, sans-serif"
+              font-size="338" font-weight="900" fill="#F5F5F7"
+              letter-spacing="-8">BASS</text>
+      </g>
+      <g stroke="#FF9F0A" stroke-linecap="round" fill="none">
+        <path d="M96 648 H 820" stroke-width="20"/>
+        <path d="M250 700 H 948" stroke-width="13" stroke-opacity="0.8"/>
+        <path d="M70 752 H 520" stroke-width="10" stroke-opacity="0.6"/>
+        <path d="M690 782 H 880" stroke-width="8" stroke-opacity="0.45"/>
+      </g>
+    </g>
+    <rect x="3" y="3" width="1018" height="1018" rx="221" fill="none"
+          stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="6"/>
+  </g>
 </svg></body></html>
 """
 
@@ -576,6 +599,9 @@ README_WIN = """XBass 使用说明
 
 README_MAC = """XBass 使用说明
 ================
+
+系统要求：仅支持苹果 M 系列芯片（Apple Silicon，arm64）的 Mac，不支持 Intel 芯片 Mac。
+最低系统版本：macOS 14。
 
 1. 把 XBass 拖进 Applications（或任意可写文件夹）。
 2. 第一次打开：右键 XBass → 打开 → 再点“打开”。

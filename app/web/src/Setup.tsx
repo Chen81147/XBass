@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import App from "./App";
+import { BrandMark } from "./branding";
 
 type ProfileInfo = {
   id: string;
@@ -240,7 +241,7 @@ export default function SetupGate() {
       <div className="setup-card">
         <header className="setup-head">
           <div className="setup-brand">
-            <span className="setup-logo">XB</span>
+            <BrandMark className="setup-logo" />
             <div>
               <h1>欢迎使用 XBass</h1>
               <p>首次启动需要准备本地运行组件，音频始终留在本机。</p>

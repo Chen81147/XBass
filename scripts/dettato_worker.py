@@ -285,6 +285,50 @@ def _dedupe_notes(notes: np.ndarray) -> np.ndarray:
     return np.asarray(kept, dtype=np.float64).reshape(-1, 4)
 
 
+def _chunk_owned_notes(
+    chunks: list[tuple[np.ndarray, float, float]],
+) -> np.ndarray:
+    """Keep each overlapping note from the chunk that saw it furthest from an edge.
+
+    Model predictions degrade near a chunk boundary. In the overlap between two
+    chunks both may report the same physical note with different pitches; the
+    old merge kept both and the downstream monophonic parser picked the lower
+    pitch, systematically turning boundary conflicts into wrong bass notes.
+    Instead, assign an onset to the covering chunk whose window has the larger
+    margin on both sides (the midpoint of the overlap). Notes from the other
+    chunk at that onset are dropped, not silently merged.
+    """
+    if len(chunks) < 2:
+        return np.concatenate([notes for notes, _, _ in chunks], axis=0)
+
+    owned: list[np.ndarray] = []
+    for ci, (notes, start, end) in enumerate(chunks):
+        if len(notes) == 0:
+            continue
+        keep = np.ones(len(notes), dtype=bool)
+        for ni, note in enumerate(notes):
+            t = float(note[0])
+            margin = min(t - start, end - t)
+            best = ci
+            best_margin = margin
+            for cj, (_, ostart, oend) in enumerate(chunks):
+                if cj == ci or t < ostart or t > oend:
+                    continue
+                other_margin = min(t - ostart, oend - t)
+                # Strictly better margin wins; ties stay with the earlier chunk
+                # (deterministic and keeps the first chunk's lead-in intact).
+                if other_margin > best_margin + 1e-6:
+                    best = cj
+                    best_margin = other_margin
+            if best != ci:
+                keep[ni] = False
+        if np.any(keep):
+            owned.append(notes[keep])
+    if not owned:
+        return np.empty((0, 4), dtype=np.float64)
+    return np.concatenate(owned, axis=0)
+
+
 def merge_results(results: list[tuple[Any, float]], total_seconds: float, source: str):
     """Merge per-chunk Transcriptions into one Transcription."""
     from dettato.pipeline import Track, Transcription
@@ -295,8 +339,9 @@ def merge_results(results: list[tuple[Any, float]], total_seconds: float, source
         result.seconds = total_seconds
         return result
 
-    merged: dict[tuple[str, int, bool], list[np.ndarray]] = {}
+    merged: dict[tuple[str, int, bool], list[tuple[np.ndarray, float, float]]] = {}
     for result, start in results:
+        chunk_end = float(start) + float(getattr(result, "seconds", 0.0) or 0.0)
         for track in result.tracks:
             notes = np.asarray(track.notes, dtype=np.float64).copy()
             if len(notes) == 0:
@@ -304,11 +349,11 @@ def merge_results(results: list[tuple[Any, float]], total_seconds: float, source
             notes[:, 0] += start
             notes[:, 1] += start
             key = (track.name, int(track.program), bool(track.is_drum))
-            merged.setdefault(key, []).append(notes)
+            merged.setdefault(key, []).append((notes, float(start), chunk_end))
 
     tracks: list[Any] = []
     for (name, program, is_drum), chunks in merged.items():
-        notes = _dedupe_notes(np.concatenate(chunks, axis=0))
+        notes = _dedupe_notes(_chunk_owned_notes(chunks))
         if len(notes):
             tracks.append(Track(name, program, notes, is_drum=is_drum))
     tracks.sort(key=lambda t: (bool(t.is_drum), t.name))
@@ -542,7 +587,11 @@ def main() -> int:
     progress.stage("audio", 1.0, f"音频 {fmt_time(seconds)}", force=True)
 
     chunk = args.chunk_seconds or auto_chunk_seconds()
-    overlap = args.overlap_seconds or min(12.0, max(4.0, chunk * 0.05))
+    # A wider overlap keeps the chunk edges (where model predictions are least
+    # stable) further from the midpoint ownership boundary used during merge.
+    # This adds ~12% model time for the default 30 s chunks without raising
+    # peak memory, and avoids the 3-second reliable zone of the old 4 s overlap.
+    overlap = args.overlap_seconds or min(12.0, max(4.0, min(8.0, chunk * 0.3)))
     starts = chunk_starts(seconds, chunk, overlap)
 
     progress.total_chunks = len(starts)

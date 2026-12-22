@@ -1185,13 +1185,12 @@ def _run_stream(
 
 
 STEM_LABELS: dict[str, str] = {
-    "original": "原曲",
     "bass": "贝斯",
     "drums": "鼓",
     "vocals": "人声",
     "other": "其他",
 }
-STEM_ORDER = ("original", "bass", "drums", "vocals", "other")
+STEM_ORDER = ("bass", "drums", "vocals", "other")
 AUDIO_MEDIA_TYPES = {
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
@@ -1263,36 +1262,9 @@ def _key_label(key_id: str | None) -> str:
     return f"{key_id} 大调"
 
 
-def _link_named_audio(audio: Path, dest: Path) -> Path:
-    """Hard-link (or copy) an upload to a fixed stem name such as bass.wav."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        dest.unlink()
-    try:
-        os.link(audio, dest)
-    except OSError:
-        shutil.copyfile(audio, dest)
-    return dest
-
-
-def _link_source_audio(audio: Path, stems_dir: Path) -> None:
-    """Expose the uploaded mix next to its stems for A/B listening.
-
-    A hard link costs no extra disk space (uploads live under data/input, same
-    volume) and keeps working if the input file is ever cleaned up.
-    """
-    dest = stems_dir / f"original{audio.suffix.lower()}"
-    if dest.exists():
-        return
-    try:
-        os.link(audio, dest)
-    except OSError:
-        shutil.copyfile(audio, dest)
-
-
 # libsndfile (used by Demucs and Beat This!) cannot decode these containers.
 # Phone recordings are usually m4a/aac, so transcode them once up front and use
-# the WAV for analysis while the original stays available for stem preview.
+# the WAV for analysis; the decoded copy is removed when the job ends.
 _TRANSCODE_SUFFIXES = {
     ".m4a",
     ".m4b",
@@ -1389,19 +1361,16 @@ def run_job(
     title: str,
     key: str | None = None,
     separate: bool | None = None,
-    input_mode: str = "auto",
     artist: str | None = None,
     source_url: str | None = None,
+    tuning: str = "4",
 ) -> None:
     project = _project_dir(job_id)
     project.mkdir(parents=True, exist_ok=True)
     jlog = JobLog(job_id)
     started = _now()
-    uploaded_bass = input_mode == "bass"
-    separate = False if uploaded_bass else (
-        SEPARATE_DEFAULT if separate is None else bool(separate)
-    )
-    model = "uploaded" if uploaded_bass else SEPARATE_MODEL_DEFAULT
+    separate = SEPARATE_DEFAULT if separate is None else bool(separate)
+    model = SEPARATE_MODEL_DEFAULT
     artist = (artist or "").strip() or None
     source_url = (source_url or "").strip() or None
     try:
@@ -1409,8 +1378,6 @@ def run_job(
         # task starting; do not clear the flag or that request would be lost.
         _raise_if_cancelled(job_id)
         jlog.write(f"queued: {audio.name} ({audio.stat().st_size} bytes)")
-        if uploaded_bass:
-            jlog.write("input: uploaded bass stem; Demucs will be skipped")
         _set(
             job_id,
             status="queued",
@@ -1419,7 +1386,6 @@ def run_job(
             progress=0,
             message="排队中（同一时间只处理一个任务）",
             startedAt=started,
-            inputMode="stems" if uploaded_bass else "auto",
             artist=artist,
             sourceUrl=source_url,
         )
@@ -1444,11 +1410,9 @@ def run_job(
             _set(
                 job_id,
                 status="running",
-                stage="transcribe" if uploaded_bass else "separate",
-                stageLabel=(
-                    STAGE_LABELS["transcribe"] if uploaded_bass else STAGE_LABELS["separate"]
-                ),
-                progress=40 if uploaded_bass else 4,
+                stage="separate",
+                stageLabel=STAGE_LABELS["separate"],
+                progress=4,
                 message="开始处理",
                 startedAt=_now(),
             )
@@ -1457,53 +1421,21 @@ def run_job(
                 job_id,
                 separate=separate,
                 separateModel=model,
-                inputMode="stems" if uploaded_bass else "auto",
             )
 
             # m4a/aac uploads cannot be decoded by libsndfile, which Demucs and
-            # Beat This! use. Transcode once for analysis; keep the original
-            # upload for the "original" preview in the browser.
+            # Beat This! use. Transcode once for analysis; the original upload
+            # remains under data/input.
             source_audio = audio
             analysis_audio = _prepare_analysis_audio(source_audio, project, jlog)
 
             # Separation runs before transcription: Dettato only hears the bass
             # stem, which removes drums/guitar bleed from the note decisions.
-            # BPM detection normally uses the original mix; with an uploaded
-            # bass stem that file is the only thing we have, so use it and
-            # warn in the UI that the BPM may be less reliable.
+            # BPM detection uses the original mix.
             bass_audio = analysis_audio
             bpm_audio = analysis_audio
-            bpm_input = "bass" if uploaded_bass else "original"
-            bass_only = uploaded_bass
-            if uploaded_bass:
-                stems_dir = project / "stems"
-                bass_stem = _link_named_audio(
-                    source_audio, stems_dir / f"bass{source_audio.suffix.lower()}"
-                )
-                _mark_stage(job_id, "separate", "skipped", detail="使用上传贝斯轨")
-                _set(
-                    job_id,
-                    separate=False,
-                    inputMode="stems",
-                    bpmInput="bass",
-                    separation={
-                        "source": "uploaded",
-                        "model": "uploaded",
-                        "files": {
-                            "bass": {
-                                "name": "bass",
-                                "file": bass_stem.name,
-                                "bytes": bass_stem.stat().st_size,
-                            }
-                        },
-                        "stems": ["bass"],
-                    },
-                    stems=_stems_list(stems_dir),
-                    separationFailed=None,
-                    detail="使用上传贝斯轨",
-                )
-                jlog.write("stage: 跳过分轨（使用上传贝斯轨）")
-            elif separate:
+            bass_only = False
+            if separate:
                 stems_dir = project / "stems"
                 _set(
                     job_id,
@@ -1540,7 +1472,6 @@ def run_job(
                     stem_bass = stems_dir / "bass.wav"
                     if not stem_bass.is_file():
                         raise RuntimeError("分轨没有产出 bass.wav")
-                    _link_source_audio(source_audio, stems_dir)
                     bass_audio = stem_bass
                     bass_only = True
                     stems = _stems_list(stems_dir)
@@ -1621,14 +1552,13 @@ def run_job(
             # Detect the real tempo from the original recording. This is local
             # (Beat This!) and must not fail the whole transcription: a failed
             # detection falls back to the tempo stored in the MIDI file.
-            bpm_source_label = "贝斯轨" if bpm_input == "bass" else "原曲"
+            bpm_source_label = "原曲"
             _set(
                 job_id,
                 stage="beat",
                 stageLabel=STAGE_LABELS["beat"],
                 progress=90,
                 detail=f"分析{bpm_source_label}节拍（Beat This!）",
-                bpmInput=bpm_input,
             )
             jlog.write(f"stage: 检测 BPM（Beat This!，{bpm_source_label}）")
             tempo_file = project / "tempo.json"
@@ -1655,7 +1585,7 @@ def run_job(
                     job_id,
                     bpm=round(bpm, 2),
                     bpmSource="beat_this",
-                    detail=f"检测到 {bpm:.2f} BPM",
+                    detail=f"检测到 {int(bpm + 0.5)} BPM",
                 )
                 jlog.write(f"tempo: {bpm:.2f} BPM ({tempo.get('beatCount')} beats)")
             except JobCancelled:
@@ -1699,6 +1629,8 @@ def run_job(
                 artist or "Unknown",
                 "--stats-json",
                 str(stats_file),
+                "--tuning",
+                tuning,
             ]
             if bpm:
                 tex_cmd += ["--bpm", f"{bpm:.4f}"]
@@ -1706,6 +1638,10 @@ def run_job(
                 # Beat/downbeat timestamps let the converter put bar lines on
                 # the recording's downbeats instead of an arbitrary t=0 grid.
                 tex_cmd += ["--tempo-json", str(tempo_file)]
+            if bass_only and bass_audio.is_file():
+                # The isolated bass stem's pitch contour separates real
+                # slide-ins/slide-outs from plain contiguous notes.
+                tex_cmd += ["--audio", str(bass_audio)]
             if key:
                 tex_cmd += ["--key", key]
             _run_stream(job_id, tex_cmd, cwd=ROOT, jlog=jlog)
@@ -1785,7 +1721,7 @@ def run_job(
                 message="完成",
                 detail=(
                     f"用时 {elapsed}s"
-                    + (f" · {bpm:.1f} BPM" if bpm else "")
+                    + (f" · {int(bpm + 0.5)} BPM" if bpm else "")
                     + (f" · {_key_label(score_key)}" if score_key else "")
                 ),
                 elapsed=elapsed,
@@ -1805,7 +1741,7 @@ def run_job(
                     "pitchHigh": stats.get("pitchHigh"),
                     "pitchLowName": stats.get("pitchLowName"),
                     "pitchHighName": stats.get("pitchHighName"),
-                    "tuning": stats.get("tuning"),
+                    "tuning": stats.get("tuning") or tuning,
                     "transposeSemitones": stats.get("transposeSemitones"),
                     "sourceKey": stats.get("sourceKey"),
                     "sourceKeyMode": stats.get("sourceKeyMode"),
@@ -1859,8 +1795,8 @@ def run_job(
                 eta=0,
             )
     finally:
-        # Decoded copies are only needed while the job runs; the original
-        # upload stays in stems/original.* for preview.
+        # Decoded copies are only needed while the job runs. The original
+        # upload remains under data/input.
         try:
             (project / "analysis.wav").unlink(missing_ok=True)
         except OSError:
@@ -1929,6 +1865,8 @@ def health() -> dict[str, Any]:
         "version": APP_VERSION,
         "root": str(ROOT),
         "home": str(HOME_DIR) if HOME_DIR else "",
+        "dataDir": str(DATA_ROOT),
+        "logsDir": str(LOGS),
         "pid": os.getpid(),
         "packaged": component_manager.packaged_mode(),
         "device": DEVICE,
@@ -2114,26 +2052,11 @@ def _validated_key(key: str | None) -> str | None:
     return requested
 
 
-def _clean_bass_title(name: str) -> str:
-    """Strip a stem suffix such as "song (bass).wav" from the visible title."""
-    stem = Path(name).stem
-    for _ in range(3):
-        before = stem
-        stem = re.sub(
-            r"[\s._-]*[（(]\s*(?:bass|bassline|贝斯|低音)(?:轨)?\s*[）)]\s*$",
-            "",
-            stem,
-            flags=re.IGNORECASE,
-        )
-        stem = re.sub(
-            r"[\s._-]*(?:bass|bassline|贝斯|低音)(?:轨)?\s*$",
-            "",
-            stem,
-            flags=re.IGNORECASE,
-        )
-        if stem == before:
-            break
-    return stem.strip(" ._-") or Path(name).stem
+def _validated_tuning(tuning: str | None) -> str:
+    requested = (tuning or "").strip() or "4"
+    if requested not in {"4", "5"}:
+        raise HTTPException(400, f"unsupported tuning: {requested}")
+    return requested
 
 
 _WINDOWS_RESERVED_NAMES = {
@@ -2200,17 +2123,16 @@ async def _queue_job(
     file: UploadFile,
     key: str | None,
     *,
-    input_mode: str,
     separate: bool,
     title_override: str | None = None,
     artist: str | None = None,
     source_url: str | None = None,
+    tuning: str | None = None,
 ) -> str:
     name = _normalize_upload_name(file.filename)
     requested_key = _validated_key(key)
-    uploaded_bass = input_mode == "bass"
-    derived_title = _clean_bass_title(name) if uploaded_bass else Path(name).stem
-    title = (title_override or "").strip() or derived_title
+    requested_tuning = _validated_tuning(tuning)
+    title = (title_override or "").strip() or Path(name).stem
     artist = (artist or "").strip() or None
     source_url = (source_url or "").strip() or None
     # Name the folder from the agent-provided "Artist - Title" when available:
@@ -2218,8 +2140,8 @@ async def _queue_job(
     slug_source = f"{artist} - {title}" if artist else title
     job_id = _new_job_id(slug_source if title_override else name)
     dest, size = await _store_upload(job_id, file, name)
-    want_separate = False if uploaded_bass else separate
-    requested_model = "uploaded" if uploaded_bass else SEPARATE_MODEL_DEFAULT
+    want_separate = separate
+    requested_model = SEPARATE_MODEL_DEFAULT
     project = _project_dir(job_id)
     project.mkdir(parents=True, exist_ok=True)
     _set(
@@ -2235,9 +2157,9 @@ async def _queue_job(
         audioName=name,
         audioBytes=size,
         requestedKey=requested_key,
+        tuning=requested_tuning,
         separate=want_separate,
         separateModel=requested_model,
-        inputMode="stems" if uploaded_bass else "auto",
         createdAt=_now(),
     )
     _append_job_log(
@@ -2248,16 +2170,15 @@ async def _queue_job(
         f"title: {title}\n"
         f"artist: {artist or '-'}\n"
         f"source: {source_url or '-'}\n"
-        f"input: {'bass stem' if uploaded_bass else 'full mix'}\n"
+        f"tuning: {requested_tuning}\n"
         f"separate: {want_separate} ({requested_model})\n"
         f"dest: {dest}\n",
     )
     logger.info(
-        "job=%s upload name=%s bytes=%s input=%s separate=%s model=%s dest=%s",
+        "job=%s upload name=%s bytes=%s separate=%s model=%s dest=%s",
         job_id,
         name,
         size,
-        input_mode,
         want_separate,
         requested_model,
         dest,
@@ -2269,9 +2190,9 @@ async def _queue_job(
         title,
         requested_key,
         want_separate,
-        input_mode,
         artist,
         source_url,
+        requested_tuning,
     )
     return job_id
 
@@ -2285,6 +2206,7 @@ async def transcribe(
     title: str | None = Form(None),
     artist: str | None = Form(None),
     source_url: str | None = Form(None),
+    tuning: str | None = Form(None),
 ) -> dict[str, str]:
     _require_components()
     want_separate = SEPARATE_DEFAULT
@@ -2294,35 +2216,11 @@ async def transcribe(
         background_tasks,
         file,
         key,
-        input_mode="auto",
         separate=want_separate,
         title_override=title,
         artist=artist,
         source_url=source_url,
-    )
-    return {"jobId": job_id}
-
-
-@app.post("/api/transcribe/bass")
-async def transcribe_bass(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
-    key: str | None = Form(None),
-    title: str | None = Form(None),
-    artist: str | None = Form(None),
-    source_url: str | None = Form(None),
-) -> dict[str, str]:
-    """Accept an already-separated bass stem and skip Demucs entirely."""
-    _require_components()
-    job_id = await _queue_job(
-        background_tasks,
-        file,
-        key,
-        input_mode="bass",
-        separate=False,
-        title_override=title,
-        artist=artist,
-        source_url=source_url,
+        tuning=tuning,
     )
     return {"jobId": job_id}
 
@@ -2526,6 +2424,30 @@ def get_stem(job_id: str, name: str) -> FileResponse:
         raise HTTPException(404, "stem not found")
     media_type = AUDIO_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
     return FileResponse(path, media_type=media_type)
+
+
+@app.post("/api/reveal/data")
+def reveal_data() -> dict[str, str]:
+    """Open the local data directory in the OS file manager."""
+    target = DATA_ROOT
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        _reveal_in_file_manager(target)
+    except OSError as exc:
+        raise HTTPException(500, f"cannot open file manager: {exc}") from exc
+    return {"revealed": str(target)}
+
+
+@app.post("/api/reveal/logs")
+def reveal_logs() -> dict[str, str]:
+    """Open the local log directory in the OS file manager."""
+    target = LOGS
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        _reveal_in_file_manager(target)
+    except OSError as exc:
+        raise HTTPException(500, f"cannot open file manager: {exc}") from exc
+    return {"revealed": str(target)}
 
 
 @app.post("/api/projects/{job_id}/reveal")

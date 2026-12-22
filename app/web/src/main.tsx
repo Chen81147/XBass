@@ -3,9 +3,11 @@ import ReactDOM from "react-dom/client";
 import SetupGate from "./Setup";
 import "./styles.css";
 
-// Apply the saved theme before the first paint so there is no flash.
+// Apply the saved theme before the first paint so there is no flash of the
+// defaults.
 const savedTheme = localStorage.getItem("xbass:theme");
-document.documentElement.dataset.theme = savedTheme === "light" ? "light" : "dark";
+const theme = savedTheme === "light" ? "light" : "dark";
+document.documentElement.dataset.theme = theme;
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

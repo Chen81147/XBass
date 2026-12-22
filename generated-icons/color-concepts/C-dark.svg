@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="clip"><rect width="1024" height="1024" rx="224"/></clipPath><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1A120E"/><stop offset="1" stop-color="#0D0907"/></linearGradient><linearGradient id="sg0" gradientUnits="userSpaceOnUse" x1="96" y1="0" x2="820" y2="0"><stop offset="0" stop-color="#FF9F0A"/><stop offset="1" stop-color="#FFD166"/></linearGradient><linearGradient id="sg1" gradientUnits="userSpaceOnUse" x1="250" y1="0" x2="948" y2="0"><stop offset="0" stop-color="#FF9F0A"/><stop offset="1" stop-color="#FFD166"/></linearGradient><linearGradient id="sg2" gradientUnits="userSpaceOnUse" x1="70" y1="0" x2="520" y2="0"><stop offset="0" stop-color="#FF9F0A"/><stop offset="1" stop-color="#FFD166"/></linearGradient><linearGradient id="sg3" gradientUnits="userSpaceOnUse" x1="690" y1="0" x2="880" y2="0"><stop offset="0" stop-color="#FF9F0A"/><stop offset="1" stop-color="#FFD166"/></linearGradient>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect width="1024" height="1024" fill="url(#bg)"/>
+    <g fill="none" stroke="#E08A3C" stroke-width="108" stroke-linejoin="miter" opacity="0.22"><path d="M 157.6 162 H 283.6 L 740.4 862 H 866.4"/><path d="M 989.6 162 H 863.6 L 160.4 862 H 34.4"/></g>
+    <g fill="#FFF4E4">
+      <g transform="translate(0 590) skewX(-10) translate(0 -590)">
+        <text x="512" y="590" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="338" font-weight="900" letter-spacing="-8" fill="#FFF4E4">BASS</text>
+      </g>
+      <g stroke-linecap="round" fill="none"><path d="M96 648 H 820" stroke="url(#sg0)" stroke-width="20" stroke-opacity="1.0"/><path d="M250 700 H 948" stroke="url(#sg1)" stroke-width="13" stroke-opacity="0.8"/><path d="M70 752 H 520" stroke="url(#sg2)" stroke-width="10" stroke-opacity="0.6"/><path d="M690 782 H 880" stroke="url(#sg3)" stroke-width="8" stroke-opacity="0.45"/></g>
+    </g>
+    <rect x="3" y="3" width="1018" height="1018" rx="221" fill="none" stroke="#FFF4E4" stroke-opacity="0.1" stroke-width="6"/>
+  </g>
+</svg>

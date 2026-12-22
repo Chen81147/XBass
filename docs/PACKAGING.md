@@ -7,8 +7,8 @@
 
 当前支持：
 
-- **macOS Apple Silicon（arm64）**：`.app` + `.zip` + `.dmg`（最低 macOS 14，
-  torch 2.15 的 arm64 wheel 要求）
+- **macOS Apple Silicon（arm64）**：`.app` + `.zip` + `.dmg`。仅支持苹果 M 系列芯片
+  （Apple Silicon），不支持 Intel 芯片 Mac；最低 macOS 14（torch 2.15 的 arm64 wheel 要求）
 - **Windows x64**：`.zip`（双击 `XBass.cmd` 启动；exe 安装包以后再补）
 
 不做代码签名/公证：macOS 首次需要右键 → 打开；Windows 会弹 SmartScreen，
@@ -261,7 +261,7 @@ lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
 
 音频解码：Demucs 和 Beat This! 依赖 libsndfile，读不了 m4a/aac。后端会在任务开始时
 用 ffmpeg 转一份 `analysis.wav` 供分析与测速，原始上传仍保留为
-`stems/original.*` 供试听。slim 包在组件安装完成后才有 ffmpeg；在此之前上传
+分轨试听只保留贝斯/鼓/人声/其他（不再生成原曲音轨）。slim 包在组件安装完成后才有 ffmpeg；在此之前上传
 会被 409 拦截。
 
 ## 验证清单
@@ -287,7 +287,7 @@ XBASS_HOME=/tmp/xbass-smoke \
 ```
 
 然后在干净用户目录里完整跑首次安装（至少 macOS 一次、Windows CPU/CUDA 各一次），
-再跑一首 30 秒样例，检查分轨试听、谱面播放、GP 下载、m4a 上传和「已有贝斯轨」模式。
+再跑一首 30 秒样例，检查分轨试听、谱面播放、GP 下载和 m4a 上传。
 
 ## 已知限制
 

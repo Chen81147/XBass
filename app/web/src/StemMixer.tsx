@@ -39,6 +39,7 @@ type StemMixerProps = {
 
 export type StemMixerHandle = {
   pause: () => void;
+  togglePlay: () => void;
 };
 
 const MIX_KEY_PREFIX = "xbass:mix:";
@@ -55,15 +56,9 @@ function mixKey(jobId: string): string {
 }
 
 function defaultMix(stems: StemTrack[]): MixState {
-  const hasSeparated = stems.some((stem) => stem.name !== "original");
   const tracks: Record<string, TrackPref> = {};
   for (const stem of stems) {
-    // The four separated stems already sum to the original mix, so leaving the
-    // original on top of them doubles the loudness. Mute it by default.
-    tracks[stem.name] = {
-      volume: 100,
-      muted: stem.name === "original" && hasSeparated,
-    };
+    tracks[stem.name] = { volume: 100, muted: false };
   }
   const selected =
     stems.find((stem) => stem.name === "bass")?.name ?? stems[0]?.name ?? "";
@@ -112,8 +107,33 @@ function formatTime(value: number): string {
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
+// Peak extraction only needs to decode samples, not play audio. Prefer an
+// OfflineAudioContext so autoplay policy / active-context limits can never
+// leave the waveform stuck as a flat line.
+async function decodeAudioForPeaks(bytes: ArrayBuffer): Promise<AudioBuffer> {
+  const OfflineCtor: typeof OfflineAudioContext | undefined =
+    window.OfflineAudioContext ??
+    (window as any).webkitOfflineAudioContext;
+  if (OfflineCtor) {
+    try {
+      const context = new OfflineCtor(1, 1, 44100);
+      return await context.decodeAudioData(bytes.slice(0));
+    } catch {
+      // Fall through to a live context for browsers that reject this file in
+      // an offline context.
+    }
+  }
+  const Ctor = window.AudioContext ?? (window as any).webkitAudioContext;
+  if (!Ctor) throw new Error("AudioContext unavailable");
+  const context = new Ctor();
+  try {
+    return await context.decodeAudioData(bytes.slice(0));
+  } finally {
+    void context.close().catch(() => {});
+  }
+}
+
 export const STEM_COLORS: Record<string, string> = {
-  original: "#94a3b8",
   bass: "#3b82f6",
   drums: "#f59e0b",
   vocals: "#ec4899",
@@ -294,7 +314,6 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
   );
 
   const audioRefs = useRef(new Map<string, HTMLAudioElement>());
-  const audioCtxRef = useRef<AudioContext | null>(null);
   const peaksCache = useRef(new Map<string, Float32Array>());
   const peaksRef = useRef<Float32Array | null>(null);
   const waveRef = useRef<HTMLDivElement>(null);
@@ -331,15 +350,6 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
   durationRef.current = duration;
   scrubRef.current = scrub ? scrub.fraction : null;
   peaksRef.current = peaks;
-
-  const getAudioContext = useCallback(() => {
-    if (!audioCtxRef.current) {
-      const Ctor =
-        window.AudioContext ?? (window as any).webkitAudioContext;
-      if (Ctor) audioCtxRef.current = new Ctor();
-    }
-    return audioCtxRef.current;
-  }, []);
 
   const drawWave = useCallback(() => {
     const canvas = canvasRef.current;
@@ -487,8 +497,6 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
     stopLoop();
   }, [stopLoop]);
 
-  useImperativeHandle(ref, () => ({ pause }), [pause]);
-
   const seek = useCallback(
     (seconds: number) => {
       const total = durationRef.current;
@@ -542,6 +550,8 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
     }
     void startPlayback();
   }, [pause, startPlayback]);
+
+  useImperativeHandle(ref, () => ({ pause, togglePlay }), [pause, togglePlay]);
 
   // Keep the mixer in sync with each track's volume/mute state. Mute is a
   // near-silent volume instead of the `muted` property: muted elements start
@@ -621,13 +631,12 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
         const response = await fetch(`/api/projects/${jobId}/stems/${selected}`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const bytes = await response.arrayBuffer();
-        const context = getAudioContext();
-        if (!context) throw new Error("AudioContext unavailable");
-        const decoded = await context.decodeAudioData(bytes);
+        const decoded = await decodeAudioForPeaks(bytes);
         const computed = computePeaks(decoded, WAVE_BUCKETS);
         peaksCache.current.set(cacheKey, computed);
         if (!cancelled) setPeaks(computed);
-      } catch {
+      } catch (error) {
+        console.warn(`stem waveform failed: ${selected}`, error);
         if (!cancelled) setPeaks(null);
       } finally {
         if (!cancelled) setWaveLoading(false);
@@ -636,7 +645,7 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
     return () => {
       cancelled = true;
     };
-  }, [getAudioContext, jobId, selected]);
+  }, [jobId, selected]);
 
   useEffect(() => {
     drawWave();
@@ -665,9 +674,6 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
     return () => {
       audioRefs.current.forEach((element) => element.pause());
       if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
-      const context = audioCtxRef.current;
-      audioCtxRef.current = null;
-      if (context) void context.close().catch(() => {});
     };
   }, []);
 
