@@ -1006,7 +1006,11 @@ function exportGp7(api: any, withFooter = true): Uint8Array {
 const PDF_PAGE_W = 793.7; // 210 mm at 96 dpi
 const PDF_PAGE_H = 1122.5; // 297 mm at 96 dpi
 const PDF_MARGIN_X = 45.4; // 12 mm
-const PDF_MARGIN_Y = 52.9; // 14 mm
+const PDF_MARGIN_TOP = 52.9; // 14 mm
+// Footer baseline sits ~4 mm from the bottom; content can extend to ~9.5 mm
+// from the bottom, leaving a small ~3 mm gap above the footer text.
+const PDF_MARGIN_BOTTOM = 36;
+const PDF_FOOTER_FROM_BOTTOM = 30; // canvas px at 2x; 15 CSS px ≈ 4 mm
 const PDF_RASTER_SCALE = 2;
 
 // alphaTab draws music symbols (clefs, rests, noteheads, flags, dots, ...)
@@ -1116,15 +1120,17 @@ async function renderScorePdf(api: any): Promise<Blob> {
 
     const contentW = PDF_PAGE_W - PDF_MARGIN_X * 2;
     const scale = contentW / PDF_PAGE_W;
-    const availableH = PDF_PAGE_H - PDF_MARGIN_Y * 2;
+    const availableH = PDF_PAGE_H - PDF_MARGIN_TOP - PDF_MARGIN_BOTTOM;
 
-    // Group chunks into pages, never splitting a system row in half.
+    // Group chunks into pages, never splitting a system row in half. Keep y in
+    // the unscaled alphaTab surface coordinates: the SVG body is already inside
+    // the page-level scale(), so scaling y here too would squeeze systems upward.
     const pages: { chunk: (typeof visible)[number]; y: number }[][] = [];
     let page: { chunk: (typeof visible)[number]; y: number }[] = [];
     let pageStart = visible[0].top;
     for (const chunk of visible) {
-      let y = (chunk.top - pageStart) * scale;
-      if (page.length > 0 && y + chunk.height * scale > availableH) {
+      let y = chunk.top - pageStart;
+      if (page.length > 0 && (y + chunk.height) * scale > availableH) {
         pages.push(page);
         page = [];
         pageStart = chunk.top;
@@ -1164,7 +1170,7 @@ async function renderScorePdf(api: any): Promise<Blob> {
         `<svg xmlns="http://www.w3.org/2000/svg" width="${PDF_PAGE_W}" height="${PDF_PAGE_H}" viewBox="0 0 ${PDF_PAGE_W} ${PDF_PAGE_H}" class="at-surface at-surface-svg">` +
         `<style>${musicCss}</style>` +
         `<rect width="${PDF_PAGE_W}" height="${PDF_PAGE_H}" fill="#ffffff"/>` +
-        `<g transform="translate(${PDF_MARGIN_X},${PDF_MARGIN_Y}) scale(${scale})">${body}</g>` +
+        `<g transform="translate(${PDF_MARGIN_X},${PDF_MARGIN_TOP}) scale(${scale})">${body}</g>` +
         `</svg>`;
 
       const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
@@ -1179,14 +1185,19 @@ async function renderScorePdf(api: any): Promise<Blob> {
         ctx.fillStyle = "#ffffff";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-        // Source footer sits inside the bottom page margin, clear of the score.
+        // Source footer sits close to the page bottom; content uses the space
+        // above it instead of reserving a wide empty band.
         ctx.save();
-        ctx.fillStyle = "rgba(60, 60, 67, 0.72)";
+        ctx.fillStyle = "rgba(60, 60, 67, 0.76)";
         ctx.font =
-          '500 22px "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+          '500 20px "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
         ctx.textAlign = "center";
         ctx.textBaseline = "alphabetic";
-        ctx.fillText(EXPORT_FOOTER, canvas.width / 2, canvas.height - 58);
+        ctx.fillText(
+          EXPORT_FOOTER,
+          canvas.width / 2,
+          canvas.height - PDF_FOOTER_FROM_BOTTOM,
+        );
         ctx.restore();
         pageImages.push(canvas.toDataURL("image/jpeg", 0.92));
       } finally {

@@ -20,11 +20,26 @@ const FOOTER = `由 XBass v${VERSION} 本地转谱生成`;
 
 // Keep in sync with app/web/src/gpFooter.ts. alphaTab has no page footer API, so
 // fill the empty GPIF footer fields after export for both first and later pages.
+// Guitar Pro expects Qt rich-text HTML in these fields, not plain text.
+function footerRichText(footer) {
+  const text = footer
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+  return (
+    `<html><head><meta name="qrichtext" content="1" />` +
+    `<style type="text/css">p, li { white-space: pre-wrap; }</style></head>` +
+    `<body style=" font-family:'Sans Serif'; font-size:9pt; font-weight:400; font-style:normal;">` +
+    `<p align="center" style=" margin-top:0px; margin-bottom:0px; margin-left:0px; margin-right:0px; -qt-block-indent:0; text-indent:0px; font-family:'Sans Serif'; font-size:9pt;">` +
+    `${text}</p></body></html>`
+  );
+}
+
 function addGpFooter(bytes) {
   const entries = unzipSync(bytes);
   const gpif = entries["Content/score.gpif"];
   if (!gpif) throw new Error("GP7 missing Content/score.gpif");
-  const cdata = `<![CDATA[${FOOTER.replaceAll("]]>", "]]]]><![CDATA[>")}]]>`;
+  const cdata = `<![CDATA[${footerRichText(FOOTER).replaceAll("]]>", "]]]]><![CDATA[>")}]]>`;
   let xml = strFromU8(gpif);
   for (const field of ["FirstPageFooter", "PageFooter"]) {
     const element = `<${field}>${cdata}</${field}>`;
