@@ -1,10 +1,14 @@
-# XBass
+<p align="center">
+  <img src="app/web/public/favicon.svg" width="112" height="112" alt="XBass">
+</p>
+
+<p align="center">
+  <a href="README.md">中文</a> | <a href="README.en.md">English</a>
+</p>
 
 > Local audio → bass tab → Guitar Pro 7. Everything runs on your machine; nothing is uploaded to the cloud.
 
 XBass is a local-first audio-to-bass-tab tool: it separates the bass stem with Demucs, transcribes it with Dettato, detects tempo with Beat This!, converts MIDI to alphaTex, and lets you render, edit, audition, and export Guitar Pro 7 tabs in the browser. No account is required, and your audio never leaves your machine.
-
-[中文](README.md) | [English](README.en.md)
 
 ![XBass main window after transcription: stem waveform, pipeline progress, and editable score](docs/ui-main.png)
 

@@ -3,6 +3,7 @@ import * as alphaTab from "@coderline/alphatab";
 import { jsPDF } from "jspdf";
 import StemMixer, { type StemMixerHandle } from "./StemMixer";
 import { BrandMark } from "./branding";
+import { EXPORT_FOOTER, addGpFooter } from "./gpFooter";
 import PreferencesModal, {
   DEFAULT_APP_PREFS,
   type AppPreferences,
@@ -990,6 +991,14 @@ function exportBaseName(job: Job | null, jobId: string | null): string {
   return title || jobId || "score";
 }
 
+function exportGp7(api: any, withFooter = true): Uint8Array {
+  const bytes: Uint8Array = new alphaTab.exporter.Gp7Exporter().export(
+    api.score,
+    api.settings,
+  );
+  return withFooter ? addGpFooter(bytes) : bytes;
+}
+
 // alphaTab only opens the browser print dialog. To hand the user a real file we
 // render the score off-screen in A4 page layout, rasterise each page and wrap
 // the images in a PDF. Rasterising keeps CJK titles intact: embedding text
@@ -1170,6 +1179,15 @@ async function renderScorePdf(api: any): Promise<Blob> {
         ctx.fillStyle = "#ffffff";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+        // Source footer sits inside the bottom page margin, clear of the score.
+        ctx.save();
+        ctx.fillStyle = "rgba(60, 60, 67, 0.72)";
+        ctx.font =
+          '500 22px "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(EXPORT_FOOTER, canvas.width / 2, canvas.height - 58);
+        ctx.restore();
         pageImages.push(canvas.toDataURL("image/jpeg", 0.92));
       } finally {
         URL.revokeObjectURL(url);
@@ -2794,10 +2812,7 @@ export default function App() {
     const id = jobIdRef.current;
     if (!id) return;
     try {
-      const bytes: Uint8Array = new alphaTab.exporter.Gp7Exporter().export(
-        api.score,
-        api.settings,
-      );
+      const bytes = exportGp7(api);
       await fetch(`/api/projects/${id}/gp`, {
         method: "PUT",
         body: bytes as unknown as BodyInit,
@@ -2987,20 +3002,18 @@ export default function App() {
       try {
         // Export and reload so alphaTab rebuilds all tie/hammer/slide links
         // and empty beats become proper rests, matching a reopened project.
-        const bytes: Uint8Array = new alphaTab.exporter.Gp7Exporter().export(
-          api.score,
-          api.settings,
-        );
+        // Reload the clean export so the footer stays out of the live score.
+        const cleanBytes = exportGp7(api, false);
         const id = jobIdRef.current;
         if (id) {
           void fetch(`/api/projects/${id}/gp`, {
             method: "PUT",
-            body: bytes as unknown as BodyInit,
+            body: addGpFooter(cleanBytes) as unknown as BodyInit,
           }).catch(() => {
             // Switching still works even if saving best-effort fails.
           });
         }
-        api.load(bytes);
+        api.load(cleanBytes);
       } catch (e) {
         setError(`切换弦数失败：${e instanceof Error ? e.message : String(e)}`);
         api.render();
@@ -3187,10 +3200,7 @@ export default function App() {
   const downloadGp = async () => {
     const api = apiRef.current;
     if (!api?.score) return;
-    const bytes: Uint8Array = new alphaTab.exporter.Gp7Exporter().export(
-      api.score,
-      api.settings,
-    );
+    const bytes = exportGp7(api);
     if (jobId) {
       try {
         await fetch(`/api/projects/${jobId}/gp`, {
@@ -3201,9 +3211,12 @@ export default function App() {
         // Download still works even if saving the edited copy fails.
       }
     }
-    const blob = new Blob([bytes.buffer as ArrayBuffer], {
-      type: "application/octet-stream",
-    });
+    const blob = new Blob(
+      [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
+      {
+        type: "application/octet-stream",
+      },
+    );
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;

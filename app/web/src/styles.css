@@ -5070,59 +5070,124 @@ body.is-loop-dragging {
   vertical-align: middle;
 }
 
-.prefs-flow-section {
+.prefs-support {
   width: 100%;
+  display: grid;
+  gap: 8px;
 }
 
-.prefs-flow-section .prefs-group-label {
+.prefs-support .prefs-group-label {
+  margin-bottom: 2px;
   text-align: center;
 }
 
-.prefs-flow-card {
-  display: flex;
-  align-items: stretch;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 14px;
+.prefs-support-note {
+  margin: 0 0 2px;
+  color: var(--prefs-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.prefs-support-links {
+  overflow: hidden;
   border-radius: 14px;
   background: var(--prefs-group);
 }
 
-.prefs-flow-track {
+.prefs-support-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
-}
-
-.prefs-flow-arrow {
-  color: var(--prefs-tertiary);
-  font-size: 12px;
-  line-height: 1;
-}
-
-.prefs-flow-step {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  min-width: 58px;
-  min-height: 34px;
-  padding: 4px 2px;
-}
-
-.prefs-flow-step strong {
+  gap: 12px;
+  padding: 11px 14px;
   color: var(--prefs-text);
-  font-size: 12px;
+  text-align: left;
+  text-decoration: none;
+  transition: background 0.15s ease;
+}
+
+.prefs-support-row:hover {
+  background: var(--prefs-fill);
+}
+
+.prefs-support-row:focus-visible {
+  outline: 2px solid var(--prefs-accent);
+  outline-offset: -2px;
+}
+
+.prefs-support-row + .prefs-support-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 14px;
+  height: 1px;
+  background: var(--prefs-line);
+}
+
+.prefs-support-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--prefs-fill);
+  color: var(--prefs-text);
+}
+
+.prefs-support-icon svg {
+  width: 19px;
+  height: 19px;
+  fill: currentColor;
+}
+
+.prefs-support-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.prefs-support-copy strong {
+  color: var(--prefs-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.prefs-support-copy span {
+  overflow: hidden;
+  color: var(--prefs-secondary);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prefs-support-action {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 4px;
+  color: var(--prefs-accent);
+  font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
 }
 
-.prefs-flow-step span {
-  color: var(--prefs-tertiary);
-  font-size: 9px;
-  white-space: nowrap;
+.prefs-support-action svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.15s ease;
+}
+
+.prefs-support-row:hover .prefs-support-action svg {
+  transform: translateX(2px);
 }
 
 .prefs-row-label .prefs-path {

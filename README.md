@@ -1,10 +1,14 @@
-# XBass
+<p align="center">
+  <img src="app/web/public/favicon.svg" width="112" height="112" alt="XBass">
+</p>
+
+<p align="center">
+  <a href="README.md">中文</a> | <a href="README.en.md">English</a>
+</p>
 
 > 本地音频 → 贝斯谱 → Guitar Pro 7。全部在本机完成，音频不上传云端。
 
 XBass 是本地优先的音频转贝斯谱工具：先用 Demucs 分出贝斯轨，再用 Dettato 转录、Beat This! 检测速度，MIDI 转成 alphaTex，最后在浏览器里渲染、编辑、试听并导出 Guitar Pro 7。不需要账号，音频不出本机。
-
-[中文](README.md) | [English](README.en.md)
 
 ![XBass 主界面：转录完成后查看分轨波形、流程进度与可编辑谱面](docs/ui-main.png)
 
