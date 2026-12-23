@@ -119,6 +119,19 @@ npm run gp7 -- ../../data/output/song.alphatex ../../data/output/song.gp
 slim 包首次启动由网页向导调用 `scripts/components.py`，把 torch、模型、Node、
 ffmpeg 下载到 `XBASS_HOME`；`/api/transcribe` 在组件 ready 前返回 409。
 
+## 推送流程（强制）
+
+远端：`origin` 是码云主仓库（`https://gitee.com/kevin95/xbass.git`），`github` 是
+GitHub 副仓库（`git@github.com:Chen81147/XBass.git`）。后续用户要求推送改动时，按以下顺序执行：
+
+1. 在 `dev` 提交并推送：`git push origin dev`（如用户要求同步副仓库，再 `git push github dev`）。
+2. 切到 `master` 并合并 `dev`：`git switch master && git merge dev`。
+3. 推送 `master` 到码云：`git push origin master`。
+4. 推送 GitHub 副仓库：`git push github dev master --tags`（同步全部分支用 `git push github --all` 加 `git push github --tags`）。
+5. 切回 `dev`，确认工作区干净。
+
+不要强推、不要删除远端分支，除非用户明确要求；推送前确认当前分支和工作区状态。
+
 ## 验证顺序
 
 仓库没有 jest/pytest/eslint。按改动类型选择验证强度：
