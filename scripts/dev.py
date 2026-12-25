@@ -109,6 +109,25 @@ def _listener_pid(port: int) -> int | None:
 def _pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
+    if os.name == "nt":
+        # ``os.kill(pid, 0)`` on Windows calls TerminateProcess, not a probe!
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return False
     try:
         os.kill(pid, 0)
     except OSError:
@@ -196,12 +215,11 @@ def _terminate(pid: int | None, label: str, expect: str) -> bool:
     check keeps a recycled pid (state file from an old run) from killing an
     unrelated process.
     """
-    if not _pid_alive(pid):
-        return False
     matcher = _is_repo_vite if expect == "web" else _is_repo_backend
-    # npm run dev: the recorded pid is the npm wrapper, Vite is its child.
+    # Check the command line before any liveness/termination call: a recycled
+    # PID must never be signalled just because it is alive.
     matches = matcher(pid) or _tree_contains(pid, matcher)
-    if not matches:
+    if not matches or not _pid_alive(pid):
         return False
     assert pid is not None
     try:
@@ -373,7 +391,8 @@ def _log_tail(path: Path, lines: int = 12) -> str:
 def _wait_health(port: int, proc: subprocess.Popen[bytes], timeout: float) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if launcher._health(port):
+        info = launcher._health(port)
+        if info and _same_install(info):
             return True
         if proc.poll() is not None:
             return False

@@ -58,6 +58,7 @@ type PreferenceProps = {
 type HealthInfo = {
   version?: string;
   packaged?: boolean;
+  os?: string;
   device?: string;
   setupReady?: boolean;
   home?: string;
@@ -88,16 +89,16 @@ function GitHubMark() {
 
 const REPO_LINKS = [
   {
-    name: "Gitee 码云",
-    detail: "gitee.com/kevin95/xbass",
-    href: "https://gitee.com/kevin95/xbass",
-    icon: <GiteeMark />,
-  },
-  {
     name: "GitHub",
     detail: "github.com/Chen81147/XBass",
     href: "https://github.com/Chen81147/XBass",
     icon: <GitHubMark />,
+  },
+  {
+    name: "Gitee 码云",
+    detail: "gitee.com/kevin95/xbass",
+    href: "https://gitee.com/kevin95/xbass",
+    icon: <GiteeMark />,
   },
 ];
 
@@ -175,6 +176,10 @@ export default function PreferencesModal({
   const [dirError, setDirError] = useState<{ kind: DirKind; message: string } | null>(
     null,
   );
+  const [iconRefreshing, setIconRefreshing] = useState(false);
+  const [iconRefreshed, setIconRefreshed] = useState(false);
+  const [iconError, setIconError] = useState<string | null>(null);
+  const iconDoneTimer = useRef<number | null>(null);
   const [stemMenuOpen, setStemMenuOpen] = useState(false);
   const stemMenuRef = useRef<HTMLDivElement | null>(null);
   const resetTimer = useRef<number | null>(null);
@@ -271,6 +276,7 @@ export default function PreferencesModal({
   useEffect(
     () => () => {
       if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+      if (iconDoneTimer.current !== null) window.clearTimeout(iconDoneTimer.current);
     },
     [],
   );
@@ -300,6 +306,29 @@ export default function PreferencesModal({
     setResetDone(true);
     if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
     resetTimer.current = window.setTimeout(() => setResetDone(false), 1800);
+  };
+
+  const handleRefreshIcon = async () => {
+    if (iconRefreshing) return;
+    setIconRefreshing(true);
+    setIconRefreshed(false);
+    setIconError(null);
+    try {
+      const res = await fetch("/api/system/refresh-icon-cache", { method: "POST" });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          detail?: string;
+        } | null;
+        throw new Error(data?.detail || `HTTP ${res.status}`);
+      }
+      setIconRefreshed(true);
+      if (iconDoneTimer.current !== null) window.clearTimeout(iconDoneTimer.current);
+      iconDoneTimer.current = window.setTimeout(() => setIconRefreshed(false), 2000);
+    } catch (err) {
+      setIconError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIconRefreshing(false);
+    }
   };
 
   const handleOpenDir = async (kind: DirKind) => {
@@ -368,13 +397,43 @@ export default function PreferencesModal({
             <div className="prefs-about">
               <section className="prefs-hero">
                 <BrandAppIcon className="prefs-app-icon" />
-                <p className="prefs-hero-tagline">本地音频 → 贝斯谱 → Guitar Pro 7</p>
-                <div className="prefs-hero-version">
-                  <strong>{formatVersion(displayVersion)}</strong>
-                  <span>
-                    发布日期 {currentRelease?.date ? currentRelease.date : "—"}
-                  </span>
+                <p className="prefs-hero-tagline">你的本地贝斯扒谱工作站</p>
+                <div className="prefs-hero-version-row">
+                  <div className="prefs-hero-version">
+                    <strong>{formatVersion(displayVersion)}</strong>
+                    <span>
+                      发布日期 {currentRelease?.date ? currentRelease.date : "—"}
+                    </span>
+                  </div>
+                  {health?.os === "Darwin" && (
+                    <button
+                      type="button"
+                      className={`prefs-icon-refresh ${iconRefreshing ? "is-busy" : ""} ${
+                        iconRefreshed ? "is-done" : ""
+                      }`}
+                      onClick={() => void handleRefreshIcon()}
+                      disabled={iconRefreshing}
+                      aria-label={iconRefreshing ? "正在刷新图标缓存" : "刷新图标缓存"}
+                      title={iconRefreshing ? "正在刷新图标缓存…" : "刷新图标缓存"}
+                    >
+                      {iconRefreshed ? (
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="m5 12.5 4.5 4.5L19 7.5" />
+                        </svg>
+                      ) : (
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v6h-6" />
+                        </svg>
+                      )}
+                      <span>
+                        {iconRefreshing ? "刷新中…" : iconRefreshed ? "已刷新" : "刷新图标"}
+                      </span>
+                    </button>
+                  )}
                 </div>
+                <span className="sr-only" role="status" aria-live="polite">
+                  {iconRefreshing ? "正在刷新图标缓存" : iconRefreshed ? "图标缓存已刷新" : ""}
+                </span>
                 <div className="prefs-hero-meta">
                   {health?.device && <span>{health.device.toUpperCase()}</span>}
                   <span>
@@ -417,6 +476,9 @@ export default function PreferencesModal({
                 </div>
               </section>
 
+              {iconError && (
+                <p className="prefs-warning">刷新图标失败：{iconError}</p>
+              )}
               {healthError && (
                 <p className="prefs-warning">未能读取后端信息，请确认 XBass 后端已启动。</p>
               )}
@@ -488,7 +550,7 @@ export default function PreferencesModal({
                     <strong>分轨试听</strong>
                     <span>
                       {stemPreview.stems.length > 0
-                        ? "控制试听栏开关和参与试听的轨道，只影响当前项目"
+                        ? "控制试听栏开关和参与试听的轨道（仅当前项目）"
                         : "生成分轨后，可在这里控制试听栏和轨道显示"}
                     </span>
                   </div>
@@ -520,6 +582,9 @@ export default function PreferencesModal({
                               type="button"
                               role="switch"
                               aria-checked={stemPreview.mixerVisible}
+                              aria-label={
+                                stemPreview.mixerVisible ? "隐藏分轨试听栏" : "显示分轨试听栏"
+                              }
                               className={`stem-bar-switch ${stemPreview.mixerVisible ? "is-on" : ""}`}
                               title={
                                 stemPreview.mixerVisible
@@ -582,9 +647,7 @@ export default function PreferencesModal({
                   </div>
                 </div>
               </div>
-              <p className="prefs-hint prefs-stem-hint">
-                分轨试听设置只作用于当前项目，不会改动谱面；音色在顶部播放栏调整。
-              </p>
+              <p className="prefs-hint prefs-stem-hint">音色在顶部播放栏调整。</p>
 
               <h3 className="prefs-group-label">通用</h3>
               <div className="prefs-group">
@@ -659,8 +722,8 @@ export default function PreferencesModal({
                           }`}
                           aria-label={`修改${def.label}快捷键`}
                           title="点击后按下新的快捷键，按 Esc 取消"
-                          onClick={(event) => {
-                            event.currentTarget.blur();
+                          aria-live="polite"
+                          onClick={() => {
                             setRecording(def.id);
                             setShortcutError(null);
                           }}

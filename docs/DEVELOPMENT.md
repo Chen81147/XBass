@@ -120,7 +120,7 @@ cd app/web && npm run gp7 -- ../../data/output/song.alphatex ../../data/output/s
 [`docs/PACKAGING.md`](PACKAGING.md)。
 
 ```bash
-# Gitee 发布：单产物 36–69MB
+# Gitee 发布：单产物约 40–75MB
 .venv/bin/python scripts/release.py --target mac-arm64 --formats dmg
 .venv/bin/python scripts/release.py --target win-x64 --formats zip
 

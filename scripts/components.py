@@ -38,9 +38,17 @@ MODELS = HOME / "models" / "huggingface"
 CACHE = HOME / "cache" / "downloads"
 PIP_TMP = HOME / "cache" / "pip-tmp"
 STATE_FILE = HOME / "components.json"
-LOG_FILE = HOME / "logs" / "setup.log"
 
-USER_AGENT = "XBass/0.2 (+https://gitee.com/)"
+def _xbass_version() -> str:
+    try:
+        data = json.loads((ROOT / "app" / "web" / "package.json").read_text("utf-8"))
+        version = str(data.get("version") or "").strip()
+    except Exception:  # noqa: BLE001 - user-agent is best-effort
+        version = ""
+    return version or "0.0.0"
+
+
+USER_AGENT = f"XBass/{_xbass_version()} (+https://gitee.com/)"
 
 DEFAULT_PIP_INDEX = "https://mirrors.ustc.edu.cn/pypi/simple"
 FALLBACK_PIP_INDEX = "https://pypi.org/simple"
@@ -1649,7 +1657,7 @@ def install(
 
 def reset() -> None:
     """Remove downloaded components (models/runtime/tools), keeping user data."""
-    for path in (PYTHON_DIR, BIN_DIR, MODELS, CACHE, PIP_TMP):
+    for path in (PYTHON_DIR, BIN_DIR, MODELS, HOME / "cache"):
         shutil.rmtree(path, ignore_errors=True)
     STATE_FILE.unlink(missing_ok=True)
 

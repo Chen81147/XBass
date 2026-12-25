@@ -11,8 +11,8 @@ command -v node >/dev/null || { echo "node 22+ is required"; exit 1; }
 command -v git >/dev/null || { echo "git is required"; exit 1; }
 
 if ! command -v ffmpeg >/dev/null; then
-  echo "==> ffmpeg not found (optional for WAV; recommended for mp3/m4a)"
-  echo "    brew install ffmpeg"
+  echo "==> ffmpeg not found on PATH; installing imageio-ffmpeg as the bundled decoder"
+  echo "    (optional: brew install ffmpeg to prefer a system ffmpeg)"
 fi
 
 echo "==> Python 3.11"
@@ -37,6 +37,11 @@ fi
 # Beat This! runs locally to detect the BPM of the original recording. It is
 # small (~77 MB checkpoint, fetched on first use) and does not upload audio.
 uv pip install --python .venv/bin/python "beat-this>=1.1,<2"
+
+# ffmpeg decoder for mp3/m4a/webm. The backend prefers XBASS_FFMPEG and a
+# system ffmpeg, then falls back to the binary shipped by this package, so a
+# fresh source checkout can decode MP3s without brew.
+uv pip install --python .venv/bin/python "imageio-ffmpeg==0.8.2"
 
 # Demucs separates the uploaded mix into drums/bass/vocals/other before
 # transcription, so Dettato only hears the bass. The htdemucs weights (~80 MB)

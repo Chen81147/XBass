@@ -13,10 +13,10 @@ Endpoints:
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import importlib.util
 import logging
-import logging.handlers
 import os
 import platform
 import re
@@ -24,9 +24,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +51,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+
+import xbass_logging  # noqa: E402
 
 
 def _read_version() -> str:
@@ -217,11 +221,47 @@ def _node_path() -> str:
     return component_manager.tool_path("node") or "node"
 
 
+def _dev_ffmpeg_path() -> str | None:
+    """Locate the ffmpeg binary shipped by ``imageio-ffmpeg`` in source mode.
+
+    Dev backend venv is tiny and does not install imageio-ffmpeg, so first try
+    importing it, then look inside the pipeline ``.venv`` site-packages where
+    ``setup.sh`` installs it.
+    """
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return str(exe)
+    except Exception:  # noqa: BLE001
+        pass
+    sites: list[Path] = []
+    for base in (VENV, ROOT / ".venv"):
+        try:
+            sites.append(base / "Lib" / "site-packages")
+            sites.extend((base / "lib").glob("python*/site-packages"))
+        except OSError:
+            continue
+    pattern = "ffmpeg*.exe" if os.name == "nt" else "ffmpeg*"
+    for site in sites:
+        bindir = site / "imageio_ffmpeg" / "binaries"
+        if not bindir.is_dir():
+            continue
+        for candidate in sorted(bindir.glob(pattern)):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 def _ffmpeg_path() -> str | None:
     override = (os.environ.get("XBASS_FFMPEG") or "").strip()
     if override:
         return override
-    return component_manager.tool_path("ffmpeg")
+    found = component_manager.tool_path("ffmpeg")
+    if found:
+        return found
+    return _dev_ffmpeg_path()
 
 
 NODE = _node_path()
@@ -329,25 +369,72 @@ class _DropPollingAccessLog(logging.Filter):
         )
 
 
-LOG_FORMAT = logging.Formatter(
-    "%(asctime)s.%(msecs)03d %(levelname)-5s %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
-
 logger = logging.getLogger("xbass")
-logger.setLevel(logging.INFO)
-logger.propagate = False
-if not logger.handlers:
-    _file_handler = logging.handlers.RotatingFileHandler(
-        LOGS / "xbass-api.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8"
-    )
-    _file_handler.setFormatter(LOG_FORMAT)
-    _console_handler = logging.StreamHandler()
-    _console_handler.setFormatter(LOG_FORMAT)
-    logger.addHandler(_file_handler)
-    logger.addHandler(_console_handler)
+xbass_logging.setup_logging(LOGS)
+APP_LOG, ERROR_LOG = xbass_logging.log_paths(LOGS)
 
 logging.getLogger("uvicorn.access").addFilter(_DropPollingAccessLog())
+
+
+def _error_ref() -> str:
+    return f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_exception_handler(request: Request, exc: StarletteHTTPException):
+    if exc.status_code >= 500:
+        logger.error(
+            "HTTP %s %s %s: %s",
+            exc.status_code,
+            request.method,
+            request.url.path,
+            exc.detail,
+        )
+    headers = getattr(exc, "headers", None)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=headers,
+    )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    ref = _error_ref()
+    logger.error(
+        "unhandled error ref=%s %s %s",
+        ref,
+        request.method,
+        request.url.path,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": (
+                f"服务器内部错误（ref: {ref}），详情已写入 "
+                f"logs/{xbass_logging.ERROR_LOG_NAME}。"
+            ),
+            "ref": ref,
+        },
+    )
+
+
+@app.post("/api/client-log")
+async def client_log(request: Request) -> dict[str, str]:
+    """Record frontend-reported failures in xbass.err.log for offline diagnosis."""
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        raw = (await request.body())[:4000].decode("utf-8", errors="replace")
+        payload = {"message": raw}
+    if not isinstance(payload, dict):
+        payload = {"message": str(payload)}
+    logger.error(
+        "client error: %s",
+        json.dumps(payload, ensure_ascii=False)[:4000],
+    )
+    return {"ok": "true"}
 
 # --------------------------------------------------------------------------- job state
 
@@ -900,6 +987,7 @@ def _recover_jobs() -> None:
                 updatedAt=_now(),
             )
             _abort_running_history(data)
+            _cleanup_failed_outputs(path.parent)
             with LOCK:
                 JOBS[job_id] = data
                 _persist(job_id)
@@ -937,6 +1025,14 @@ class JobLog:
 
 
 # --------------------------------------------------------------------------- subprocess
+
+
+def _dettato_repo_cached(hub: Path, name: str) -> bool:
+    """True only when a snapshot actually contains the model weights."""
+    for snapshot in (hub / f"models--kobimusic--{name}").glob("snapshots/*"):
+        if (snapshot / "model.safetensors").is_file():
+            return True
+    return False
 
 
 def _demucs_cached(hub: Path, model: str) -> bool:
@@ -982,7 +1078,7 @@ def _worker_env(demucs_model: str | None = None) -> dict[str, str]:
     # machine still goes online and downloads them.
     hub = hf_home / "hub"
     names = ("dettato", "dettato-evidence", "dettato-grouper", "dettato-drums")
-    dettato_cached = all((hub / f"models--kobimusic--{name}").is_dir() for name in names)
+    dettato_cached = all(_dettato_repo_cached(hub, name) for name in names)
     # Only skip the Hub when the requested Demucs weights are cached too.
     # The bag can have several checkpoints, so a partial cache must stay online
     # until all of them are present, otherwise separation falls back to the mix.
@@ -1100,6 +1196,7 @@ def _run_stream(
     with LOCK:
         if job_id in JOBS:
             JOBS[job_id]["pid"] = proc.pid
+            _persist(job_id)
 
     timed_out = threading.Event()
     stop_watch = threading.Event()
@@ -1265,7 +1362,10 @@ def _key_label(key_id: str | None) -> str:
 # libsndfile (used by Demucs and Beat This!) cannot decode these containers.
 # Phone recordings are usually m4a/aac, so transcode them once up front and use
 # the WAV for analysis; the decoded copy is removed when the job ends.
+# MP3 is listed too: its libsndfile decoder (mpg123) returns SFE_INTERNAL on
+# damaged frames (and can abort the worker), while Demucs has no reader fallback.
 _TRANSCODE_SUFFIXES = {
+    ".mp3",
     ".m4a",
     ".m4b",
     ".mp4",
@@ -1284,7 +1384,30 @@ _TRANSCODE_SUFFIXES = {
 }
 
 
-def _prepare_analysis_audio(audio: Path, project: Path, jlog) -> Path:
+def _cleanup_failed_outputs(project: Path) -> None:
+    """Remove partial/intermediate outputs from a cancelled or failed job."""
+    for name in (
+        "analysis.wav",
+        "bass.mid",
+        "bass.alphatex",
+        "bass.stats.json",
+        "bass.gp",
+        "tempo.json",
+    ):
+        try:
+            (project / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    for name in ("stems", "dettato"):
+        try:
+            shutil.rmtree(project / name, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _prepare_analysis_audio(
+    audio: Path, project: Path, jlog, job_id: str | None = None
+) -> Path:
     """Return a libsndfile-readable file for separation and tempo detection."""
     if audio.suffix.lower() not in _TRANSCODE_SUFFIXES:
         return audio
@@ -1294,15 +1417,22 @@ def _prepare_analysis_audio(audio: Path, project: Path, jlog) -> Path:
     # "format not recognised" on machines without a global ffmpeg.
     ffmpeg = FFMPEG or shutil.which("ffmpeg")
     if not ffmpeg:
-        jlog.write(
-            f"audio: {audio.name} needs ffmpeg to decode; install it or set XBASS_FFMPEG",
-            "WARNING",
+        message = (
+            f"无法解码音频 {audio.name}：未找到 ffmpeg。"
+            "源码环境请重新运行 scripts/setup.sh（安装 imageio-ffmpeg）或安装 ffmpeg；"
+            "打包版请完成首次启动的组件安装。"
         )
-        return audio
+        jlog.write(f"audio: {message}", "ERROR")
+        raise RuntimeError(message)
     out = project / "analysis.wav"
+    proc: subprocess.Popen[str] | None = None
+    # Drain stderr into a real file instead of a PIPE: a damaged input can
+    # emit more diagnostics than the OS pipe buffer holds, which would block
+    # ffmpeg until the timeout while we only poll the process.
+    err_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
     try:
         jlog.write(f"audio: decoding {audio.name} -> {out.name} (ffmpeg)")
-        subprocess.run(
+        proc = subprocess.Popen(
             [
                 ffmpeg,
                 "-v",
@@ -1315,17 +1445,67 @@ def _prepare_analysis_audio(audio: Path, project: Path, jlog) -> Path:
                 "pcm_s16le",
                 str(out),
             ],
-            check=True,
-            capture_output=True,
-            timeout=1800,
+            stdout=subprocess.DEVNULL,
+            stderr=err_file,
             **_no_window(),
         )
-    except Exception as exc:  # noqa: BLE001 - keep the original on failure
-        jlog.write(f"audio: ffmpeg decode failed ({exc}); using original", "WARNING")
-        return audio
+        if job_id:
+            with ACTIVE_LOCK:
+                ACTIVE_PROCS[job_id] = proc
+        deadline = time.monotonic() + 1800.0
+        while proc.poll() is None:
+            if job_id:
+                _raise_if_cancelled(job_id)
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise subprocess.TimeoutExpired(proc.args, 1800)
+            time.sleep(0.1)
+        if proc.returncode != 0:
+            err_file.seek(0)
+            stderr = err_file.read().strip()
+            tail = stderr[-1000:] if stderr else ""
+            detail = f"ffmpeg exit {proc.returncode}" + (f": {tail}" if tail else "")
+            raise RuntimeError(
+                f"无法用 ffmpeg 解码 {audio.name}（{detail}）。"
+                "文件可能损坏或不完整，请换一份音频或重新转码后再上传。"
+            )
+    except JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail clearly instead of feeding bad audio
+        message = str(exc)
+        if not message.startswith("无法用 ffmpeg 解码"):
+            if isinstance(exc, subprocess.TimeoutExpired):
+                message = f"ffmpeg 解码 {audio.name} 超时（1800s）"
+            else:
+                message = f"音频转码失败（{audio.name}）：{exc}"
+        jlog.write(f"audio: {message}", "ERROR")
+        try:
+            out.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(message) from exc
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+            if job_id:
+                with ACTIVE_LOCK:
+                    if ACTIVE_PROCS.get(job_id) is proc:
+                        ACTIVE_PROCS.pop(job_id, None)
+        err_file.close()
     if not out.is_file() or out.stat().st_size == 0:
-        jlog.write("audio: ffmpeg produced no output; using original", "WARNING")
-        return audio
+        message = f"ffmpeg 解码 {audio.name} 后没有生成有效的 WAV，文件可能损坏"
+        jlog.write(f"audio: {message}", "ERROR")
+        try:
+            out.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(message)
     return out
 
 
@@ -1427,7 +1607,7 @@ def run_job(
             # Beat This! use. Transcode once for analysis; the original upload
             # remains under data/input.
             source_audio = audio
-            analysis_audio = _prepare_analysis_audio(source_audio, project, jlog)
+            analysis_audio = _prepare_analysis_audio(source_audio, project, jlog, job_id)
 
             # Separation runs before transcription: Dettato only hears the bass
             # stem, which removes drums/guitar bleed from the note decisions.
@@ -1626,7 +1806,7 @@ def run_job(
                 "--title",
                 title,
                 "--artist",
-                artist or "Unknown",
+                artist or "",
                 "--stats-json",
                 str(stats_file),
                 "--tuning",
@@ -1751,6 +1931,7 @@ def run_job(
             jlog.write(f"done in {elapsed}s")
     except JobCancelled:
         elapsed = round(_now() - started, 1)
+        _cleanup_failed_outputs(project)
         jlog.write("cancelled by user", "WARNING")
         logger.info("job=%s cancelled", job_id)
         _set(
@@ -1767,6 +1948,7 @@ def run_job(
         )
     except Exception as exc:  # noqa: BLE001 - job boundary
         elapsed = round(_now() - started, 1)
+        _cleanup_failed_outputs(project)
         if SHUTTING_DOWN.is_set():
             logger.info("job=%s interrupted by shutdown", job_id)
             jlog.write(f"INTERRUPTED {exc!r}", "WARNING")
@@ -1818,9 +2000,11 @@ def _startup() -> None:
     _install_signal_handlers()
     _recover_jobs()
     logger.info(
-        "XBass API ready: device=%s max_worker_mb=%s home=%s",
+        "XBass API ready: version=%s device=%s max_worker_mb=%s ffmpeg=%s home=%s",
+        APP_VERSION,
         DEVICE,
         MAX_WORKER_MB,
+        FFMPEG or "-",
         ROOT,
     )
 
@@ -1869,8 +2053,13 @@ def health() -> dict[str, Any]:
         "logsDir": str(LOGS),
         "pid": os.getpid(),
         "packaged": component_manager.packaged_mode(),
+        "os": platform.system(),
         "device": DEVICE,
-        "dettato": DETTATO.exists() or _module_exists("dettato"),
+        "dettato": (
+            DETTATO.exists()
+            or _module_exists("dettato")
+            or component_manager.python_component_ready()
+        ),
         "node": NODE,
         "web": (WEB_DIST / "index.html").is_file(),
         "maxWorkerMB": MAX_WORKER_MB,
@@ -1878,6 +2067,112 @@ def health() -> dict[str, Any]:
         "setup": SETUP_STATE["phase"],
         "setupReady": component_manager.ready(),
     }
+
+
+# --------------------------------------------------------------------------- icon cache
+
+
+_ICON_REFRESH_LOCK = threading.Lock()
+_LSREGISTER = (
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+    "LaunchServices.framework/Support/lsregister"
+)
+
+
+def _mac_icon_bundle() -> Path | None:
+    if platform.system() != "Darwin" or not component_manager.packaged_mode():
+        return None
+    if ROOT.name != "Resources" or ROOT.parent.name != "Contents":
+        return None
+    bundle = ROOT.parent.parent
+    return bundle if bundle.suffix == ".app" else None
+
+
+def _run_icon_refresh_cmd(cmd: list[str], timeout: float = 10.0) -> None:
+    try:
+        subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+            **_no_window(),
+        )
+    except Exception:  # noqa: BLE001 - best effort cache refresh
+        pass
+
+
+def _remove_cache_path(path: Path) -> None:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _darwin_user_cache_dir() -> Path | None:
+    try:
+        out = subprocess.run(
+            ["/usr/bin/getconf", "DARWIN_USER_CACHE_DIR"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **_no_window(),
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            path = Path(out.stdout.strip())
+            if path.is_dir():
+                return path
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+@app.post("/api/system/refresh-icon-cache")
+def refresh_icon_cache() -> dict[str, Any]:
+    """User-triggered macOS icon cache refresh (About > refresh icon button).
+
+    Deliberately never touches the .app bundle itself (no utime/touch): doing
+    that now triggers macOS App Management permission prompts. Only cache
+    files and cache/Dock processes are refreshed.
+    """
+    if platform.system() != "Darwin":
+        raise HTTPException(400, "仅 macOS 支持刷新图标缓存")
+    # Dev mode has no enclosing .app bundle; still allow clearing caches so the
+    # About-page button can be verified on the local dev server.
+    bundle = _mac_icon_bundle()
+    if not _ICON_REFRESH_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "正在刷新图标缓存，请稍候")
+    try:
+        if bundle is not None and Path(_LSREGISTER).is_file():
+            _run_icon_refresh_cmd([_LSREGISTER, "-f", str(bundle)])
+        _run_icon_refresh_cmd(
+            ["/usr/bin/notifyutil", "-p", "com.apple.iconservicesd.clearCache.immediately"],
+            timeout=5.0,
+        )
+        time.sleep(0.3)
+        _run_icon_refresh_cmd(["/usr/bin/killall", "iconservicesagent"])
+        _remove_cache_path(
+            Path.home() / "Library" / "Caches" / "com.apple.iconservices.store"
+        )
+        cache_dir = _darwin_user_cache_dir()
+        if cache_dir is not None:
+            for name in (
+                "com.apple.dock.iconcache",
+                "com.apple.iconservices",
+                "com.apple.iconservicesagent",
+            ):
+                _remove_cache_path(cache_dir / name)
+        _run_icon_refresh_cmd(["/usr/bin/killall", "iconservicesagent"])
+        _run_icon_refresh_cmd(["/usr/bin/killall", "Dock"])
+        logger.info("icon cache refreshed by user request (bundle=%s)", bundle or "dev")
+        return {"ok": True, "bundle": str(bundle) if bundle else ""}
+    finally:
+        _ICON_REFRESH_LOCK.release()
 
 
 # --------------------------------------------------------------------------- setup
@@ -1903,16 +2198,14 @@ SETUP_STATE: dict[str, Any] = {
 _SETUP_LOCK = threading.Lock()
 _SETUP_CANCEL = threading.Event()
 _SETUP_THREAD: threading.Thread | None = None
-_SETUP_LOG = (HOME_DIR / "logs" / "setup.log") if HOME_DIR else (LOGS / "setup.log")
+_SETUP_LINES: deque[str] = deque(maxlen=400)
 
 
 def _setup_log(text: str) -> None:
-    try:
-        _SETUP_LOG.parent.mkdir(parents=True, exist_ok=True)
-        with _SETUP_LOG.open("a", encoding="utf-8") as fh:
-            fh.write(text if text.endswith("\n") else text + "\n")
-    except OSError:
-        pass
+    lines = str(text).splitlines() or [""]
+    for line in lines:
+        _SETUP_LINES.append(line)
+        logger.info("[setup] %s", line)
 
 
 def _setup_update(**changes: Any) -> None:
@@ -1964,11 +2257,17 @@ def setup_start(profile: str | None = Query(None)) -> dict[str, Any]:
     global _SETUP_THREAD
     if not component_manager.packaged_mode():
         raise HTTPException(400, "开发模式不需要安装组件")
-    if profile and profile not in component_manager.PROFILE_INFO:
-        raise HTTPException(400, f"未知的组件方案：{profile}")
     # Re-probe before each install attempt: a driver may have been installed
     # after the page was opened, and the cached probe would still say "no GPU".
     component_manager.refresh_gpu()
+    available = {
+        item["id"]: item for item in component_manager.available_profiles()
+    }
+    if profile and profile not in available:
+        raise HTTPException(400, f"当前平台不支持组件方案：{profile}")
+    if profile and not available[profile].get("available", True):
+        reason = available[profile].get("reason") or "当前不可用"
+        raise HTTPException(400, f"组件方案不可用：{reason}")
     if profile == "cuda" and not component_manager.nvidia_ready():
         raise HTTPException(400, "未检测到可用的 NVIDIA 显卡，请选择 CPU 兼容模式")
     with _SETUP_LOCK:
@@ -1988,7 +2287,7 @@ def setup_start(profile: str | None = Query(None)) -> dict[str, Any]:
             speed=0,
         )
     _SETUP_CANCEL.clear()
-    _SETUP_LOG.parent.mkdir(parents=True, exist_ok=True)
+    _SETUP_LINES.clear()
     _setup_log("=== XBass component install ===")
     gpu = component_manager.gpu_info()
     _setup_log(
@@ -2014,12 +2313,9 @@ def setup_cancel() -> dict[str, Any]:
 
 @app.get("/api/setup/log", response_class=PlainTextResponse)
 def setup_log() -> str:
-    try:
-        text = _SETUP_LOG.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    lines = text.splitlines()
-    return "\n".join(lines[-400:]) + ("\n" if lines else "")
+    with _SETUP_LOCK:
+        lines = list(_SETUP_LINES)
+    return "\n".join(lines) + ("\n" if lines else "")
 
 
 def _require_components() -> None:
@@ -2081,17 +2377,32 @@ def _project_slug(name: str) -> str:
     return slug or "audio"
 
 
+_RESERVED_JOB_IDS: set[str] = set()
+_JOB_ID_LOCK = threading.Lock()
+
+
 def _new_job_id(name: str) -> str:
     base = _project_slug(name)
     candidate = base
     index = 2
-    while candidate in JOBS or _project_dir(candidate).exists():
-        suffix = f" ({index})"
-        candidate = (
-            base[: max(1, PROJECT_SLUG_MAX - len(suffix))].rstrip(" .") or base[:1]
-        ) + suffix
-        index += 1
+    with _JOB_ID_LOCK:
+        while (
+            candidate in JOBS
+            or candidate in _RESERVED_JOB_IDS
+            or _project_dir(candidate).exists()
+        ):
+            suffix = f" ({index})"
+            candidate = (
+                base[: max(1, PROJECT_SLUG_MAX - len(suffix))].rstrip(" .") or base[:1]
+            ) + suffix
+            index += 1
+        _RESERVED_JOB_IDS.add(candidate)
     return candidate
+
+
+def _release_job_id(job_id: str) -> None:
+    with _JOB_ID_LOCK:
+        _RESERVED_JOB_IDS.discard(job_id)
 
 
 async def _store_upload(job_id: str, file: UploadFile, name: str) -> tuple[Path, int]:
@@ -2139,29 +2450,32 @@ async def _queue_job(
     # downloader filenames are often hashes or video ids.
     slug_source = f"{artist} - {title}" if artist else title
     job_id = _new_job_id(slug_source if title_override else name)
-    dest, size = await _store_upload(job_id, file, name)
     want_separate = separate
     requested_model = SEPARATE_MODEL_DEFAULT
-    project = _project_dir(job_id)
-    project.mkdir(parents=True, exist_ok=True)
-    _set(
-        job_id,
-        status="queued",
-        stage="queued",
-        stageLabel="排队中",
-        progress=0,
-        message="排队中",
-        title=title,
-        artist=artist,
-        sourceUrl=source_url,
-        audioName=name,
-        audioBytes=size,
-        requestedKey=requested_key,
-        tuning=requested_tuning,
-        separate=want_separate,
-        separateModel=requested_model,
-        createdAt=_now(),
-    )
+    try:
+        dest, size = await _store_upload(job_id, file, name)
+        project = _project_dir(job_id)
+        project.mkdir(parents=True, exist_ok=True)
+        _set(
+            job_id,
+            status="queued",
+            stage="queued",
+            stageLabel="排队中",
+            progress=0,
+            message="排队中",
+            title=title,
+            artist=artist,
+            sourceUrl=source_url,
+            audioName=name,
+            audioBytes=size,
+            requestedKey=requested_key,
+            tuning=requested_tuning,
+            separate=want_separate,
+            separateModel=requested_model,
+            createdAt=_now(),
+        )
+    finally:
+        _release_job_id(job_id)
     _append_job_log(
         job_id,
         f"=== job {job_id} ===\n"
@@ -2255,6 +2569,19 @@ def list_trash(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
         return {"jobs": [_public_job(job_id, data) for job_id, data in items]}
 
 
+def _remove_project_dir(project: Path) -> None:
+    """Remove a project folder; drop job.json first so it cannot resurrect."""
+    if not project.is_dir():
+        return
+    try:
+        (project / "job.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+    shutil.rmtree(project, ignore_errors=True)
+    if project.exists():
+        logger.warning("project directory left behind after delete: %s", project)
+
+
 @app.delete("/api/trash")
 def empty_trash() -> dict[str, Any]:
     """Permanently remove every logically deleted job and its project files."""
@@ -2263,9 +2590,7 @@ def empty_trash() -> dict[str, Any]:
         for job_id in ids:
             JOBS.pop(job_id, None)
     for job_id in ids:
-        d = PROJECTS / job_id
-        if d.is_dir():
-            shutil.rmtree(d, ignore_errors=True)
+        _remove_project_dir(PROJECTS / job_id)
         logger.info("job=%s permanently deleted", job_id)
     return {"deleted": ids, "count": len(ids)}
 
@@ -2280,6 +2605,19 @@ def job(job_id: str) -> dict[str, Any]:
         data = _load_job_from_disk(job_id)
     if data is None:
         raise HTTPException(404, "job not found")
+    if str(data.get("status") or "") == "done":
+        project = _project_dir(job_id)
+        has_gp = (project / "bass.edited.gp").is_file() or (
+            project / "bass.gp"
+        ).is_file()
+        if not project.is_dir() or not has_gp:
+            with LOCK:
+                JOBS.pop(job_id, None)
+            logger.error(
+                "job=%s marked done but project files are missing; dropping from memory",
+                job_id,
+            )
+            raise HTTPException(404, "project files missing")
     with LOCK:
         return _public_job(job_id, data)
 
@@ -2357,37 +2695,91 @@ def _project_file(job_id: str, name: str) -> Path:
     return p
 
 
+_EXPORT_BAD_CHARS_RE = re.compile(r'[\x00-\x1f<>:"/\\|?*#%]+')
+
+
+def _clean_export_base(value: str) -> str:
+    """Sanitize an export filename the same way the web client does.
+
+    Keep in sync with ``safeExportBase`` in app/web/src/App.tsx. Unlike
+    ``_project_slug`` this does not split on path separators: a song title
+    such as "AC/DC" becomes "AC_DC" on both sides.
+    """
+    cleaned = _EXPORT_BAD_CHARS_RE.sub("_", str(value or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if cleaned.split(".")[0].upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = "_" + cleaned
+    return cleaned[:PROJECT_SLUG_MAX].rstrip(" .")
+
+
 def _export_basename(job_id: str) -> str:
-    """Match the uploaded file's name, without its audio extension."""
+    """Use the editable song title first, then the uploaded file stem."""
     with LOCK:
         data = JOBS.get(job_id)
     if data is None:
         data = _load_job_from_disk(job_id)
     data = data or {}
-    audio_name = Path(str(data.get("audioName") or "")).name
+    title = _clean_export_base(str(data.get("title") or ""))
+    if title:
+        return title
+    raw_audio = str(data.get("audioName") or "")
+    audio_name = re.split(r"[\\/]", raw_audio)[-1]
     stem = Path(audio_name).stem if audio_name else ""
-    return stem or str(data.get("title") or job_id)
+    base = _clean_export_base(stem)
+    if base:
+        return base
+    return _clean_export_base(job_id) or "score"
 
 
 @app.get("/api/projects/{job_id}/gp")
 def get_gp(job_id: str) -> FileResponse:
-    edited = PROJECTS / job_id / "bass.edited.gp"
+    project = _proj(job_id)
+    edited = project / "bass.edited.gp"
     path = edited if edited.is_file() else _project_file(job_id, "bass.gp")
     return FileResponse(
         path,
         media_type="application/octet-stream",
-        filename=f"{_export_basename(job_id)}xbass.gp",
+        filename=f"{_export_basename(job_id)}-xbass.gp",
     )
 
 
 @app.put("/api/projects/{job_id}/gp")
-async def put_gp(job_id: str, request: Request) -> dict[str, str]:
+async def put_gp(
+    job_id: str,
+    request: Request,
+    title: str | None = Query(None),
+    artist: str | None = Query(None),
+) -> dict[str, str]:
+    project = _proj(job_id)
     body = await request.body()
     if len(body) < 100:
         raise HTTPException(400, "empty gp payload")
-    p = _proj(job_id) / "bass.edited.gp"
+    if len(body) > 50 * 1024 * 1024:
+        raise HTTPException(413, "gp payload too large")
+    p = project / "bass.edited.gp"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(body)
+    if title is not None or artist is not None:
+        with LOCK:
+            data = JOBS.get(job_id) or _load_job_from_disk(job_id)
+            if data is not None:
+                changed = False
+                if title is not None:
+                    clean_title = title.strip()
+                    if clean_title and data.get("title") != clean_title:
+                        data["title"] = clean_title
+                        if isinstance(data.get("result"), dict):
+                            data["result"]["title"] = clean_title
+                        changed = True
+                if artist is not None:
+                    clean_artist = artist.strip() or None
+                    if data.get("artist") != clean_artist:
+                        data["artist"] = clean_artist
+                        if isinstance(data.get("result"), dict):
+                            data["result"]["artist"] = clean_artist
+                        changed = True
+                if changed:
+                    _persist(job_id)
     return {"saved": str(p)}
 
 
@@ -2401,14 +2793,26 @@ def get_midi(job_id: str) -> FileResponse:
     return FileResponse(_project_file(job_id, "bass.mid"), media_type="audio/midi")
 
 
+def _stems_available(data: dict[str, Any]) -> bool:
+    status = data.get("status")
+    # Only completed jobs expose stems; partial files from an interrupted
+    # separation/transcription must never be served as finished audio.
+    return not status or status == "done"
+
+
 @app.get("/api/projects/{job_id}/stems")
 def get_stems(job_id: str) -> dict[str, Any]:
     """Available preview tracks for a project (empty for jobs without separation)."""
+    project = _proj(job_id)
     with LOCK:
         data = JOBS.get(job_id) or _load_job_from_disk(job_id) or {}
-    stems_dir = _proj(job_id) / "stems"
+    stems_dir = project / "stems"
     return {
-        "stems": _stems_list(stems_dir) if stems_dir.is_dir() else [],
+        "stems": (
+            _stems_list(stems_dir)
+            if stems_dir.is_dir() and _stems_available(data)
+            else []
+        ),
         "failed": data.get("separationFailed"),
         "model": data.get("separateModel"),
         "separation": data.get("separation"),
@@ -2418,6 +2822,10 @@ def get_stems(job_id: str) -> dict[str, Any]:
 @app.get("/api/projects/{job_id}/stems/{name}")
 def get_stem(job_id: str, name: str) -> FileResponse:
     """Serve one stem with Range support, so the browser can seek."""
+    with LOCK:
+        data = JOBS.get(job_id) or _load_job_from_disk(job_id) or {}
+    if not _stems_available(data):
+        raise HTTPException(404, "stem not found")
     stems_dir = _proj(job_id) / "stems"
     path = _stem_path(stems_dir, name)
     if path is None:
@@ -2531,8 +2939,7 @@ def delete_project(job_id: str) -> dict[str, str]:
 
     with LOCK:
         JOBS.pop(job_id, None)
-    if d.is_dir():
-        shutil.rmtree(d, ignore_errors=True)
+    _remove_project_dir(d)
     logger.info("job=%s deleted", job_id)
     return {"deleted": job_id}
 

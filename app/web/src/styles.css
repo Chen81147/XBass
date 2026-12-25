@@ -58,7 +58,7 @@ body,
 
 body {
   margin: 0;
-  min-width: 960px;
+  min-width: 0;
   background:
     radial-gradient(900px 480px at 50% -18%, rgba(255, 255, 255, 0.045), transparent 70%),
     var(--bg);
@@ -1109,9 +1109,9 @@ button.primary:hover:not(:disabled) {
 
 .badge.running,
 .badge.queued {
-  color: var(--blue-text);
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--blue) 28%, transparent);
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+  border-color: color-mix(in srgb, var(--amber) 30%, transparent);
 }
 
 .badge.done {
@@ -1140,7 +1140,8 @@ button.primary:hover:not(:disabled) {
   height: 5px;
   border-radius: 50%;
   background: currentColor;
-  animation: dot-pulse 1.5s ease-in-out infinite;
+  transform-origin: center;
+  animation: status-dot-breathe 1.6s ease-in-out infinite;
 }
 
 .status-elapsed {
@@ -1251,6 +1252,18 @@ button.primary:hover:not(:disabled) {
   }
   50% {
     opacity: 1;
+  }
+}
+
+@keyframes status-dot-breathe {
+  0%,
+  100% {
+    opacity: 0.85;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.35);
   }
 }
 
@@ -1494,14 +1507,14 @@ button.danger:hover:not(:disabled) {
 
 .recent-item {
   display: grid;
-  grid-template-columns: 8px minmax(0, 1fr) auto;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
   min-width: 0;
   padding: 9px;
-  border: 1px solid transparent;
+  border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: transparent;
+  background: var(--surface-inset);
   text-align: left;
   font-size: 12px;
   cursor: pointer;
@@ -1512,7 +1525,7 @@ button.danger:hover:not(:disabled) {
 }
 
 .recent-item:hover {
-  border-color: var(--line);
+  border-color: var(--line-strong);
   background: var(--control-bg-hover);
 }
 
@@ -1521,39 +1534,47 @@ button.danger:hover:not(:disabled) {
   border-style: dashed;
 }
 
+.recent-item.running,
+.recent-item.queued {
+  border-color: color-mix(in srgb, #ff9f0a 28%, transparent);
+  background: color-mix(in srgb, #ff9f0a 10%, transparent);
+}
+
+.recent-item.done {
+  border-color: var(--line);
+}
+
+.recent-item.error,
+.recent-item.interrupted,
+.recent-item.cancelled {
+  border-color: color-mix(in srgb, var(--red) 28%, var(--line));
+}
+
+.recent-item.selected {
+  border-color: color-mix(in srgb, var(--blue) 62%, var(--line));
+  background: color-mix(in srgb, var(--blue) 12%, var(--surface-inset));
+}
+
 .recent-item:focus-visible {
   outline: none;
   border-color: var(--blue);
   box-shadow: 0 0 0 3px var(--blue-ring);
 }
 
-.recent-item.running,
-.recent-item.queued {
-  border-color: color-mix(in srgb, var(--blue) 30%, transparent);
-  background: var(--accent-soft);
-}
-
-.recent-item.done {
-  border-color: transparent;
-}
-
-.recent-item.error,
-.recent-item.interrupted,
-.recent-item.cancelled {
-  border-color: color-mix(in srgb, var(--red) 24%, transparent);
-}
-
 .status-dot {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--muted-2);
+  justify-self: center;
 }
 
 .status-dot.running,
 .status-dot.queued {
-  background: var(--blue);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  background: var(--amber);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--amber) 18%, transparent);
+  transform-origin: center;
+  animation: status-dot-breathe 1.6s ease-in-out infinite;
 }
 
 .status-dot.done {
@@ -1648,9 +1669,9 @@ button.danger:hover:not(:disabled) {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-top: 10px;
-  padding: 11px 12px;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 9px 11px;
   border: 1px dashed var(--line);
   border-radius: var(--radius-sm);
   background: transparent;
@@ -1676,8 +1697,8 @@ button.danger:hover:not(:disabled) {
 
 .trash-bin svg {
   flex: 0 0 auto;
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.6;
@@ -1975,6 +1996,10 @@ button.danger:hover:not(:disabled) {
   gap: 0;
   padding: 0;
   overflow: hidden;
+}
+
+.flow-card.is-idle {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .flow-body {
@@ -2739,6 +2764,10 @@ button.danger:hover:not(:disabled) {
 
 .prefs-stem-hint {
   margin-top: 8px;
+}
+
+.prefs-settings {
+  padding-bottom: 140px;
 }
 
 :root[data-theme="light"] .prefs-stem-popover {
@@ -4029,10 +4058,11 @@ body.is-loop-dragging {
   line-height: 1.55;
 }
 
-.hero-hint {
-  margin: 16px 0 0;
-  color: var(--muted-2);
-  font-size: 10px;
+.hero-detail {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .hero-button {
@@ -4049,6 +4079,20 @@ body.is-loop-dragging {
 @media (max-width: 1240px) {
   .overview-grid {
     grid-template-columns: minmax(0, 1fr) 260px;
+  }
+
+  .score-line {
+    gap: 5px;
+    grid-template-columns:
+      minmax(0, 0.45fr) minmax(0, 0.45fr) minmax(0, 1.5fr)
+      minmax(0, 1.1fr);
+  }
+
+  .score-line select {
+    padding: 5px 20px 5px 6px;
+    background-position:
+      calc(100% - 12px) 50%,
+      calc(100% - 7px) 50%;
   }
 }
 
@@ -4359,17 +4403,6 @@ body.is-loop-dragging {
   border-color: rgba(0, 122, 255, 0.18);
 }
 
-:root[data-theme="light"] .recent-item:hover {
-  border-color: transparent;
-  background: #f2f2f7;
-}
-
-:root[data-theme="light"] .recent-item.running,
-:root[data-theme="light"] .recent-item.queued {
-  border-color: rgba(0, 122, 255, 0.2);
-  background: rgba(0, 122, 255, 0.07);
-}
-
 :root[data-theme="light"] .stem-player {
   box-shadow:
     inset 0 1px 0 #ffffff,
@@ -4514,6 +4547,14 @@ body.is-loop-dragging {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  /* Keep indeterminate progress spinners visibly moving as a static-state cue. */
+  .setup-spinner,
+  .pipe-spinner,
+  .prefs-icon-refresh.is-busy svg {
+    animation-duration: 1.2s !important;
+    animation-iteration-count: infinite !important;
   }
 }
 
@@ -4754,8 +4795,13 @@ body.is-loop-dragging {
   color: var(--green);
 }
 
+.setup-steps li.failed {
+  color: var(--red-text);
+}
+
 .setup-steps li.failed .setup-step-dot {
   border-color: var(--red);
+  background: color-mix(in srgb, var(--red) 14%, transparent);
   color: var(--red-text);
 }
 
@@ -5029,6 +5075,63 @@ body.is-loop-dragging {
   margin: 0;
   color: var(--prefs-secondary);
   font-size: 12px;
+}
+
+.prefs-hero-version-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.prefs-hero-version-row .prefs-hero-version {
+  margin-top: 0;
+}
+
+.prefs-icon-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--prefs-line);
+  border-radius: 999px;
+  background: var(--prefs-fill);
+  color: var(--prefs-secondary);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    color 0.15s ease,
+    background 0.15s ease;
+}
+
+:root .prefs-card .prefs-icon-refresh:hover:not(:disabled) {
+  border-color: var(--prefs-line);
+  background: var(--prefs-fill-hover);
+  color: var(--prefs-accent);
+}
+
+.prefs-icon-refresh svg {
+  flex: 0 0 auto;
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.prefs-icon-refresh.is-busy svg {
+  animation: spin 0.9s linear infinite;
+}
+
+.prefs-icon-refresh.is-done {
+  color: var(--prefs-accent);
 }
 
 .prefs-hero-version {

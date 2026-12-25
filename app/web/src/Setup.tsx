@@ -102,12 +102,17 @@ export default function SetupGate() {
   const [log, setLog] = useState<string | null>(null);
   const pollRef = useRef<number | null>(null);
   const [tick, setTick] = useState(() => Date.now());
+  const lastPhaseRef = useRef("check");
 
   const load = useCallback(async () => {
     try {
       const res = await fetch("/api/setup/status", { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as SetupStatus;
+      const nextPhase = data.install?.phase || data.phase;
+      if (nextPhase && nextPhase !== "error" && nextPhase !== "ready") {
+        lastPhaseRef.current = nextPhase;
+      }
       setStatus(data);
       setError(null);
       setProfile((prev) => {
@@ -152,6 +157,7 @@ export default function SetupGate() {
   const start = async () => {
     setStarting(true);
     setLog(null);
+    setError(null);
     try {
       const chosen = profile || status?.profile || "";
       const info = status?.profiles.find((item) => item.id === chosen);
@@ -216,8 +222,9 @@ export default function SetupGate() {
     ) ||
     status.profiles.find((item) => item.available !== false) ||
     status.profiles[0];
-  const phase = install?.phase || status.phase;
-  const current = stepIndex(phase);
+  const rawPhase = install?.phase || status.phase;
+  const phase = rawPhase === "error" ? lastPhaseRef.current : rawPhase;
+  const current = rawPhase === "error" ? stepIndex(phase) : stepIndex(rawPhase);
   const progress = install?.running ? install.progress : status.progress;
   const detail = install?.detail || status.detail;
   const failure = install?.error;
@@ -344,7 +351,14 @@ export default function SetupGate() {
               })}
             </ol>
 
-            <div className="setup-progress" role="progressbar" aria-valuenow={progress}>
+            <div
+              className="setup-progress"
+              role="progressbar"
+              aria-label="组件安装进度"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progress}
+            >
               <i style={{ width: `${Math.max(0, Math.min(100, progress))}%` }} />
             </div>
             <div className="setup-progress-meta">
@@ -360,11 +374,11 @@ export default function SetupGate() {
                 {elapsed > 0 ? ` · 已用 ${clock(elapsed)}` : ""}
               </span>
             </div>
-            <p className="setup-detail">{detail}</p>
+            {!failure && <p className="setup-detail">{detail}</p>}
 
             {failure ? (
               <div className="setup-failure">
-                <p className="setup-error">{failure}</p>
+                <p className="setup-error">{error || failure}</p>
                 <div className="setup-actions">
                   <button className="primary" onClick={() => void start()}>
                     重试

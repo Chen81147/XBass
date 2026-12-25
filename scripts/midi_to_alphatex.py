@@ -131,6 +131,13 @@ def detect_key(notes: list[Note]) -> tuple[str, int, str, str]:
     too well). Blend it with scale fit and tonic/dominant triad evidence so a
     major key with a strong V chord (e.g. Eb major with Bb in the bass) is not
     misread as its relative minor.
+
+    Bass lines also lean heavily on the tonic, which the triad terms alone can
+    mistake for the fifth of the key a fourth above (e.g. a song in E major with
+    mostly E/A/B/C# roots can score higher as A major because E appears in both
+    A's tonic and dominant triads). Add the tonic duration share and a cadence
+    bonus for a sustained final tonic note to break that tie toward the real
+    tonic without losing the strong-V protection above.
     """
     if not notes:
         return MAJOR_KEYS[0]
@@ -143,6 +150,9 @@ def detect_key(notes: list[Note]) -> tuple[str, int, str, str]:
     if total <= 0:
         return MAJOR_KEYS[0]
     proportions = [weight / total for weight in histogram]
+    last_note = notes[-1]
+    last_pc = last_note.pitch % 12
+    last_is_long = (last_note.end - last_note.start) >= 1.5
 
     best_key = MAJOR_KEYS[0]
     best_score = float("-inf")
@@ -162,11 +172,14 @@ def detect_key(notes: list[Note]) -> tuple[str, int, str, str]:
         )
         source = _MINOR_PROFILE if minor else _MAJOR_PROFILE
         profile = [source[(pc - tonic) % 12] for pc in range(12)]
+        cadence_bonus = 0.4 if (last_pc == tonic and last_is_long) else 0.0
         score = (
             _correlation(proportions, profile)
             + scale_fit
             + tonic_fit
             + dominant_fit
+            + 1.2 * proportions[tonic]
+            + cadence_bonus
         )
         if score > best_score:
             best_score = score
@@ -624,15 +637,19 @@ def drop_micro_notes(notes: list[Note], min_seconds: float = 0.015) -> tuple[lis
     """
     if not notes:
         return notes, 0
-    kept = [
-        note for note in notes
-        if max(note.end, note.raw_end) - note.start >= min_seconds
-    ]
-    dropped = len(notes) - len(kept)
+    kept: list[Note] = []
+    dropped_notes: list[Note] = []
+    for note in notes:
+        duration = max(note.end, note.raw_end) - note.start
+        if duration >= min_seconds:
+            kept.append(note)
+        else:
+            dropped_notes.append(note)
+    dropped = len(dropped_notes)
     if dropped:
         sample = ", ".join(
             f"{midi_name(n.pitch)}@{n.start:.2f}s({max(n.end, n.raw_end)-n.start:.3f}s)"
-            for n in notes if n not in kept
+            for n in dropped_notes[:8]
         )
         print(
             f"dropped {dropped} micro-duration note(s): {sample[:160]}",
@@ -714,7 +731,8 @@ def _cleanup_pitch_bounds(
         # Keep four-string output byte-for-byte identical to earlier releases.
         return 24, 60
     low = min(24, tuning[0] - score_transpose)
-    return low, 60
+    high = max(60, tuning[-1] + 24)
+    return low, high
 
 
 def _fundamental_min_freq(tuning: list[int] | None, score_transpose: int) -> float:
@@ -2299,8 +2317,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("midi", type=Path)
     ap.add_argument("-o", "--output", type=Path, default=None)
-    ap.add_argument("--title", default="Untitled")
-    ap.add_argument("--artist", default="Unknown")
+    ap.add_argument("--title", default="")
+    ap.add_argument("--artist", default="")
     ap.add_argument("--tuning", default="4", choices=sorted(TUNINGS))
     ap.add_argument(
         "--max-fret",
@@ -2344,6 +2362,7 @@ def main() -> None:
     args = ap.parse_args()
 
     notes, midi_bpm = parse_notes(args.midi, args.track or None)
+    source_notes = len(notes)
     tempo: dict | None = None
     if args.tempo_json:
         try:
@@ -2377,6 +2396,9 @@ def main() -> None:
     # so a wrong octave never turns into a fake 24th-fret note.
     notes, dropped_notes = drop_out_of_range(notes, tuning, args.max_fret)
     notes, filtered_micro_notes = drop_micro_notes(notes)
+    # Recompute gaps before gap-based filters: dropping a note above must not
+    # leave the next note judged against a vanished predecessor.
+    reflow_notes(notes)
     notes, filtered_high_notes = drop_suspicious_high_notes(notes, tuning)
     reflow_notes(notes)
     notes, filtered_bleed_notes = drop_bleed_notes(notes)
@@ -2459,11 +2481,8 @@ def main() -> None:
             "filteredSilentNotes": filtered_silent_notes,
             "filteredHighNotes": filtered_high_notes,
             "filteredBleedNotes": filtered_bleed_notes,
-            "sourceNotes": (
-                len(notes) + dropped_notes + filtered_micro_notes
-                + filtered_silent_notes + filtered_high_notes
-                + filtered_bleed_notes
-            ),
+            "sourceNotes": source_notes,
+            "recoveredNotes": audio_counts["recovered"],
             "pitchLow": min((n.pitch for n in kept), default=None),
             "pitchHigh": max((n.pitch for n in kept), default=None),
             "pitchLowName": midi_name(min((n.pitch for n in kept))) if kept else None,

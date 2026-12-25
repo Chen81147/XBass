@@ -53,9 +53,18 @@ function apiIdentityPlugin(target: string) {
   };
 }
 
+const PACKAGE_VERSION = String(
+  JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version ||
+    "0.0.0",
+);
+const BUILD_VERSION = process.env.XBASS_BUILD_VERSION?.trim() || PACKAGE_VERSION;
+
 export default defineConfig(() => {
   const target = apiTarget();
   return {
+    define: {
+      __XBASS_BUILD_VERSION__: JSON.stringify(BUILD_VERSION),
+    },
     plugins: [react(), alphaTab(), apiIdentityPlugin(target)],
     server: {
       port: 5173,

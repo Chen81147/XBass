@@ -38,7 +38,8 @@ curl http://127.0.0.1:8000/api/jobs/your-song.wav
 | `GET` | `/api/setup/status` | 首次启动组件状态 / 可选 profile |
 | `POST` | `/api/setup/start` | 开始下载并安装组件（`?profile=cpu\|cuda\|mps`） |
 | `POST` | `/api/setup/cancel` | 取消当前安装 |
-| `GET` | `/api/setup/log` | 组件安装日志 |
+| `GET` | `/api/setup/log` | 组件安装日志（内存中最近 400 行） |
+| `POST` | `/api/client-log` | 前端上报错误，写入 `logs/xbass.err.log` |
 | `GET` | `/api/health`（`/health` 同义） | 健康检查：版本、`apiVersion`、`root`、`home`、设备、`setupReady`、上传上限等 |
 
 任务状态机最终态：`done` / `error` / `interrupted` / `cancelled`。`job.result` 包含质量字段（`notes`、`bars`、`droppedNotes`、音域、移调、原调等），供 MCP 等外部客户端判断空谱 / 半首谱。

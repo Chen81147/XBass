@@ -51,6 +51,20 @@ const WAVE_IDLE = "rgba(148, 163, 184, 0.34)";
 // on the output path at -80 dB avoids that without making them audible.
 const MUTE_VOLUME = 0.0001;
 
+// Release an <audio> element and abort any in-flight media request. Removing
+// it from the DOM (or only pausing it) can leave Chrome holding HTTP/1.1
+// connections to the dev/API origin; with several large stems that starves
+// normal fetches such as /gp and /stems.
+function releaseAudioElement(element: HTMLAudioElement) {
+  try {
+    element.pause();
+    element.removeAttribute("src");
+    element.load();
+  } catch {
+    // The element may already be torn down.
+  }
+}
+
 function mixKey(jobId: string): string {
   return `${MIX_KEY_PREFIX}${jobId}`;
 }
@@ -314,6 +328,12 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
   );
 
   const audioRefs = useRef(new Map<string, HTMLAudioElement>());
+  const releaseTimerRef = useRef<number | null>(null);
+  const attachAudio = useCallback((element: HTMLAudioElement | null) => {
+    if (!element) return;
+    const name = element.dataset.stem;
+    if (name) audioRefs.current.set(name, element);
+  }, []);
   const peaksCache = useRef(new Map<string, Float32Array>());
   const peaksRef = useRef<Float32Array | null>(null);
   const waveRef = useRef<HTMLDivElement>(null);
@@ -671,8 +691,22 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
   }, [drawWave]);
 
   useEffect(() => {
+    // Defer the actual media release to the next task. React.StrictMode runs
+    // effect cleanup + setup once right after mount; releasing synchronously
+    // there would strip src from the still-mounted <audio> elements. A real
+    // unmount never runs setup again, so the timer stays pending and aborts
+    // every media request (freeing the browser's HTTP/1.1 connections).
+    if (releaseTimerRef.current != null) {
+      window.clearTimeout(releaseTimerRef.current);
+      releaseTimerRef.current = null;
+    }
     return () => {
-      audioRefs.current.forEach((element) => element.pause());
+      const elements = Array.from(audioRefs.current.values());
+      releaseTimerRef.current = window.setTimeout(() => {
+        releaseTimerRef.current = null;
+        elements.forEach(releaseAudioElement);
+        audioRefs.current.clear();
+      }, 0);
       if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
     };
   }, []);
@@ -712,7 +746,7 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
   };
 
   const onWavePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (durationRef.current <= 0) return;
+    if (durationRef.current <= 0 || event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -748,6 +782,18 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
     updateHover(event.clientX);
     if (wasPlayingRef.current) void startPlayback();
     wasPlayingRef.current = false;
+  };
+
+  const onWavePointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    // A cancelled gesture (OS interruption / lost capture) aborts the scrub:
+    // do not commit a seek or resume playback from an arbitrary position.
+    event.currentTarget.releasePointerCapture(event.pointerId);
+    setScrub(null);
+    scrubRef.current = null;
+    wasPlayingRef.current = false;
+    clearHover();
+    drawWave();
   };
 
   const onWavePointerLeave = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -875,7 +921,7 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
           onPointerDown={onWavePointerDown}
           onPointerMove={onWavePointerMove}
           onPointerUp={onWavePointerUp}
-          onPointerCancel={onWavePointerUp}
+          onPointerCancel={onWavePointerCancel}
           onPointerLeave={onWavePointerLeave}
           onKeyDown={onWaveKeyDown}
         >
@@ -947,12 +993,13 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
         {stems.map((stem) => (
           <audio
             key={stem.name}
-            ref={(element) => {
-              if (element) audioRefs.current.set(stem.name, element);
-              else audioRefs.current.delete(stem.name);
-            }}
+            data-stem={stem.name}
+            ref={attachAudio}
             src={`/api/projects/${jobId}/stems/${stem.name}`}
-            preload="auto"
+            // Only fetch metadata up front. preload="auto" downloads all four
+            // stems at once (tens of MB) and can saturate Chrome's per-host
+            // connection pool, blocking /gp and /stems when switching projects.
+            preload="metadata"
             onLoadedMetadata={() => {
               const element = audioRefs.current.get(stem.name);
               if (

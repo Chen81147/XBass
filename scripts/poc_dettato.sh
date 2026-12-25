@@ -25,6 +25,7 @@ mkdir -p "$OUT_DIR" data/output
 
 BASS_INPUT="$INPUT"
 DETTATO_MODE="auto"
+AUDIO_ARG=()
 if [ "${XBASS_SEPARATE:-1}" != "0" ]; then
   STEM_DIR="data/output/stems/$STEM"
   echo "==> demucs separation: $INPUT"
@@ -34,6 +35,7 @@ if [ "${XBASS_SEPARATE:-1}" != "0" ]; then
     --max-rss-mb "${XBASS_MAX_WORKER_MB:-8192}"
   BASS_INPUT="$STEM_DIR/bass.wav"
   DETTATO_MODE="bass"
+  AUDIO_ARG=(--audio "$BASS_INPUT")
 fi
 
 echo "==> dettato worker: $BASS_INPUT ($DETTATO_MODE)"
@@ -51,7 +53,7 @@ fi
 
 echo "==> midi -> alphaTex"
 .venv/bin/python scripts/midi_to_alphatex.py "$OUT_MID" \
-  -o "$OUT_TEX" --track "electric bass" --title "$STEM" "${TEMPO_ARG[@]}"
+  -o "$OUT_TEX" --track "electric bass" --title "$STEM" "${AUDIO_ARG[@]}" "${TEMPO_ARG[@]}"
 
 echo "==> alphaTex -> GP7"
 (cd app/web && node scripts/alphatex-to-gp7.mjs "../../$OUT_TEX" "../../$OUT_GP")

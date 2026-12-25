@@ -298,17 +298,21 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
   重新解析成索引里的 CPU wheel（2GB 白下、CUDA 静默失效）。
 - Windows 包只在 macOS 上交叉构建、做过结构检查，**没有真机运行验证**；
   发布前必须在干净 Windows 10/11 x64 上跑完整流程。
-- m4a/aac 等格式 libsndfile 读不了：后端会先用 ffmpeg 转 `analysis.wav` 再分轨/测速，
-  任务结束会删掉临时 `analysis.wav`；mp3/webm 等可直接解码的格式不再复制。ffmpeg 优先用
-  `XBASS_FFMPEG` / 组件目录里的二进制，只有都缺失时才查系统 PATH，所以打包版不依赖全局
-  ffmpeg；webm/opus（yt-dlp 默认）也走同一条转码路径。
+- m4a/aac/mp3 等格式 libsndfile 读不了或会失败：后端会先用 ffmpeg 转 `analysis.wav`
+  再分轨/测速/转谱，任务结束会删掉临时 `analysis.wav`。mp3 也走这条路径：损坏帧会让
+  libsndfile/mpg123 报 `Unspecified internal error`（`SFE_INTERNAL`），Demucs 无回退时会直接
+  分轨失败并回退整首混音。flac/wav/ogg 等可直接解码的格式不再复制。ffmpeg 优先用
+  `XBASS_FFMPEG` / 组件目录里的二进制，只有都缺失时才查系统 PATH，所以打包版不依赖
+  全局 ffmpeg；webm/opus（yt-dlp 默认）也走同一条转码路径。
 - 后端启动时如果 `app/web/dist/index.html` 存在，会在所有 API 路由之后挂载 `/`
   托管静态文件，并对无扩展名路径回退 `index.html`（`_SPAStaticFiles`）；
   `/api/*` 和带扩展名的缺失文件仍返回 404。开发模式仍然用 Vite `:5173` + `/api` 代理，
   两者互不影响。`scripts/launch_app.py` 依赖这个 mount 打开 `--app` 独立窗口，
   状态写在 `.cache/xbass-app/server.json`，只停止自己启动的后端。
 - `/api/projects/{id}/gp` 优先返回 `bass.edited.gp`，其次才是 `bass.gp`。
-  浏览器里的改弦/改品、移调、歌曲名/作者修改都会回存到 `bass.edited.gp`。
+  移调、切换弦数、歌曲名/歌手修改和导出都会回存到 `bass.edited.gp`。
+  音符改弦/改品编辑器目前由 `NOTE_EDITOR_ENABLED = false` 隐藏（功能保留但暂未开放），
+  不要在没有完整验证前打开或把它写进用户可见功能列表。
 - 删除分两种：
   - `POST /api/projects/{id}/trash`：逻辑删除，写 `job.json` 的 `trashed` 标记，文件保留。
   - `DELETE /api/trash`：清空垃圾桶，物理删除所有逻辑删除任务。
@@ -381,12 +385,10 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
   首选项里不再提供图标外观配置。favicon 统一是 `public/favicon.svg`，不再维护黑白两套变体。
 - macOS 应用图标（`scripts/release.py` 的 `ICON_HTML` + `make_icns`）使用同一套图标，
   透明外圈 + 824/1024 安全边距，是静态 `.icns`。
-- 打包版 `launch_app.py` 在版本或 `XBass.icns` 指纹变化后的首次启动会刷新一次 macOS
-  图标缓存（touch `.app`、`lsregister -f`、`notifyutil -p
-  com.apple.iconservicesd.clearCache.immediately` 清系统级 IconServices store、清当前用户
-  图标缓存并重启 `iconservicesagent` / `Dock`，不碰 Finder），指纹存
-  `~/Library/Application Support/XBass/cache/xbass-app/icon-refresh.json`；`--dry-run`
-  和 `--stop` 不触发。手动兜底见 `docs/PACKAGING.md`。
+- **不要在启动时自动刷新 macOS 图标缓存**：`os.utime`/`touch` `.app` 会触发 macOS
+  App Management 保护弹窗（“已阻止 XBass 修改应用”）。图标刷新只由用户在
+  「首选项 → 关于」点击图标下方的刷新按钮触发（`POST /api/system/refresh-icon-cache`），
+  后端只清缓存并重启 `iconservicesagent` / `Dock`，绝不修改 `.app` 包。
 
 ## alphaTab 相关坑
 
@@ -428,7 +430,7 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
 
 ## 已知限制
 
-- 只处理 4/4、16 分网格；三连音/摇摆未处理。
+- 只处理 4/4；普通音符以 16 分为主，装饰音可保留 32 分，三连音/摇摆未处理。
 - 指法是 DP 近似，不是最优演奏指法；没有手位/跨度硬约束。
 - Dettato 输出 performance MIDI；`midi_to_alphatex.py` 会按 Beat This! 的拍点量化到
   16 分网格，并用 downbeat 对齐小节线，但不会做三连音或摇摆量化。
@@ -497,8 +499,8 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
   alphaTab 链接到同弦下一音，因此 origin 到 destination 之间不能隔着休止符、
   tie 延续或装饰音（emitter 有对应后处理；跨小节/非 2 的幂长度时标记会被丢弃，
   非幂长音的标记移到最后一个 tie 延续 token 上）。
-- 量化在 32 分网格上做（`TEX_DUR32`，内部单位 = 1/8 拍）：≥16 分的音吸附 16 分，
-  更短的保留 32 分，不再压扁成 16 分。同音相邻的音**不合并成 tie**——贝斯弦在两次
+- 量化内部按 32 分网格计算，但普通音符仍吸附到 16 分网格；只有装饰音（grace/hammer/slide）
+  在短于 16 分时保留 32 分分辨率。同音相邻的音**不合并成 tie**——贝斯弦在两次
   拨弦间持续振动，gap=0 的同音对是重复拨弦（第二 onset 落在网格点上），不是延音。
 - `--plain` 关闭全部技法检测（含 32 分之外的修饰），用于 A/B 对比；`bass.stats.json`
   新增 `articulations` 计数（grace/slide/hammer/ghost/dead/accent/absorbed）。

@@ -443,5 +443,15 @@ if __name__ == "__main__":
         raise
     except BaseException as exc:  # noqa: BLE001 - worker boundary
         traceback.print_exc()
-        emit("error", message=f"{type(exc).__name__}: {exc}")
+        message = f"{type(exc).__name__}: {exc}"
+        if (
+            type(exc).__name__ == "LibsndfileError"
+            or "Unspecified internal error" in str(exc)
+            or "cannot read this file" in str(exc)
+        ):
+            message = (
+                "无法读取音频文件：文件可能已损坏或不完整，"
+                f"请用 ffmpeg 重新转码后再上传（{message}）"
+            )
+        emit("error", message=message)
         raise SystemExit(1)

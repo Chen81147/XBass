@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import platform
 import shlex
@@ -37,6 +38,16 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = ROOT / "app" / "backend"
 WEB_DIST = ROOT / "app" / "web" / "dist"
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+import xbass_logging  # noqa: E402
+
+
+def _no_window() -> dict[str, Any]:
+    """Keep console children invisible when running under pythonw.exe."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
 
 
 def _default_home() -> Path | None:
@@ -84,14 +95,8 @@ if not _HOME:
 HOME_DIR = Path(_HOME).expanduser() if _HOME else ROOT
 CACHE_DIR = HOME_DIR / "cache" / "xbass-app" if _HOME else ROOT / ".cache" / "xbass-app"
 STATE_FILE = CACHE_DIR / "server.json"
-ICON_REFRESH_FILE = CACHE_DIR / "icon-refresh.json"
-LSREGISTER = (
-    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
-    "LaunchServices.framework/Support/lsregister"
-)
-LOG_FILE = (
-    (HOME_DIR / "logs" if _HOME else ROOT / "scripts" / "logs") / "app.log"
-)
+LOGS_DIR = (HOME_DIR / "logs") if _HOME else (ROOT / "scripts" / "logs")
+APP_LOG, ERR_LOG = xbass_logging.log_paths(LOGS_DIR)
 VERSION = _app_version()
 PACKAGED = (ROOT / "runtime").is_dir()
 VITE_URL = "http://127.0.0.1:5173"
@@ -111,7 +116,7 @@ def _ensure_streams() -> None:
     Every bare ``print()`` then raises ``AttributeError`` and kills the launcher
     after the browser already opened (or, worse, before the backend starts).
     Point them at ``os.devnull``; user-facing diagnostics go through ``_say``,
-    which mirrors into ``logs/app.log``.
+    which writes into ``logs/xbass.log``.
     """
     for name in ("stdout", "stderr"):
         if getattr(sys, name, None) is None:
@@ -122,6 +127,7 @@ def _ensure_streams() -> None:
 
 
 _ensure_streams()
+xbass_logging.setup_logging(LOGS_DIR)
 
 
 def _base(port: int) -> str:
@@ -194,141 +200,6 @@ def _save_state(data: dict[str, Any]) -> None:
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(STATE_FILE)
-
-
-# --------------------------------------------------------------------------- mac icon cache
-
-
-def _mac_app_bundle() -> Path | None:
-    """Return the enclosing .app bundle for a packaged macOS launch."""
-    if platform.system() != "Darwin" or not PACKAGED:
-        return None
-    if ROOT.name != "Resources" or ROOT.parent.name != "Contents":
-        return None
-    bundle = ROOT.parent.parent
-    return bundle if bundle.suffix == ".app" else None
-
-
-def _icon_fingerprint(bundle: Path) -> str:
-    icon = bundle / "Contents" / "Resources" / "XBass.icns"
-    try:
-        stat = icon.stat()
-        return f"{VERSION}:{stat.st_size}:{stat.st_mtime_ns}"
-    except OSError:
-        return VERSION
-
-
-def _read_icon_refresh_fingerprint() -> str:
-    try:
-        data = json.loads(ICON_REFRESH_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return str(data.get("fingerprint") or "")
-    except Exception:  # noqa: BLE001
-        pass
-    return ""
-
-
-def _remove_cache_path(path: Path) -> None:
-    try:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            path.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def _run_quiet(cmd: list[str], timeout: float = 15.0) -> None:
-    try:
-        subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-        )
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _darwin_user_cache_dir() -> Path | None:
-    try:
-        out = subprocess.run(
-            ["/usr/bin/getconf", "DARWIN_USER_CACHE_DIR"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if out.returncode == 0 and out.stdout.strip():
-            path = Path(out.stdout.strip())
-            if path.is_dir():
-                return path
-    except Exception:  # noqa: BLE001
-        pass
-    return None
-
-
-def _refresh_mac_icon_cache() -> None:
-    """Refresh LaunchServices/icon caches once after an app/icon update.
-
-    The macOS app is installed by dragging the .app out of a DMG, so there is
-    no installer script to invalidate the old icon. Finder/Launchpad/Dock can
-    keep showing the previous icon for the same bundle id even after
-    XBass.icns changed. Re-register this bundle and clear the per-user icon
-    cache once per icon fingerprint (version + size + mtime), never on every
-    launch. All failures are ignored so startup is never blocked.
-    """
-    bundle = _mac_app_bundle()
-    if bundle is None:
-        return
-    fingerprint = _icon_fingerprint(bundle)
-    if _read_icon_refresh_fingerprint() == fingerprint:
-        return
-    _say("检测到版本或图标变化，正在刷新 macOS 图标缓存…")
-    try:
-        os.utime(bundle, None)
-    except OSError:
-        pass
-    _run_quiet([LSREGISTER, "-f", str(bundle)])
-    # Launchpad/Apps reads the system-wide IconServices store in
-    # /Library/Caches/com.apple.iconservices.store (owned by _iconservices, so
-    # a normal user cannot delete it). Posting this launchd notification makes
-    # iconservicesd clear it without sudo.
-    _run_quiet(
-        ["/usr/bin/notifyutil", "-p", "com.apple.iconservicesd.clearCache.immediately"],
-        timeout=5.0,
-    )
-    time.sleep(0.4)
-    # Stop the cache agent before deleting its store, otherwise it can write
-    # stale entries back. Dock rebuilds its icon cache when it relaunches.
-    _run_quiet(["/usr/bin/killall", "iconservicesagent"])
-    _remove_cache_path(Path.home() / "Library" / "Caches" / "com.apple.iconservices.store")
-    cache_dir = _darwin_user_cache_dir()
-    if cache_dir is not None:
-        for name in (
-            "com.apple.dock.iconcache",
-            "com.apple.iconservices",
-            "com.apple.iconservicesagent",
-        ):
-            _remove_cache_path(cache_dir / name)
-    _run_quiet(["/usr/bin/killall", "iconservicesagent"])
-    _run_quiet(["/usr/bin/killall", "Dock"])
-    try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = ICON_REFRESH_FILE.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(
-                {"fingerprint": fingerprint, "refreshedAt": int(time.time())},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        tmp.replace(ICON_REFRESH_FILE)
-    except OSError:
-        pass
 
 
 def _norm(value: Any) -> str:
@@ -472,6 +343,7 @@ def _alert(message: str) -> None:
                 ],
                 capture_output=True,
                 timeout=30,
+                **_no_window(),
             )
         elif os.name == "nt":
             import ctypes
@@ -493,15 +365,15 @@ def _start_backend(port: int) -> subprocess.Popen:
         "--port",
         str(port),
     ]
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with LOG_FILE.open("ab") as log:
-        log.write(
-            f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} "
-            f"starting {_base(port)} =====\n".encode("utf-8")
-        )
-        log.flush()
+    ERR_LOG.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    # The backend configures its own file + console handlers; keep its stderr
+    # pointed at xbass.err.log only so import/startup crashes are never lost.
+    env["XBASS_LOG_CONSOLE"] = "0"
+    with ERR_LOG.open("ab") as log:
         kwargs: dict[str, Any] = {
             "cwd": str(BACKEND_DIR),
+            "env": env,
             "stdin": subprocess.DEVNULL,
             "stdout": log,
             "stderr": subprocess.STDOUT,
@@ -515,6 +387,15 @@ def _start_backend(port: int) -> subprocess.Popen:
         return subprocess.Popen(cmd, **kwargs)
 
 
+def _is_own_health(info: dict[str, Any] | None) -> bool:
+    if not info:
+        return False
+    same_root = bool(info.get("root")) and _norm(info["root"]) == _norm(ROOT)
+    same_home = bool(info.get("home")) and _norm(info["home"]) == _norm(HOME_DIR)
+    same_version = bool(VERSION) and (info.get("version") or "") == VERSION
+    return same_root and same_home and same_version
+
+
 def _wait_for_health(port: int, proc: subprocess.Popen) -> bool:
     deadline = time.time() + START_TIMEOUT
     started = time.time()
@@ -524,7 +405,7 @@ def _wait_for_health(port: int, proc: subprocess.Popen) -> bool:
     while time.time() < deadline:
         if proc.poll() is not None:
             return False
-        if _health(port):
+        if _is_own_health(_health(port)):
             return True
         if stream is not None and stream.isatty() and time.time() >= next_report:
             print(f"等待后端就绪，已用 {int(time.time() - started)}s…", flush=True)
@@ -534,31 +415,25 @@ def _wait_for_health(port: int, proc: subprocess.Popen) -> bool:
 
 
 def _say(message: str) -> None:
-    """Report to the terminal *and* to app.log.
+    """Report to the console and to the shared application log.
 
-    ``XBass.cmd`` starts us with pythonw.exe, where ``sys.stdout`` is ``None`` and
-    every ``print`` disappears: a user double-clicking the launcher saw "nothing
-    happens" with an empty log.  Mirroring to the log makes such failures
-    debuggable after the fact.
+    ``XBass.cmd`` starts us with pythonw.exe, where ``sys.stdout`` is ``None``
+    and every ``print`` disappears: a user double-clicking the launcher saw
+    "nothing happens" with an empty log. Logging through the shared setup
+    keeps startup diagnostics in ``logs/xbass.log``.
     """
-    try:
-        print(message, flush=True)
-    except (AttributeError, ValueError, OSError):
-        pass
-    try:
-        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with LOG_FILE.open("a", encoding="utf-8") as fh:
-            fh.write(f"[launcher] {message}\n")
-    except OSError:
-        pass
+    logging.getLogger("xbass.launcher").info("[launcher] %s", message)
 
 
 def _log_tail(lines: int = 40) -> str:
-    try:
-        content = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:  # noqa: BLE001
-        return ""
-    return "\n".join(content[-lines:])
+    parts: list[str] = []
+    err = xbass_logging.read_tail(ERR_LOG, max(8, lines // 2))
+    app = xbass_logging.read_tail(APP_LOG, lines)
+    if err.strip():
+        parts.append("[xbass.err.log]\n" + err)
+    if app.strip():
+        parts.append("[xbass.log]\n" + app)
+    return "\n".join(parts)
 
 
 def _browser_candidates() -> list[tuple[str, Path]]:
@@ -727,6 +602,7 @@ def _terminate_pid(pid: int, port: int) -> None:
             capture_output=True,
             text=True,
             errors="replace",
+            **_no_window(),
         )
         deadline = time.time() + 8.0
         while time.time() < deadline:
@@ -807,6 +683,7 @@ def _listener_pid(port: int) -> int | None:
                 text=True,
                 errors="replace",
                 timeout=10,
+                **_no_window(),
             ).stdout
         except Exception:  # noqa: BLE001
             return None
@@ -1057,8 +934,6 @@ def main() -> int:
     args = _parse_args()
     if args.stop:
         return _stop(args)
-    if not args.dry_run:
-        _refresh_mac_icon_cache()
 
     if args.url:
         return _open_app(args.url, args)
@@ -1110,7 +985,12 @@ def main() -> int:
             port = restart
 
     _say(f"启动 XBass 后端：{_base(port)}")
-    models = _ensure_models()
+    try:
+        models = _ensure_models()
+    except Exception as exc:  # noqa: BLE001 - surface copy errors under pythonw
+        _say(f"准备内置模型失败：{exc}")
+        _alert(f"准备内置模型失败：{exc}")
+        return 1
     if models is not None:
         os.environ["HF_HOME"] = str(models)
     try:
@@ -1122,9 +1002,13 @@ def main() -> int:
     if not _wait_for_health(port, proc):
         # Another process may have grabbed the port while we were booting.
         raced = _health(port)
-        if raced is not None:
-            _say(f"端口 {port} 已被另一个 XBass 实例接管，改为复用它。")
+        if _is_own_health(raced):
+            _say(f"端口 {port} 已被本安装的后台接管，改为复用它。")
             return _attach(port, args)
+        if raced is not None:
+            _say(f"端口 {port} 已被另一个 XBass 实例占用，无法启动本安装的后台。")
+            _alert("端口被另一个 XBass 实例占用，请先停止它再重试。")
+            return 1
         _say(
             f"后端启动失败：等待 {int(START_TIMEOUT)}s 仍未就绪"
             f"（pid={proc.pid}, rc={proc.poll()}）。日志末尾：\n" + _log_tail()

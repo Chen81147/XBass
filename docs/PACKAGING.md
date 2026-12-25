@@ -11,8 +11,10 @@
   （Apple Silicon），不支持 Intel 芯片 Mac；最低 macOS 14（torch 2.15 的 arm64 wheel 要求）
 - **Windows x64**：`.zip`（双击 `XBass.cmd` 启动；exe 安装包以后再补）
 
-不做代码签名/公证：macOS 首次需要右键 → 打开；Windows 会弹 SmartScreen，
-点“更多信息 → 仍要运行”。只支持 4/4、16 分网格，和开发版行为一致。
+不做代码签名/公证：macOS 首次打开需右键 XBass → 打开；macOS 15 及以上若没有
+“打开”选项，请前往 系统设置 → 隐私与安全性 → 安全性，点击“仍要打开”。
+Windows 会弹 SmartScreen，点“更多信息 → 仍要运行”。只处理 4/4；普通音符在
+16 分网格上量化，装饰音可保留 32 分网格，和开发版行为一致。
 
 ## 两种变体
 
@@ -25,10 +27,10 @@
 | 模型缓存 | 首次启动下载（约 278MB） | 内置（约 278MB） |
 | Node / ffmpeg | 首次启动下载 | 内置 |
 | 首次启动联网 | 必须 | 不需要 |
-| 典型产物 | mac zip 41MB / dmg 69MB / win zip 36MB | 数百 MB 到 2.4GB |
+| 典型产物 | mac zip 41MB / dmg 约 70MB / win zip 36MB | 数百 MB 到 2.4GB |
 
 Gitee 普通仓库限制单附件 100MB、总量 1GB，所以默认只发布 slim 的
-`mac-arm64.dmg` 或 `win-x64.zip`，单版本 36–69MB。完整离线包仍可用
+`mac-arm64.dmg` 或 `win-x64.zip`，单版本约 40–75MB。完整离线包仍可用
 `--variant offline` 构建，放到对象存储或内部测试环境，不占 Gitee 配额。
 
 `slim` 构建带产物大小门禁：任一产物超过 100MB 会直接失败，提示改用
@@ -63,7 +65,8 @@ XBASS_HOME/
   bin/                     node、ffmpeg
   models/huggingface/      模型缓存
   cache/downloads/         断点续传临时文件
-  logs/setup.log           首次安装日志
+  logs/xbass.log           应用运行日志（启动、组件安装、任务阶段）
+  logs/xbass.err.log       错误日志（含完整 traceback，反馈时只需发这个）
   components.json          已安装的 profile / 版本
 ```
 
@@ -147,7 +150,7 @@ XBASS_PBS_MIRROR=... XBASS_NODE_MIRROR=... XBASS_TORCH_MIRROR=... \
 - **`pythonw.exe` 下 `sys.stdout` / `sys.stderr` 是 `None`**：`XBass.cmd` 用 `start` 启动
   `launch_app.py`，任何 `.isatty()` 调用都会抛 `AttributeError` 把启动器静默打死
   （没有控制台、没有日志、窗口也不出现）。用 `_tty()` / `getattr(sys, "stdout", None)`
-  判断，并把关键信息用 `_say()` 同时写进 `logs/app.log`。
+  判断，并把关键信息用 `_say()` 写进共享的 `logs/xbass.log`（错误另写 `logs/xbass.err.log`）。
 - **`subprocess(..., text=True)` 在 `PYTHONUTF8=1` 下按 UTF-8 解码**，而 `taskkill`、
   `nvidia-smi` 这类系统程序输出是 GBK（`--stop` 会打印 `UnicodeDecodeError` 但还能停）。
   统一加 `errors="replace"`；worker 输出流的 Popen 同样加，避免一个坏字节打断整个任务日志。
@@ -218,24 +221,11 @@ lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
   实例判定为 `restart`，先停掉再起新进程；不同 home 的实例视为 `foreign`，不打扰。
 - 升级后如果启动台 / 应用程序列表还是旧图标，通常不是包内图标的问题：废纸篓、
   `dist-release/archive/` 或仍挂载的 dmg 里存在同 `com.xbass.desktop` 的旧
-  `XBass.app`，LaunchServices 可能命中旧副本。`launch_app.py` 在打包形态下会在
-  版本或 `XBass.icns` 指纹变化后的首次启动自动执行一次：touch `.app`、
-  `lsregister -f` 重新注册、用 `notifyutil -p
-  com.apple.iconservicesd.clearCache.immediately` 让 `iconservicesd` 清掉系统级
-  `/Library/Caches/com.apple.iconservices.store`（无需 sudo，启动台/Apps 视图读的就是
-  这份缓存）、清理当前用户的 `com.apple.iconservices` /
-  `com.apple.dock.iconcache` 缓存并重启 `iconservicesagent` / `Dock`（不碰 Finder、
-  不杀 XBass 后台）。指纹和刷新时间记在
-  `~/Library/Application Support/XBass/cache/xbass-app/icon-refresh.json`，之后启动
-  不再重复刷新。手动兜底（例如旧版本遗留的脏缓存）：
-
-```bash
-LSR=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
-"$LSR" -u "/旧/XBass.app"
-"$LSR" -f /Applications/XBass.app
-touch /Applications/XBass.app
-killall Dock Finder iconservicesagent 2>/dev/null || true
-```
+  `XBass.app`，LaunchServices 可能命中旧副本。**启动器不会自动修改 `.app`**：过去
+  自动 `touch .app` 的做法会触发 macOS App Management 弹窗“已阻止 XBass 修改应用”，
+  已移除。现在由用户在「首选项 → 关于」点击应用图标下方的刷新按钮，后端调用
+  `POST /api/system/refresh-icon-cache`：重新注册 bundle、清用户图标缓存并重启
+  `iconservicesagent` / `Dock`，但不修改 `.app` 本身。仍不生效时注销后重新登录。
 
   图标或界面有改动时不要用同一个版本号反复覆盖发布包，至少递增 `CFBundleVersion`。
 - 安装包只会占一个端口：候选是 8000 → 8001 → 8002，8765 只留在 `--stop`
@@ -282,9 +272,9 @@ killall Dock Finder iconservicesagent 2>/dev/null || true
 | `HF_HUB_OFFLINE` | 离线包设为 `1` 可确保不联网 |
 
 音频解码：Demucs 和 Beat This! 依赖 libsndfile，读不了 m4a/aac。后端会在任务开始时
-用 ffmpeg 转一份 `analysis.wav` 供分析与测速，原始上传仍保留为
-分轨试听只保留贝斯/鼓/人声/其他（不再生成原曲音轨）。slim 包在组件安装完成后才有 ffmpeg；在此之前上传
-会被 409 拦截。
+用 ffmpeg 转一份 `analysis.wav` 供分析与测速，原始上传仍保留在 `data/input/`，任务
+结束后删除临时 `analysis.wav`。分轨试听只保留贝斯 / 鼓 / 人声 / 其他（不再生成原曲
+音轨）。slim 包在组件安装完成后才有 ffmpeg；在此之前上传会被 409 拦截。
 
 ## 验证清单
 
@@ -294,6 +284,7 @@ macOS slim（每次构建自动执行）：
 2. `/` 能返回前端页面
 3. `/api/setup/status` 报告 `packaged: true`、空用户目录下 `ready: false`
 4. 核心依赖 `fastapi` / `uvicorn` / `mido` / `psutil` 可导入
+5. 打包后的 `alphatex-to-gp7.mjs`（含 `fflate` 与 `package.json`）能生成带页脚的 GP7
 
 macOS offline 额外执行：
 
@@ -319,5 +310,6 @@ XBASS_HOME=/tmp/xbass-smoke \
 - 无自动更新；升级 = 覆盖安装，用户作品和已下载组件保留。
 - 用旧安装器（≤0.2.0，两次 pip）装过 CUDA 的机器，`XBASS_HOME/python` 里其实是
   索引上的 CPU 版 torch：需要先 `python scripts/components.py --reset`（或删掉
-  `XBASS_HOME/python` 和 `components.json`）再重装，才会真正用上 GPU。
+  `XBASS_HOME/python`、`XBASS_HOME/cache` 和 `components.json`）再重装，才会真正
+  用上 GPU。
 - 单任务串行，长音频分段处理；三连音/摇摆未支持。

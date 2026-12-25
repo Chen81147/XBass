@@ -414,17 +414,14 @@ function keyFromScore(score: any): string {
 function KeyOptions({
   mode,
   origin,
-  current,
 }: {
   mode?: KeyMode;
   origin?: string | null;
-  current?: string | null;
 }) {
   const label = (item: KeyOption) =>
     `${item.root} ${item.mode === "minor" ? "小调" : "大调"}${
-      // The selected value stays short; the original-key suffix only appears
-      // in the option list after transposing away from it.
-      item.id === origin && item.id !== current ? "（原调）" : ""
+      // Always mark the detected original key in the option list.
+      item.id === origin ? "（原调）" : ""
     }`;
   // After a score is loaded the list only shows the 12 keys of the score's
   // mode. Before that (pending upload) no mode is known, so both groups stay.
@@ -635,6 +632,7 @@ function convertScoreTuning(
     // Standard five-string adds low B0; existing strings shift one position
     // away from the top, keeping fret and pitch unchanged.
     tunings.push(23);
+    staff.stringTuning.name = "Bass 5 Strings Tuning";
     for (const bar of staff.bars ?? []) {
       for (const voice of bar.voices ?? []) {
         for (const beat of voice.beats ?? []) {
@@ -682,6 +680,7 @@ function convertScoreTuning(
       }
     }
     staff.stringTuning.tunings.pop();
+    staff.stringTuning.name = "Bass Standard Tuning";
     if (removed.size > 0) clearRemovedNoteTechniques(keptNotes, removed);
     return { changed: true, dropped, moved };
   }
@@ -695,17 +694,25 @@ function transposeScore(score: any, semitones: number) {
     for (const staff of track.staves ?? []) {
       const tuning: number[] = staff.tuning ?? [];
       const capo = staff.capo ?? 0;
+      const removed = new Set<any>();
+      const keptNotes: any[] = [];
       for (const bar of staff.bars ?? []) {
         for (const voice of bar.voices ?? []) {
           for (const beat of voice.beats ?? []) {
-            for (const note of beat.notes ?? []) {
-              if (note.isPercussion) continue;
+            const original: any[] = beat.notes ?? [];
+            const kept: any[] = [];
+            for (const note of original) {
+              if (note.isPercussion) {
+                kept.push(note);
+                continue;
+              }
               const midi = note.realValue + semitones;
               if (!tuning.length) {
                 // Pitched notes (non-stringed): keep it simple and move the
                 // written octave/tone directly.
                 note.octave = Math.floor(midi / 12) - 1;
                 note.tone = ((midi % 12) + 12) % 12;
+                kept.push(note);
                 continue;
               }
               let best: { string: number; fret: number; cost: number } | null = null;
@@ -724,13 +731,22 @@ function transposeScore(score: any, semitones: number) {
               if (best) {
                 note.string = best.string;
                 note.fret = best.fret;
+                kept.push(note);
               } else {
-                note.fret = Math.max(0, Math.min(24, note.fret + semitones));
+                // No playable string/fret for the transposed pitch: drop the
+                // note rather than clamping it to a wrong pitch.
+                removed.add(note);
               }
             }
+            if (kept.length !== original.length) {
+              beat.notes = kept;
+              if (kept.length === 0) beat.isEmpty = true;
+            }
+            keptNotes.push(...kept);
           }
         }
       }
+      if (removed.size > 0) clearRemovedNoteTechniques(keptNotes, removed);
     }
   }
 }
@@ -920,7 +936,7 @@ function stageSub(stage: StageInfo, job: Job | null): string {
     return elapsed || "完成";
   }
   if (stage.status === "failed") return "失败";
-  if (stage.status === "aborted") return "中断";
+  if (stage.status === "aborted") return "已中断";
   return "";
 }
 
@@ -971,24 +987,94 @@ function fmtBytes(value?: number): string {
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(value / 1024)} KB`;
 }
 
+function formatJobTime(ts?: number): string {
+  if (!ts) return "";
+  const date = new Date(ts * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  const clock = `${String(date.getHours()).padStart(2, "0")}:${String(
+    date.getMinutes(),
+  ).padStart(2, "0")}`;
+  if (date.toDateString() === now.toDateString()) return `今天 ${clock}`;
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return `昨天 ${clock}`;
+  const dayMonth = `${date.getMonth() + 1}-${String(date.getDate()).padStart(2, "0")}`;
+  if (date.getFullYear() === now.getFullYear()) return `${dayMonth} ${clock}`;
+  return `${date.getFullYear()}-${dayMonth}`;
+}
+
+function formatHttpError(status: number, text: string): string {
+  const trimmed = (text || "").trim();
+  if (!trimmed) return `HTTP ${status}`;
+  try {
+    const data = JSON.parse(trimmed) as { detail?: unknown };
+    if (data && typeof data.detail === "string" && data.detail.trim()) {
+      return `HTTP ${status}：${data.detail}`;
+    }
+  } catch {
+    // Plain-text response (e.g. a proxy error page); show its start.
+  }
+  return `HTTP ${status}：${trimmed.slice(0, 500)}`;
+}
+
+function reportClientError(context: string, info: Record<string, unknown> = {}) {
+  const payload = {
+    context,
+    ...info,
+    page: typeof location !== "undefined" ? location.pathname : "",
+    userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "",
+    at: new Date().toISOString(),
+  };
+  try {
+    void fetch("/api/client-log", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // Reporting must never break the UI.
+  }
+}
+
 function fmtMemory(value?: number | null): string {
   if (value == null || !Number.isFinite(value)) return "";
   return value >= 1024 ? `${(value / 1024).toFixed(1)} GB` : `${Math.round(value)} MB`;
 }
 
-// Export files carry the uploaded track's name plus an "xbass" marker so they
-// stay recognisable next to the source audio.
-function exportBaseName(job: Job | null, jobId: string | null): string {
+const EXPORT_BASE_MAX = 40; // Keep in sync with backend PROJECT_SLUG_MAX.
+
+// Keep in sync with _clean_export_base in app/backend/main.py so browser
+// downloads and /api/projects/{id}/gp return the same filename.
+function safeExportBase(value: string): string {
+  const cleaned = value
+    .replace(/[\x00-\x1f<>:"/\\|?*#%]+/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/^[ .]+|[ .]+$/g, "");
+  const prefixed = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(cleaned)
+    ? `_${cleaned}`
+    : cleaned;
+  return prefixed.slice(0, EXPORT_BASE_MAX).replace(/[ .]+$/g, "");
+}
+
+// Export files use the edited song title (when present) plus an "-xbass"
+// marker so they stay recognisable next to the source audio.
+function exportBaseName(
+  scoreTitle: string | undefined,
+  job: Job | null,
+  jobId: string | null,
+): string {
+  const title = safeExportBase(scoreTitle || job?.title || "");
+  if (title) return title;
   const upload = (job?.audioName || "").trim();
   if (upload) {
-    const base = upload
-      .replace(/^.*[\\/]/, "")
-      .replace(/\.[^./\\]+$/, "")
-      .trim();
+    const base = safeExportBase(
+      upload.replace(/^.*[\\/]/, "").replace(/\.[^./\\]+$/, ""),
+    );
     if (base) return base;
   }
-  const title = (job?.title || "").trim();
-  return title || jobId || "score";
+  return safeExportBase(jobId || "") || "score";
 }
 
 function exportGp7(api: any, withFooter = true): Uint8Array {
@@ -1278,6 +1364,7 @@ export default function App() {
   const countInAudioRef = useRef<AudioContext | null>(null);
   const countInTokenRef = useRef(0);
   const chimeJobRef = useRef<string | null>(null);
+  const gpWriteChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const [jobId, setJobId] = useState<string | null>(null);
   const [job, setJob] = useState<Job | null>(null);
@@ -1332,6 +1419,7 @@ export default function App() {
   );
   const [pdfBusy, setPdfBusy] = useState(false);
   const [stems, setStems] = useState<StemInfo[]>([]);
+  const [stemsReload, setStemsReload] = useState(0);
   const [hiddenStems, setHiddenStems] = useState<string[]>([]);
   const [stemBarHidden, setStemBarHidden] = useState(false);
   const [stemSync, setStemSync] = useState<StemSyncMode>(loadStemSync);
@@ -1355,7 +1443,7 @@ export default function App() {
   const [jianpu, setJianpu] = useState(false);
   const displayPrefsRef = useRef({ staveMode, jianpu });
   const [theme, setTheme] = useState<"dark" | "light">(() =>
-    document.documentElement.dataset.theme === "light" ? "light" : "dark",
+    document.documentElement.dataset.theme === "dark" ? "dark" : "light",
   );
 
   useEffect(() => {
@@ -1577,11 +1665,11 @@ export default function App() {
 
   const handleStemSeek = useCallback(
     (seconds: number) => {
-      // The preview and the score share the speakers; a scrub is a new
+      if (stemSync === "off") return;
+      // The preview and the score share the speakers; a linked scrub is a new
       // listening position, so stop the score player and any count-in first.
       cancelCountIn();
       apiRef.current?.pause();
-      if (stemSync === "off") return;
       syncScoreToSeconds(seconds);
     },
     [cancelCountIn, stemSync, syncScoreToSeconds],
@@ -1704,6 +1792,7 @@ export default function App() {
     const api = apiRef.current;
     if (!api?.score) return;
     cancelCountIn();
+    stemMixerRef.current?.pause();
     api.stop();
     api.tickPosition = 0;
     setPositionMs(0);
@@ -1753,6 +1842,22 @@ export default function App() {
       }
       // Another capture-stage handler may already have dealt with the event.
       if (event.defaultPrevented) return;
+      // Keep native Enter and slider navigation on focused controls. Space is
+      // deliberately absent: when " " is bound to a shortcut (playPause by
+      // default) the capture handler below must win over a focused button or
+      // recent-project card; if " " is not bound, the control still gets it.
+      const control = target?.closest?.(
+        "button, a[href], [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='option'], [role='menuitem']",
+      );
+      if (control) {
+        const nativeKeys = new Set(["Enter"]);
+        if (control.getAttribute("role") === "slider") {
+          ["Home", "End", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown"].forEach(
+            (key) => nativeKeys.add(key),
+          );
+        }
+        if (nativeKeys.has(event.key)) return;
+      }
       // Modal overlays (preferences / log / confirm) own the keyboard while
       // they are open. Non-modal menus such as the stem popover must not block
       // playback shortcuts.
@@ -1767,6 +1872,17 @@ export default function App() {
         if (!stemMixerRef.current) return;
       } else if (!apiRef.current?.score) {
         return;
+      }
+      // Drop focus on controls clicked with the mouse before a keyboard
+      // shortcut runs. Otherwise the browser switches to :focus-visible on the
+      // still-focused project card/button and paints a stray focus ring.
+      const focusOwner = document.activeElement;
+      if (
+        focusOwner instanceof HTMLElement &&
+        focusOwner !== document.body &&
+        typeof focusOwner.blur === "function"
+      ) {
+        focusOwner.blur();
       }
       event.preventDefault();
       // Capture phase: stop a focused task card / button from also acting on
@@ -1853,7 +1969,11 @@ export default function App() {
     void (async () => {
       try {
         const res = await fetch(`/api/projects/${jobId}/stems`);
-        if (!res.ok) return;
+        if (cancelled) return;
+        if (!res.ok) {
+          setStems([]);
+          return;
+        }
         const data = (await res.json()) as { stems?: StemInfo[] };
         if (cancelled) return;
         const list = Array.isArray(data.stems)
@@ -1861,13 +1981,14 @@ export default function App() {
           : [];
         setStems(list);
       } catch {
+        if (!cancelled) setStems([]);
         // Preview is optional; the score stays usable when it fails.
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [jobId, job?.status]);
+  }, [jobId, job?.status, stemsReload]);
 
   useEffect(() => {
     if (!hostRef.current) return;
@@ -1954,7 +2075,7 @@ export default function App() {
       setPositionMs(0);
       setDurationMs(scoreDurationMs(s));
       setTitleDraft(s.title ?? "");
-      setArtistDraft(s.artist ?? "");
+      setArtistDraft(s.artist && s.artist !== "Unknown" ? s.artist : "");
       setScoreTuning(scoreBassTuning(s));
       setScore(s);
       // The renderer may briefly use its default (dark-theme) glyph colors when
@@ -2459,7 +2580,7 @@ export default function App() {
   const loadLog = useCallback(async (id: string) => {
     try {
       const res = await fetch(`/api/jobs/${id}/log?tail=250`);
-      setLogText(res.ok ? (await res.text()) || "（日志为空）" : `日志不可用（${res.status}）`);
+      setLogText(res.ok ? (await res.text()) || "（暂无日志）" : `日志不可用（${res.status}）`);
     } catch (e) {
       setLogText(String(e));
     }
@@ -2481,7 +2602,17 @@ export default function App() {
       import.meta.env.DEV ? { cache: "no-store" } : undefined,
     );
     if (!res.ok) {
-      setError(`加载 GP 失败：${res.status}`);
+      const text = await res.text().catch(() => "");
+      reportClientError("load-gp", { status: res.status, body: text, jobId: id });
+      if (res.status === 404) {
+        localStorage.removeItem(LAST_JOB_KEY);
+        apiRef.current?.stop();
+        setScore(null);
+        setJob({ status: "interrupted", message: "乐谱文件已丢失，请重新上传" });
+        setError("乐谱文件已丢失（项目文件可能已被删除），请重新上传或选择其他任务。");
+        return;
+      }
+      setError(`加载 GP 失败（${formatHttpError(res.status, text)}）`);
       return;
     }
     const bytes = new Uint8Array(await res.arrayBuffer());
@@ -2505,7 +2636,11 @@ export default function App() {
             void refreshRecent();
             return;
           }
-          if (!res.ok) throw new Error(await res.text());
+          if (!res.ok) {
+            const text = await res.text().catch(() => "");
+            reportClientError("poll-job", { status: res.status, body: text, jobId: id });
+            throw new Error(`查询任务失败（${formatHttpError(res.status, text)}）`);
+          }
           const next = (await res.json()) as Job;
           jobRef.current = next;
           jobIdRef.current = id;
@@ -2531,6 +2666,7 @@ export default function App() {
           }
           pollRef.current = window.setTimeout(tick, 800);
         } catch (e) {
+          reportClientError("poll-job-exception", { jobId: id, body: String(e) });
           setError(String(e));
           setBusy(false);
         }
@@ -2550,11 +2686,19 @@ export default function App() {
       }
       jobIdRef.current = id;
       setJobId(id);
+      setJob(null);
+      jobRef.current = null;
       setError(null);
       setLogOpen(false);
       setLogText("");
       localStorage.setItem(LAST_JOB_KEY, id);
       setPendingFile(null);
+      stemMixerRef.current?.pause();
+      setStems([]);
+      setStemsReload((value) => value + 1);
+      setHiddenStems([]);
+      setStemBarHidden(false);
+      setJianpu(false);
       setScore(null);
       setPositionMs(0);
       setDurationMs(0);
@@ -2570,12 +2714,26 @@ export default function App() {
         try {
           const res = await fetch(`/api/jobs/${id}`);
           if (!res.ok) {
-            setJob({ status: "interrupted", message: "任务不存在" });
+            if (res.status === 404) {
+              localStorage.removeItem(LAST_JOB_KEY);
+              setJob({ status: "interrupted", message: "任务不存在" });
+              setBusy(false);
+              void refreshRecent();
+              return;
+            }
+            const text = await res.text().catch(() => "");
+            reportClientError("restore-job", {
+              status: res.status,
+              body: text,
+              jobId: id,
+            });
+            setError(`恢复任务失败（${formatHttpError(res.status, text)}）`);
             setBusy(false);
             return;
           }
           next = (await res.json()) as Job;
         } catch (e) {
+          reportClientError("restore-job-exception", { jobId: id, body: String(e) });
           setError(String(e));
           setBusy(false);
           return;
@@ -2590,7 +2748,7 @@ export default function App() {
         pollJob(id);
       }
     },
-    [cancelCountIn, loadProject, pollJob, stopPolling],
+    [cancelCountIn, loadProject, pollJob, refreshRecent, stopPolling],
   );
 
   const prepareFile = useCallback(
@@ -2685,7 +2843,14 @@ export default function App() {
     xhr.onload = () => {
       xhrRef.current = null;
       if (xhr.status < 200 || xhr.status >= 300) {
-        setError(xhr.responseText || `上传失败：${xhr.status}`);
+        const text = xhr.responseText || "";
+        reportClientError("upload", {
+          status: xhr.status,
+          body: text,
+          fileName: file.name,
+          fileSize: file.size,
+        });
+        setError(`上传失败（${formatHttpError(xhr.status, text)}）`);
         setBusy(false);
         return;
       }
@@ -2705,7 +2870,11 @@ export default function App() {
     };
     xhr.onerror = () => {
       xhrRef.current = null;
-      setError("上传失败：网络错误");
+      reportClientError("upload-network", {
+        fileName: file.name,
+        fileSize: file.size,
+      });
+      setError("上传失败：网络错误，请确认后端仍在运行，详情见 logs/xbass.err.log");
       setBusy(false);
     };
     xhr.onabort = () => {
@@ -2741,6 +2910,18 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [logOpen]);
+
+  useEffect(() => {
+    if (!trashOpen && !confirmTuning && !confirmClearTrash) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (confirmClearTrash) setConfirmClearTrash(false);
+      else if (confirmTuning) setConfirmTuning(null);
+      else setTrashOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [confirmClearTrash, confirmTuning, trashOpen]);
 
   const onFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -2779,6 +2960,53 @@ export default function App() {
     }
   }, []);
 
+  const queueGpSave = useCallback(
+    (
+      bytes: Uint8Array,
+      id: string | null,
+      meta?: { title?: string; artist?: string },
+    ) => {
+      if (!id) return Promise.resolve();
+      const body = bytes as unknown as BodyInit;
+      const params = new URLSearchParams();
+      if (meta?.title !== undefined) params.set("title", meta.title);
+      if (meta?.artist !== undefined) params.set("artist", meta.artist);
+      const query = params.toString();
+      const run = gpWriteChainRef.current.then(async () => {
+        try {
+          await fetch(
+            `/api/projects/${encodeURIComponent(id)}/gp${query ? `?${query}` : ""}`,
+            {
+              method: "PUT",
+              body,
+            },
+          );
+        } catch {
+          // Saving is best-effort; the download/edit still works in memory.
+        }
+      });
+      gpWriteChainRef.current = run;
+      return run;
+    },
+    [],
+  );
+
+  const saveEditedGp = useCallback(
+    (api: any) => {
+      const id = jobIdRef.current;
+      if (!id || !api?.score) return Promise.resolve();
+      try {
+        return queueGpSave(exportGp7(api), id, {
+          title: String(api.score.title ?? ""),
+          artist: String(api.score.artist ?? ""),
+        });
+      } catch {
+        return Promise.resolve();
+      }
+    },
+    [queueGpSave],
+  );
+
   const applyEdit = () => {
     const note = selectedRef.current;
     const api = apiRef.current;
@@ -2792,6 +3020,7 @@ export default function App() {
     setString(nextString);
     setFret(note.fret);
     api.render();
+    void saveEditedGp(api);
   };
 
   const undo = () => {
@@ -2805,6 +3034,7 @@ export default function App() {
     setFret(item.fret);
     setString(item.string);
     api.render();
+    void saveEditedGp(api);
   };
 
   const commitSongInfo = useCallback(async () => {
@@ -2820,18 +3050,8 @@ export default function App() {
     setTitleDraft(nextTitle);
     setArtistDraft(nextArtist);
     api.render();
-    const id = jobIdRef.current;
-    if (!id) return;
-    try {
-      const bytes = exportGp7(api);
-      await fetch(`/api/projects/${id}/gp`, {
-        method: "PUT",
-        body: bytes as unknown as BodyInit,
-      });
-    } catch {
-      // The render is already updated; saving is best-effort.
-    }
-  }, [artistDraft, titleDraft]);
+    await saveEditedGp(api);
+  }, [artistDraft, saveEditedGp, titleDraft]);
 
   const playFromNote = useCallback(() => {
     const api = apiRef.current;
@@ -2973,7 +3193,13 @@ export default function App() {
       }
       const previous = currentKeyRef.current || keyFromScore(api.score);
       const delta = keyDelta(previous, nextKey);
-      if (delta !== 0) transposeScore(api.score, delta);
+      if (delta !== 0) {
+        cancelCountIn();
+        if (api.playerState === alphaTab.synth.PlayerState.Playing) {
+          api.pause();
+        }
+        transposeScore(api.score, delta);
+      }
       applyKeySignature(api.score, nextKey);
       currentKeyRef.current = nextKey;
       setCurrentKey(nextKey);
@@ -2986,8 +3212,25 @@ export default function App() {
         setString(selectedRef.current.string);
       }
       api.render();
+      if (delta !== 0) {
+        // Rebuild synth MIDI from the transposed score; otherwise playback
+        // keeps the old key even though the notation changed.
+        const savedTick = api.tickPosition;
+        const savedScroll = viewerRef.current?.scrollTop ?? 0;
+        try {
+          api.loadMidiForScore();
+          api.tickPosition = savedTick;
+          setPositionMs(api.timePosition);
+        } catch {
+          // Player may still be starting; the next load regenerates MIDI.
+        }
+        window.requestAnimationFrame(() => {
+          if (viewerRef.current?.isConnected) viewerRef.current.scrollTop = savedScroll;
+        });
+      }
+      void saveEditedGp(api);
     },
-    [],
+    [cancelCountIn, saveEditedGp],
   );
 
   const applyScoreTuning = useCallback(
@@ -3008,29 +3251,25 @@ export default function App() {
       historyRef.current = [];
       setHistoryLen(0);
       clearBarHighlight();
+      cancelCountIn();
       api.stop();
       stemMixerRef.current?.pause();
       try {
         // Export and reload so alphaTab rebuilds all tie/hammer/slide links
         // and empty beats become proper rests, matching a reopened project.
-        // Reload the clean export so the footer stays out of the live score.
+        // Keep the footer out of the live score and queue the save in order.
         const cleanBytes = exportGp7(api, false);
-        const id = jobIdRef.current;
-        if (id) {
-          void fetch(`/api/projects/${id}/gp`, {
-            method: "PUT",
-            body: addGpFooter(cleanBytes) as unknown as BodyInit,
-          }).catch(() => {
-            // Switching still works even if saving best-effort fails.
-          });
-        }
+        void queueGpSave(addGpFooter(cleanBytes), jobIdRef.current, {
+          title: String(api.score.title ?? ""),
+          artist: String(api.score.artist ?? ""),
+        });
         api.load(cleanBytes);
       } catch (e) {
         setError(`切换弦数失败：${e instanceof Error ? e.message : String(e)}`);
         api.render();
       }
     },
-    [clearBarHighlight],
+    [cancelCountIn, clearBarHighlight, queueGpSave],
   );
 
   const requestTuningChange = useCallback(
@@ -3212,16 +3451,10 @@ export default function App() {
     const api = apiRef.current;
     if (!api?.score) return;
     const bytes = exportGp7(api);
-    if (jobId) {
-      try {
-        await fetch(`/api/projects/${jobId}/gp`, {
-          method: "PUT",
-          body: bytes as unknown as BodyInit,
-        });
-      } catch {
-        // Download still works even if saving the edited copy fails.
-      }
-    }
+    const save = queueGpSave(bytes, jobIdRef.current, {
+      title: String(api.score.title ?? ""),
+      artist: String(api.score.artist ?? ""),
+    });
     const blob = new Blob(
       [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
       {
@@ -3231,9 +3464,10 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${exportBaseName(job, jobId)}xbass.gp`;
+    a.download = `${exportBaseName(api.score.title, job, jobId)}-xbass.gp`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    await save;
   };
 
   const exportPdf = useCallback(async () => {
@@ -3246,7 +3480,7 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${exportBaseName(job, jobId)}xbass.pdf`;
+      a.download = `${exportBaseName(api.score.title, job, jobId)}-xbass.pdf`;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
@@ -3284,7 +3518,7 @@ export default function App() {
   const originalKeyLabel = originalKey ? keyLabel(originalKey) : "";
   const currentKeyLabel = keyLabel(currentKey);
   const keyHint = originalKey
-    ? keyShift !== 0
+    ? originalKey !== currentKey
       ? `原调 ${originalKeyLabel} · ${
           keyShift > 0 ? `+${keyShift}` : `${keyShift}`
         }`
@@ -3292,7 +3526,7 @@ export default function App() {
     : "";
   const keyTitle = originalKey
     ? `${keyHint}（当前 ${currentKeyLabel}${
-        keyShift !== 0 && stems.length > 0 ? "；分轨仍为原调" : ""
+        originalKey !== currentKey && stems.length > 0 ? "；分轨仍为原调" : ""
       }）`
     : "";
 
@@ -3342,7 +3576,7 @@ export default function App() {
               <h1>XBass</h1>
               <span className="local-badge">LOCAL</span>
             </div>
-            <p>音频 → 贝斯谱 → Guitar Pro</p>
+            <p>音频 → 贝斯谱 → Guitar Pro 7</p>
           </div>
         </div>
         <div className="transport" aria-label="播放控制">
@@ -3374,6 +3608,7 @@ export default function App() {
               const api = apiRef.current;
               if (!api) return;
               cancelCountIn();
+              stemMixerRef.current?.pause();
               api.stop();
               api.tickPosition = 0;
               setPositionMs(0);
@@ -3411,6 +3646,7 @@ export default function App() {
             disabled={!score}
             onClick={() => {
               cancelCountIn();
+              stemMixerRef.current?.pause();
               apiRef.current?.stop();
               setPositionMs(0);
             }}
@@ -3532,7 +3768,9 @@ export default function App() {
                       aria-selected={active}
                       className={`timbre-option ${active ? "is-active" : ""}`}
                       onClick={() => {
-                        changeTimbre(option.value);
+                        if (option.value !== timbre) {
+                          changeTimbre(option.value);
+                        }
                         if (!auditioningRef.current) setTimbreOpen(false);
                       }}
                     >
@@ -3676,7 +3914,7 @@ export default function App() {
               ref={fileInputRef}
               className="file-input"
               type="file"
-              accept="audio/*"
+              accept=".mp3,.wav,.flac,.m4a,.m4b,.mp4,.aac,.ogg,.oga,.opus,.webm,.mka,.mkv,.wma,.amr,.ape,.wv,.aiff,.aif,audio/*,video/webm,video/x-matroska"
               onChange={onFile}
               disabled={busy}
             />
@@ -3718,27 +3956,28 @@ export default function App() {
               <p className="hint">
                 {pendingFile
                   ? `${fmtBytes(pendingFile.size)} · 点击更换文件`
-                  : "mp3 / wav / flac · 点击也可以选择"}
+                  : "mp3 / wav / flac / m4a / webm 等 · 点击选择"}
               </p>
             </div>
-            <div className={`tuning-picker ${pendingFile && !busy ? "" : "is-disabled"}`}>
-              <span className="tuning-picker-label">贝斯弦数</span>
-              <div className="tuning-switch" role="group" aria-label="贝斯弦数">
-                {([4, 5] as const).map((tuning) => (
-                  <button
-                    key={tuning}
-                    type="button"
-                    className={pendingTuning === tuning ? "active" : ""}
-                    aria-pressed={pendingTuning === tuning}
-                    disabled={!pendingFile || busy}
-                    onClick={() => setPendingTuning(tuning)}
-                  >
-                    <strong>{tuning} 弦</strong>
-                    <span>{tuning === 4 ? "EADG" : "BEADG"}</span>
-                  </button>
-                ))}
+            {pendingFile && !busy && (
+              <div className="tuning-picker">
+                <span className="tuning-picker-label">贝斯弦数</span>
+                <div className="tuning-switch" role="group" aria-label="贝斯弦数">
+                  {([4, 5] as const).map((tuning) => (
+                    <button
+                      key={tuning}
+                      type="button"
+                      className={pendingTuning === tuning ? "active" : ""}
+                      aria-pressed={pendingTuning === tuning}
+                      onClick={() => setPendingTuning(tuning)}
+                    >
+                      <strong>{tuning} 弦</strong>
+                      <span>{tuning === 4 ? "EADG" : "BEADG"}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
             {error && <pre className="error">{error}</pre>}
           </section>
 
@@ -3757,10 +3996,12 @@ export default function App() {
                       tabIndex={0}
                       draggable={!isActiveJob(item)}
                       className={`recent-item ${item.status} ${
-                        draggingJob === item.id ? "dragging" : ""
-                      }`}
+                        item.id === jobId ? "selected" : ""
+                      } ${draggingJob === item.id ? "dragging" : ""}`}
+                      aria-current={item.id === jobId ? "true" : undefined}
                       onClick={() => item.id && void restoreJob(item.id, item)}
                       onKeyDown={(event) => {
+                        if (event.target !== event.currentTarget) return;
                         if (event.key === "Enter" || event.key === " ") {
                           event.preventDefault();
                           if (item.id) void restoreJob(item.id, item);
@@ -3769,14 +4010,20 @@ export default function App() {
                       onDragStart={(event) => onJobDragStart(event, item)}
                       onDragEnd={() => setDraggingJob(null)}
                     >
-                      <span className={`status-dot ${item.status}`} />
+                      <span
+                        className={`status-dot ${item.status}`}
+                        role="img"
+                        aria-label={STATUS_LABEL[item.status] ?? item.status}
+                      />
                       <span className="recent-copy">
-                        <span className="recent-title">{item.title || item.id}</span>
+                        <span className="recent-title" title={item.title || item.id}>
+                          {item.title || item.id}
+                        </span>
                         <span className="recent-meta">
-                          {STATUS_LABEL[item.status] ?? item.status}
-                          {item.createdAt
-                            ? ` · ${new Date(item.createdAt * 1000).toLocaleString()}`
+                          {item.status !== "done"
+                            ? `${STATUS_LABEL[item.status] ?? item.status} · `
                             : ""}
+                          {formatJobTime(item.createdAt)}
                         </span>
                       </span>
                       <span className="recent-actions">
@@ -3791,6 +4038,11 @@ export default function App() {
                           }
                           aria-label="移入垃圾桶"
                           disabled={isActiveJob(item)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.stopPropagation();
+                            }
+                          }}
                           onClick={(event) => {
                             event.stopPropagation();
                             void requestTrash(item);
@@ -3833,20 +4085,14 @@ export default function App() {
                   setTrashOpen(true);
                 }
               }}
-              title="拖到这里逻辑删除；点击查看并恢复垃圾桶"
+              title="拖到这里移入垃圾桶；点击打开垃圾桶恢复"
             >
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v5M14 11v5" />
               </svg>
               <span className="trash-copy">
                 <strong>垃圾桶{trashJobs.length > 0 ? ` · ${trashJobs.length}` : ""}</strong>
-                <span>
-                  {draggingJob
-                    ? "松手移入垃圾桶"
-                    : trashJobs.length > 0
-                      ? "点击查看并恢复"
-                      : "拖动任务移入垃圾桶"}
-                </span>
+                {draggingJob ? <span>松手移入垃圾桶</span> : null}
               </span>
               <span className="trash-open" aria-hidden="true">
                 ›
@@ -3874,22 +4120,27 @@ export default function App() {
                     {busy
                       ? statusMain || "处理中"
                       : job?.status === "done"
-                        ? "已完成"
+                        ? "完成"
                         : statusMain || ""}
                   </span>
                 )}
               </span>
               <span className="overview-restore-hint">展开</span>
             </button>
-            <section className="flow-card" aria-live="polite">
-              <button
-                className="primary start-button"
-                type="button"
-                onClick={startJob}
-                disabled={!canStart}
-              >
-                {busy ? "处理中…" : "开始转谱"}
-              </button>
+            <section
+              className={`flow-card ${!canStart && !busy ? "is-idle" : ""}`}
+              aria-live="polite"
+            >
+              {(canStart || busy) && (
+                <button
+                  className="primary start-button"
+                  type="button"
+                  onClick={startJob}
+                  disabled={!canStart}
+                >
+                  {busy ? "处理中…" : "开始转谱"}
+                </button>
+              )}
 
               <div className="flow-body">
                 <div className="flow-head">
@@ -4012,11 +4263,11 @@ export default function App() {
                           />
                         </label>
                         <label className="song-field">
-                          <span>作者</span>
+                          <span>歌手</span>
                           <input
                             value={artistDraft}
-                            placeholder="未知艺术家"
-                            aria-label="作者"
+                            placeholder="未知歌手"
+                            aria-label="歌手"
                             onChange={(e) => setArtistDraft(e.target.value)}
                             onBlur={() => void commitSongInfo()}
                             onKeyDown={(e) => {
@@ -4042,13 +4293,9 @@ export default function App() {
                               title={keyTitle}
                               onChange={(e) => changeKey(e.target.value)}
                             >
-                              <KeyOptions
-                                mode={keyMode}
-                                origin={originalKey}
-                                current={currentKey}
-                              />
+                              <KeyOptions mode={keyMode} origin={originalKey} />
                             </select>
-                            {originalKey && keyShift !== 0 && (
+                            {originalKey && originalKey !== currentKey && (
                               <button
                                 type="button"
                                 className="score-key-reset"
@@ -4089,7 +4336,9 @@ export default function App() {
                     </>
                   ) : pendingFile ? (
                     <>
-                      <p className="muted rail-empty">待开始 · 选好调式后开始</p>
+                      <p className="muted rail-empty">
+                        待开始 · 选好调式和弦数后点「开始转谱」
+                      </p>
                       <div className="score-line pending-key-line">
                         <select
                           value={pendingKey}
@@ -4175,10 +4424,15 @@ export default function App() {
                   <div className="settings-pair">
                     <div className="setting-field">
                       <span>谱面显示</span>
-                      <div className="segmented setting-segmented">
+                      <div
+                        className="segmented setting-segmented"
+                        role="group"
+                        aria-label="谱面显示"
+                      >
                         <button
                           type="button"
                           className={staveMode === "scoreTab" ? "active" : ""}
+                          aria-pressed={staveMode === "scoreTab"}
                           onClick={() => setStaveMode("scoreTab")}
                         >
                           谱+四线
@@ -4186,6 +4440,7 @@ export default function App() {
                         <button
                           type="button"
                           className={staveMode === "tab" ? "active" : ""}
+                          aria-pressed={staveMode === "tab"}
                           onClick={() => setStaveMode("tab")}
                         >
                           仅四线谱
@@ -4291,8 +4546,8 @@ export default function App() {
               <div className="loop-pill-anchor">
                 <div className="loop-pill" role="status" aria-live="polite">
                   <span>
-                    循环 小节 {displayLoop.startBar + 1}–{displayLoop.endBar + 1} ·{" "}
-                    {displayLoop.endBar - displayLoop.startBar + 1} 小节
+                    循环：第 {displayLoop.startBar + 1}–{displayLoop.endBar + 1} 小节 ·{" "}
+                    共 {displayLoop.endBar - displayLoop.startBar + 1} 小节
                   </span>{" "}
                   <button
                     type="button"
@@ -4311,7 +4566,7 @@ export default function App() {
               <div className="empty">
                 {pendingFile ? (
                   <p className="pending-note">
-                    已选择 “{pendingFile.name}”，点上方「开始转谱」后开始处理。
+                    已选择「{pendingFile.name}」，点上方「开始转谱」后开始处理。
                   </p>
                 ) : busy ? (
                   <p className="pending-note">流程进行中，完成后自动显示乐谱。</p>
@@ -4324,9 +4579,7 @@ export default function App() {
                     </div>
                     <p className="eyebrow">LOCAL TRANSCRIPTION</p>
                     <h2>导入一首歌，先出贝斯草稿</h2>
-                    <p className="hero-detail">
-                      mp3 / wav / flac · 长音频自动分段
-                    </p>
+                    <p className="hero-detail">本地处理 · 音频不上传</p>
                     <button
                       className="primary hero-button"
                       type="button"
@@ -4334,7 +4587,6 @@ export default function App() {
                     >
                       选择音频
                     </button>
-                    <p className="hero-hint">或把文件拖到左侧“拖入音频”区域</p>
                   </div>
                 )}
               </div>
@@ -4357,7 +4609,7 @@ export default function App() {
                 <p className="eyebrow">TRASH</p>
                 <h2>垃圾桶</h2>
                 <p className="log-modal-sub">
-                  逻辑删除的任务会保留项目文件，恢复后可以直接继续使用。
+                  移入垃圾桶的任务会保留项目文件，恢复后可以直接继续使用。
                 </p>
               </div>
               <button type="button" onClick={() => setTrashOpen(false)}>
@@ -4373,7 +4625,7 @@ export default function App() {
                       <span>
                         {STATUS_LABEL[item.status] ?? item.status}
                         {item.trashedAt
-                          ? ` · 删除于 ${new Date(item.trashedAt * 1000).toLocaleString()}`
+                          ? ` · 删除于 ${formatJobTime(item.trashedAt)}`
                           : ""}
                       </span>
                     </div>
@@ -4391,7 +4643,7 @@ export default function App() {
               )}
             </div>
             <div className="trash-modal-foot">
-              <span className="panel-hint">{trashJobs.length} 个逻辑删除任务</span>
+              <span className="panel-hint">{trashJobs.length} 个已移入垃圾桶的任务</span>
               <button
                 type="button"
                 className="danger"
@@ -4418,9 +4670,9 @@ export default function App() {
             <h2>切换为 4 弦谱？</h2>
             <p className="confirm-copy">
               当前谱面有 {confirmTuning.dropped} 个音符位于五弦低音 B 弦 0–4
-              品，切换为四弦后无法演奏，将移除这些音符并把所在拍转为休止符。
+              品，切换为四弦后无法演奏，将移除这些音符；所在拍没有其他音时会转为休止符。
               {confirmTuning.moved > 0
-                ? ` 另有 ${confirmTuning.moved} 个音符会移到四弦低音 E 弦（品位降低 5，音高不变）。`
+                ? ` 另有 ${confirmTuning.moved} 个音符会移到四弦低音 E 弦（品位降低 5 品，音高不变）。`
                 : ""}
               切换后会立即保存到当前项目。
             </p>
@@ -4479,7 +4731,7 @@ export default function App() {
             summary: stemMenuSummary,
             mixerVisible: stemMixerVisible,
             originalKeyNote:
-              originalKey && keyShift !== 0
+              originalKey && originalKey !== currentKey
                 ? `分轨试听保持原调 ${originalKeyLabel}`
                 : null,
             onToggleMixer: setStemMixerVisible,

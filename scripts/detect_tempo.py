@@ -5,7 +5,7 @@ Usage:
   .venv/bin/python scripts/detect_tempo.py song.mp3 -o tempo.json
 
 The model checkpoint is loaded from, in order:
-  1. --checkpoint / XBASS_BEAT_CHECKPOINT (local path or URL)
+  1. --checkpoint / XBASS_BEAT_CHECKPOINT (local file path)
   2. the Hugging Face cache (MuScriptor/assets, honoring HF_ENDPOINT)
   3. Beat This!'s official download name ("final0")
 
@@ -33,22 +33,10 @@ BEAT_FILE = "beat_this-final0.ckpt"
 def _cached_checkpoint() -> Path | None:
     """Return an already-downloaded checkpoint without touching the network.
 
-    Older builds called ``hf_hub_download`` on every job, which still performed
-    a Hub request even when the file was cached. Resolve the cache first so the
-    pipeline never depends on the network (or Hugging Face's egress quota) once
-    the checkpoint is on disk.
+    Do not import ``huggingface_hub`` here: its offline flag is read at import
+    time, and importing it before the download path would freeze
+    ``HF_HUB_OFFLINE=1`` even after we clear it.
     """
-    try:
-        from huggingface_hub import try_to_load_from_cache
-
-        cached = try_to_load_from_cache(BEAT_REPO, BEAT_FILE)
-        if isinstance(cached, str):
-            path = Path(cached)
-            if path.is_file():
-                return path
-    except Exception:  # noqa: BLE001 - fall back to a manual cache scan
-        pass
-
     roots: list[Path] = []
     hf_home = os.environ.get("HF_HOME")
     roots.append(
@@ -86,11 +74,10 @@ def resolve_checkpoint(explicit: str | None) -> str:
 
     # Only missing checkpoints hit the network. The official JKU host can be
     # very slow from some networks, so prefer the mirrored checkpoint used by
-    # MuScriptor, cached under the project's HF_HOME.
+    # MuScriptor, cached under the project's HF_HOME. Clear the offline flag
+    # before the first huggingface_hub import: it is latched at import time.
     endpoint = os.environ.get("HF_ENDPOINT") or "https://hf-mirror.com"
     try:
-        # _worker_env may set HF_HUB_OFFLINE once the Dettato weights are cached;
-        # clear it before importing the Hub so this one-time download can run.
         os.environ.pop("HF_HUB_OFFLINE", None)
         from huggingface_hub import hf_hub_download
 
@@ -146,7 +133,7 @@ def summarize(beats: np.ndarray, downbeats: np.ndarray) -> dict:
     residual = float(np.median(np.abs(intervals - period)))
     return {
         "bpm": round(bpm, 3),
-        "bpmRounded": int(round(bpm)),
+        "bpmRounded": int(bpm + 0.5),
         "beatPeriod": round(period, 6),
         "beatCount": int(len(beats)),
         "downbeatCount": int(len(downbeats)),

@@ -216,8 +216,16 @@ def maybe_hf_offline(bass_only: bool = False) -> None:
     names = ("dettato", "dettato-evidence")
     if not bass_only:
         names = names + ("dettato-grouper", "dettato-drums")
-    if all((hub / f"models--kobimusic--{name}").is_dir() for name in names):
+    if all(_repo_cached(hub, f"models--kobimusic--{name}") for name in names):
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+
+def _repo_cached(hub: Path, repo_dir: str) -> bool:
+    """True only when a snapshot actually contains the weight file."""
+    for snapshot in (hub / repo_dir).glob("snapshots/*"):
+        if (snapshot / "model.safetensors").is_file():
+            return True
+    return False
 
 
 def audio_seconds(path: Path) -> float:
@@ -248,8 +256,9 @@ def chunk_starts(total: float, chunk: float, overlap: float) -> list[float]:
         start += step
 
     # Avoid a tiny final sliver (e.g. the last 4 s of a song) that costs a full
-    # model pass for almost no audio.
-    min_tail = max(12.0, min(30.0, chunk * 0.25))
+    # model pass for almost no audio. Never pull the last start back further
+    # than ``chunk`` seconds, otherwise the final audio tail is left uncovered.
+    min_tail = min(chunk, max(12.0, min(30.0, chunk * 0.25)))
     if len(starts) > 1 and total - starts[-1] < min_tail:
         starts[-1] = max(starts[-2] + 1.0, total - min_tail)
     return starts
@@ -258,75 +267,87 @@ def chunk_starts(total: float, chunk: float, overlap: float) -> list[float]:
 # --------------------------------------------------------------------------- merge chunks
 
 
-def _dedupe_notes(notes: np.ndarray) -> np.ndarray:
-    """Remove notes duplicated in the overlap of two neighbouring chunks.
-
-    A duplicate has the same pitch and an onset within 120 ms. The longer note
-    wins; velocity is taken from the louder version.
-    """
-    if len(notes) == 0:
-        return notes.reshape(0, 4)
-    notes = notes[np.argsort(notes[:, 0], kind="stable")]
-    kept: list[np.ndarray] = []
-    for note in notes:
-        duplicate = False
-        for idx in range(len(kept) - 1, max(-1, len(kept) - 8), -1):
-            prev = kept[idx]
-            if int(prev[2]) == int(note[2]) and abs(float(prev[0]) - float(note[0])) <= 0.12:
-                if (note[1] - note[0]) > (prev[1] - prev[0]):
-                    kept[idx] = note.copy()
-                else:
-                    prev[1] = max(prev[1], note[1])
-                    prev[3] = max(prev[3], note[3])
-                duplicate = True
-                break
-        if not duplicate:
-            kept.append(note.copy())
-    return np.asarray(kept, dtype=np.float64).reshape(-1, 4)
-
-
-def _chunk_owned_notes(
+def _merge_chunk_notes(
     chunks: list[tuple[np.ndarray, float, float]],
 ) -> np.ndarray:
-    """Keep each overlapping note from the chunk that saw it furthest from an edge.
+    """Merge notes from overlapping chunks without losing real detections.
 
-    Model predictions degrade near a chunk boundary. In the overlap between two
-    chunks both may report the same physical note with different pitches; the
-    old merge kept both and the downstream monophonic parser picked the lower
-    pitch, systematically turning boundary conflicts into wrong bass notes.
-    Instead, assign an onset to the covering chunk whose window has the larger
-    margin on both sides (the midpoint of the overlap). Notes from the other
-    chunk at that onset are dropped, not silently merged.
+    Duplicates are matched only across *different* chunks, within a short
+    onset tolerance, and only when the same pitch is reported by both. Notes
+    that a single chunk detected are always kept, even near an edge. For a
+    same-onset pitch conflict across chunks, the chunk farther from its edge
+    wins; otherwise the first detection stays and the duplicate extends its
+    duration/velocity conservatively. Notes inside one chunk are never merged,
+    so fast repeated plucks survive.
     """
-    if len(chunks) < 2:
-        return np.concatenate([notes for notes, _, _ in chunks], axis=0)
-
-    owned: list[np.ndarray] = []
-    for ci, (notes, start, end) in enumerate(chunks):
-        if len(notes) == 0:
-            continue
-        keep = np.ones(len(notes), dtype=bool)
-        for ni, note in enumerate(notes):
-            t = float(note[0])
-            margin = min(t - start, end - t)
-            best = ci
-            best_margin = margin
-            for cj, (_, ostart, oend) in enumerate(chunks):
-                if cj == ci or t < ostart or t > oend:
-                    continue
-                other_margin = min(t - ostart, oend - t)
-                # Strictly better margin wins; ties stay with the earlier chunk
-                # (deterministic and keeps the first chunk's lead-in intact).
-                if other_margin > best_margin + 1e-6:
-                    best = cj
-                    best_margin = other_margin
-            if best != ci:
-                keep[ni] = False
-        if np.any(keep):
-            owned.append(notes[keep])
-    if not owned:
+    if not chunks:
         return np.empty((0, 4), dtype=np.float64)
-    return np.concatenate(owned, axis=0)
+    if len(chunks) == 1:
+        return np.asarray(chunks[0][0], dtype=np.float64).copy()
+
+    tolerance = 0.05
+    tagged: list[tuple[float, int, float, np.ndarray]] = []
+    for ci, (notes, start, end) in enumerate(chunks):
+        for raw in np.asarray(notes, dtype=np.float64):
+            note = raw.copy()
+            t = float(note[0])
+            margin = min(t - float(start), float(end) - t)
+            tagged.append((t, ci, margin, note))
+    tagged.sort(key=lambda item: (item[0], item[1]))
+
+    merged: list[dict[str, Any]] = []
+    for t, ci, margin, note in tagged:
+        pitch = int(note[2])
+        match_idx: int | None = None
+        conflict_idx: int | None = None
+        for idx in range(len(merged) - 1, -1, -1):
+            entry = merged[idx]
+            if t - entry["t"] > tolerance:
+                break
+            if ci in entry["chunks"]:
+                continue
+            if pitch == entry["pitch"]:
+                match_idx = idx
+                break
+            if conflict_idx is None:
+                conflict_idx = idx
+
+        if match_idx is not None:
+            entry = merged[match_idx]
+            prev = entry["note"]
+            prev_dur = float(prev[1] - prev[0])
+            note_dur = float(note[1] - note[0])
+            velocity = max(float(prev[3]), float(note[3]))
+            entry["chunks"].add(ci)
+            if note_dur > prev_dur:
+                note[3] = velocity
+                entry["note"] = note
+            else:
+                prev[1] = max(float(prev[1]), float(note[1]))
+                prev[3] = velocity
+            continue
+
+        if conflict_idx is not None:
+            entry = merged[conflict_idx]
+            entry["chunks"].add(ci)
+            if margin > entry["margin"] + 1e-6:
+                entry.update(t=t, pitch=pitch, margin=margin, note=note)
+            continue
+
+        merged.append(
+            {
+                "t": t,
+                "pitch": pitch,
+                "margin": margin,
+                "note": note,
+                "chunks": {ci},
+            }
+        )
+
+    if not merged:
+        return np.empty((0, 4), dtype=np.float64)
+    merged.sort(key=lambda entry: float(entry["note"][0]))
+    return np.asarray([entry["note"] for entry in merged], dtype=np.float64)
 
 
 def merge_results(results: list[tuple[Any, float]], total_seconds: float, source: str):
@@ -353,7 +374,7 @@ def merge_results(results: list[tuple[Any, float]], total_seconds: float, source
 
     tracks: list[Any] = []
     for (name, program, is_drum), chunks in merged.items():
-        notes = _dedupe_notes(_chunk_owned_notes(chunks))
+        notes = _merge_chunk_notes(chunks)
         if len(notes):
             tracks.append(Track(name, program, notes, is_drum=is_drum))
     tracks.sort(key=lambda t: (bool(t.is_drum), t.name))
@@ -677,5 +698,15 @@ if __name__ == "__main__":
         raise
     except BaseException as exc:  # noqa: BLE001 - worker boundary
         traceback.print_exc()
-        emit("error", message=f"{type(exc).__name__}: {exc}")
+        message = f"{type(exc).__name__}: {exc}"
+        if (
+            type(exc).__name__ in {"AudioError", "LibsndfileError"}
+            or "Unspecified internal error" in str(exc)
+            or "cannot read this file" in str(exc)
+        ):
+            message = (
+                "无法读取音频文件：文件可能已损坏或不完整，"
+                f"请用 ffmpeg 重新转码后再上传（{message}）"
+            )
+        emit("error", message=message)
         raise SystemExit(1)

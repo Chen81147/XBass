@@ -23,7 +23,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   },
   {
     id: "trackPlayPause",
-    label: "音轨播放 / 暂停",
+    label: "分轨试听播放 / 暂停",
     description: "切换分轨试听播放与暂停",
     defaultKey: "KeyT",
   },

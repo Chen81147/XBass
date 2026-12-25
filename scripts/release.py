@@ -101,6 +101,7 @@ COMMON_PACKAGES = CORE_PACKAGES + [
 SCRIPTS = [
     "launch_app.py",
     "components.py",
+    "xbass_logging.py",
     "device_utils.py",
     "detect_device.py",
     "detect_tempo.py",
@@ -329,9 +330,22 @@ def prepare_models(payload: Path) -> None:
     log(f"models: {count} snapshot(s), {dir_size(dest) // (1024 * 1024)} MB")
 
 
-def prepare_frontend(payload: Path, variant: str = "slim") -> None:
-    run(["npm", "run", "build"], cwd=ROOT / "app" / "web")
-    dist = ROOT / "app" / "web" / "dist"
+def prepare_frontend(payload: Path, build_version: str, variant: str = "slim") -> None:
+    web_root = ROOT / "app" / "web"
+    build_env = os.environ.copy()
+    build_env["XBASS_BUILD_VERSION"] = build_version
+    run(["npm", "run", "build"], cwd=web_root, env=build_env)
+    # The browser bundle and the headless GP7 exporter both stamp the version
+    # into exported scores/PDFs.  Keep them on the same build version even when
+    # --version overrides package.json.
+    pkg_data = json.loads((web_root / "package.json").read_text("utf-8"))
+    pkg_data["version"] = build_version
+    web_dest = payload / "app" / "web"
+    web_dest.mkdir(parents=True, exist_ok=True)
+    (web_dest / "package.json").write_text(
+        json.dumps(pkg_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    dist = web_root / "dist"
     if not (dist / "index.html").is_file():
         raise SystemExit("frontend build did not produce dist/index.html")
     shutil.copytree(dist, payload / "app" / "web" / "dist", dirs_exist_ok=True)
@@ -355,10 +369,16 @@ def prepare_frontend(payload: Path, variant: str = "slim") -> None:
             if not source.is_file():
                 raise SystemExit(f"alphaTab asset missing: {source}")
             shutil.copy2(source, alpha_dest / "dist" / name)
-    web_scripts = payload / "app" / "web" / "scripts"
+    # The headless exporter reads fflate from node_modules; slim otherwise only
+    # carries alphaTab, so copy the tiny package explicitly.
+    fflate = web_root / "node_modules" / "fflate"
+    if not (fflate / "package.json").is_file():
+        raise SystemExit("node_modules/fflate is missing; run npm install")
+    shutil.copytree(fflate, web_dest / "node_modules" / "fflate", dirs_exist_ok=True)
+    web_scripts = web_dest / "scripts"
     web_scripts.mkdir(parents=True, exist_ok=True)
     shutil.copy2(
-        ROOT / "app" / "web" / "scripts" / "alphatex-to-gp7.mjs",
+        web_root / "scripts" / "alphatex-to-gp7.mjs",
         web_scripts / "alphatex-to-gp7.mjs",
     )
 
@@ -368,7 +388,7 @@ def assemble_payload(target: str, build_version: str, variant: str = "slim") -> 
     shutil.rmtree(payload, ignore_errors=True)
     payload.mkdir(parents=True)
 
-    prepare_frontend(payload, variant)
+    prepare_frontend(payload, build_version, variant)
     prepare_runtime(payload, target)
     prepare_python_packages(payload, target, variant)
     if variant == "offline":
@@ -649,7 +669,7 @@ README_WIN = """XBass 使用说明
 1. 解压整个文件夹到可写位置（桌面、文档都可以），不要放在 C:\\Program Files。
 2. 双击 XBass.cmd 启动；浏览器会打开一个没有地址栏的 XBass 窗口。
 3. 首次启动需要在网页里安装运行组件：
-   · CPU 模式约下载 550MB，NVIDIA CUDA 模式约 2.6GB；
+   · CPU 模式约下载 560MB，NVIDIA CUDA 模式约 2.4GB；
    · 检测到 NVIDIA 显卡时默认选中 CUDA，可手动切到 CPU；
    · 安装期间保持联网，完成后即可离线使用。
 4. 如果 Windows 提示“已保护你的电脑”，点“更多信息 → 仍要运行”。
@@ -670,7 +690,9 @@ README_MAC = """XBass 使用说明
 最低系统版本：macOS 14。
 
 1. 把 XBass 拖进 Applications（或任意可写文件夹）。
-2. 第一次打开：右键 XBass → 打开 → 再点“打开”。
+2. 第一次打开：先右键 XBass → 打开 → 再点“打开”。
+   如果系统没有给出“打开”选项（macOS 15 及以上），前往
+   系统设置 → 隐私与安全性 → 安全性，在底部点击“仍要打开”。
    未签名应用直接双击会被 macOS 拦住，这是正常现象。
 3. 浏览器会打开一个没有地址栏的 XBass 窗口。
 4. 首次启动需要在网页里安装运行组件（约下载 550MB），
@@ -685,8 +707,8 @@ README_MAC = """XBass 使用说明
    lsof -ti tcp:8000-8004 | xargs kill 2>/dev/null
 
 7. 升级：把新版本拖进 Applications 覆盖即可；新版首次打开会自动重启旧后台，
-   让新代码生效，并刷新一次 macOS 图标缓存。若启动台仍显示旧图标，稍等片刻
-   或重新打开启动台即可。
+   让新代码生效。若启动台仍显示旧图标，打开首选项 → 关于，点击图标下方的
+   刷新按钮；仍不生效时可注销后重新登录。
 """
 
 
@@ -860,6 +882,45 @@ def _read(url: str, timeout: float = 2.0) -> str | None:
         return None
 
 
+def check_node_gp7(
+    payload: Path, home: Path, env: dict[str, str], node: Path | None = None
+) -> None:
+    """Run the packaged headless exporter and verify the GP7 footer landed."""
+    node_bin = node or shutil.which("node")
+    if not node_bin:
+        raise SystemExit("node is required to smoke-test the packaged GP7 exporter")
+    tex = home / "smoke.alphatex"
+    tex.write_text(
+        '\\title "Smoke" \\artist "XBass" . \\tempo 120 \\ts 4 4 \\ks cmajor\n'
+        ":4 0.6 3.3 8.3 8.3\n",
+        encoding="utf-8",
+    )
+    gp = home / "smoke.gp"
+    subprocess.run(
+        [
+            str(node_bin),
+            str(payload / "app" / "web" / "scripts" / "alphatex-to-gp7.mjs"),
+            str(tex),
+            str(gp),
+        ],
+        cwd=payload / "app" / "web",
+        env=env,
+        check=True,
+        timeout=120,
+    )
+    if not gp.is_file() or gp.stat().st_size < 100:
+        raise SystemExit("node GP7 export produced no file")
+    import zipfile
+
+    with zipfile.ZipFile(gp) as archive:
+        names = set(archive.namelist())
+        if "Content/BinaryStylesheet" not in names:
+            raise SystemExit("node GP7 export missing BinaryStylesheet")
+        gpif = archive.read("Content/score.gpif").decode("utf-8", errors="replace")
+        if "PageFooter" not in gpif or "GPVersion>7<" not in gpif:
+            raise SystemExit("node GP7 export missing GP7 footer")
+
+
 def smoke_mac(payload: Path, variant: str = "slim") -> None:
     log(f"smoke test (backend + static + model load, {variant})")
     home = WORK / "smoke-home"
@@ -923,6 +984,7 @@ def smoke_mac(payload: Path, variant: str = "slim") -> None:
             subprocess.run(
                 [str(python), "-c", code], cwd=payload, env=env, check=True, timeout=120
             )
+            check_node_gp7(payload, home, env)
         else:
             checks = {
                 "demucs": (
@@ -951,26 +1013,7 @@ def smoke_mac(payload: Path, variant: str = "slim") -> None:
                     timeout=600,
                 )
 
-            tex = home / "smoke.alphatex"
-            tex.write_text(
-                '\\title "Smoke" \\artist "XBass" . \\tempo 120 \\ts 4 4 \\ks cmajor\n'
-                ":4 0.6 3.3 8.3 8.3\n",
-                encoding="utf-8",
-            )
-            gp = home / "smoke.gp"
-            subprocess.run(
-                [
-                    str(payload / "bin" / "node"),
-                    str(payload / "app" / "web" / "scripts" / "alphatex-to-gp7.mjs"),
-                    str(tex),
-                    str(gp),
-                ],
-                cwd=payload / "app" / "web",
-                check=True,
-                timeout=120,
-            )
-            if not gp.is_file() or gp.stat().st_size < 100:
-                raise SystemExit("node GP7 export produced no file")
+            check_node_gp7(payload, home, env, node=payload / "bin" / "node")
     finally:
         proc.terminate()
         try:
