@@ -193,17 +193,33 @@ xbass/
 
 ## 开发与测试
 
-仓库没有 jest / pytest / eslint。按改动类型选择验证强度：纯前端样式 / 布局只跑
-`typecheck + build`；涉及转录、播放、alphaTab、文件接口或任务流程时再跑 E2E。
+仓库没有 jest / pytest / eslint；脚本与后端有基于标准库 `unittest` 的测试（`tests/`，不引入新依赖）。
+按改动类型选择验证强度：纯前端样式 / 布局只跑 `typecheck + build`；涉及转录、播放、alphaTab、
+文件接口或任务流程时再跑回归测试与 E2E。
 
 ```bash
 # 前端类型检查 / 构建
 cd app/web && npm run typecheck && npm run build
 
+# 脚本回归测试（根 .venv：midi_to_alphatex / detect_tempo / recognize_chords）
+.venv/bin/python -m unittest discover -s tests
+
+# 后端辅助函数（app/backend/.venv）
+app/backend/.venv/bin/python -m unittest tests.test_backend_helpers
+
 # 后端与脚本语法检查
 app/backend/.venv/bin/python -m py_compile app/backend/main.py
 .venv/bin/python -m py_compile scripts/separate_worker.py scripts/dettato_worker.py scripts/midi_to_alphatex.py scripts/detect_tempo.py scripts/dev.py scripts/launch_app.py
 ```
+
+生成谱与参考 GP 的音符级对比（音高 + 起音，输出 P/R/F1 与平均起音误差）：
+
+```bash
+.venv/bin/python scripts/evaluate_against_gp.py path/to/bass.alphatex \
+  "/path/to/reference.gp" --auto-shift --max-bars 12 --tolerance 0.2
+```
+
+更多分轨/记谱评测背景见 [SEPARATION_BENCHMARK.md](SEPARATION_BENCHMARK.md)。
 
 E2E 需要前后端都已启动，并准备本地测试素材：
 
@@ -223,4 +239,4 @@ cd app/web && E2E_PROJECT=<项目文件夹名> node scripts/editor-e2e.mjs  # �
 
 - [API](API.md)
 - [打包说明](PACKAGING.md)
-- [更新日志](changelog/V1.0.4.md)
+- [更新日志](changelog/)

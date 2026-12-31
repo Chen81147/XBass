@@ -12,7 +12,10 @@ MIDI (all conservative: ambiguous cases stay plain notes):
     substantial notes with an off-grid arrival become a shift slide -> {sl}
   - ornaments: a very short note glued to a long main note -> grace beat {gr}
   - ghost / dead notes from the song's own velocity distribution -> {g} / {x}
-Quantization runs on a 32nd-note grid so ornaments shorter than a 16th survive.
+Quantization runs on a 24-ticks-per-quarter timeline: straight songs snap to
+the 16th grid while triplet/swing songs (detected from onset fit, overridable
+with --feel) snap to the triplet-eighth grid and emit alphaTex {tu 3} beats.
+Ornaments keep the finer 32nd / triplet-16th resolution so they survive.
 
 Usage:
   uv run --python 3.11 --with mido python scripts/midi_to_alphatex.py \
@@ -1037,11 +1040,13 @@ def recover_audio_onsets(
             return times[i]
         return times[i] + (times[i + 1] - times[i]) * (pos - indices[i]) / span
 
-    min_pos = math.floor(min(grid.position(n.start) for n in notes) * 4) / 4
-    max_pos = max(grid.position(max(n.end, n.raw_end)) for n in notes) + 0.25
+    step = grid.snap_units / float(grid.units_per_beat)
+    min_pos = math.floor(min(grid.position(n.start) for n in notes) / step) * step
+    max_pos = max(grid.position(max(n.end, n.raw_end)) for n in notes) + step
     slot = min_pos
     candidates: list[dict] = []
-    while slot <= max_pos:
+    index = 0
+    while slot <= max_pos + 1e-9:
         t = grid_time(slot)
         if all(abs(n.start - t) >= 0.09 for n in notes) and not any(
             n.start < t - 0.04 and max(n.end, n.raw_end) > t + 0.07 for n in notes
@@ -1055,7 +1060,8 @@ def recover_audio_onsets(
                 ratio = rpost / max(rpre, 1e-4)
                 if ratio >= 2.0 and rpost >= 0.022:
                     candidates.append({"pos": slot, "t": t})
-        slot = round(slot + 0.25, 6)
+        index += 1
+        slot = min_pos + index * step
 
     if not candidates:
         return notes, 0
@@ -1247,9 +1253,27 @@ def assign_fret(
     return result
 
 
-# Lengths are tracked in 32nd-note units (8 per beat) so that ornaments and
-# anything shorter than a 16th survive quantization instead of being flattened.
-TEX_DUR32 = {32: 1, 16: 2, 8: 4, 4: 8, 2: 16, 1: 32}
+# Score time is tracked in ticks where a quarter note is UNITS_PER_QUARTER
+# ticks. 24 is divisible by 8 (binary 32nd notes are 3 ticks) and by 3, so the
+# same integer timeline expresses both straight 16th/32nd subdivisions and
+# eighth-note triplets/swing (a triplet eighth is 8 ticks). Ornaments can keep
+# 32nd (3 ticks) or triplet-16th (4 ticks) resolution instead of being flattened.
+UNITS_PER_QUARTER = 24
+UNITS_PER_32ND = 3
+# Normal quantization steps per feel: straight 16th (6 ticks) and triplet
+# eighth (8 ticks). Explicit ornaments keep the finer step next to them.
+BINARY_SNAP = 6
+BINARY_FINE = 3
+TERNARY_SNAP = 8
+TERNARY_FINE = 4
+
+
+def bar_units_for(time_signature: tuple[int, int]) -> int:
+    """Bar length in ticks for a supported time signature (0 if invalid)."""
+    beats, unit = time_signature
+    if beats <= 0 or unit <= 0 or (beats * 96) % unit != 0:
+        return 0
+    return int(beats * 96 // unit)
 
 # Articulation heuristics. All deliberately conservative: an ambiguous case
 # stays a plain note rather than a wrong symbol.
@@ -1266,42 +1290,66 @@ GHOST_RATIO = 0.55        # velocity this fraction below the median = ghost note
 DEAD_RATIO = 0.45         # even quieter + short = dead (muted) note
 
 
-# Plain and dotted note values in 32nd-note units. Dotted values are emitted
-# as a single alphaTex beat with the `{d}` beat effect (e.g. 1.5 beats ->
-# "4{d}") instead of a tied quarter+eighth. That matches how a bass part is
-# normally engraved and keeps playback/phrasing in one note event.
-_DURATION_VALUES: list[tuple[int, str, int]] = [
-    (32, "1", 0),
-    (24, "2", 1),
-    (16, "2", 0),
-    (12, "4", 1),
-    (8, "4", 0),
-    (6, "8", 1),
-    (4, "8", 0),
-    (3, "16", 1),
-    (2, "16", 0),
-    (1, "32", 0),
+# Note values in ticks (quarter = 24). Dotted values are emitted as a single
+# alphaTex beat with the `{d}` beat effect (e.g. 1.5 beats -> "4{d}") instead
+# of a tied quarter+eighth. Triplet values carry `{tu 3}`: 8 ticks is a triplet
+# eighth, 16 a triplet quarter, 4/2 the finer triplet subdivisions. They are
+# listed after the straight values of the same size so a plain value always
+# wins when both fit; tuplets only appear for lengths straight notes cannot
+# express (e.g. 8, 16, 20=16+4, 32=24+8).
+_DURATION_VALUES: list[tuple[int, str, int, bool]] = [
+    (96, "1", 0, False),
+    (72, "2", 1, False),
+    (48, "2", 0, False),
+    (36, "4", 1, False),
+    (24, "4", 0, False),
+    (18, "8", 1, False),
+    (16, "4", 0, True),
+    (12, "8", 0, False),
+    (9, "16", 1, False),
+    (8, "8", 0, True),
+    (6, "16", 0, False),
+    (4, "16", 0, True),
+    (3, "32", 0, False),
+    (2, "32", 0, True),
 ]
 
 
-def split_durations(n32: int) -> list[tuple[int, str, int]]:
-    """Decompose a length in 32nd units into plain/dotted note values.
+def split_durations(n32: int) -> list[tuple[int, str, int, bool]]:
+    """Decompose a length in ticks into plain/dotted/triplet note values.
 
-    Greedy largest-first yields a single dotted value for all common lengths
-    (3 beats, 1.5 beats, 0.75 beat, 0.375 beat), and falls back to tied plain
-    values for unusual remainders.
+    Greedy largest-first yields a single dotted value for all common straight
+    lengths (3 beats, 1.5 beats, 0.75 beat, 0.375 beat), a triplet value for
+    triplet lengths, and falls back to tied values for unusual remainders.
+    Every reachable length is an exact sum of the returned chunks.
     """
-    out: list[tuple[int, str, int]] = []
+    out: list[tuple[int, str, int, bool]] = []
     remaining = int(n32)
     while remaining > 0:
-        for units, token, dots in _DURATION_VALUES:
-            if units <= remaining:
-                out.append((units, token, dots))
-                remaining -= units
-                break
+        for units, token, dots, tuplet in _DURATION_VALUES:
+            if units > remaining:
+                continue
+            # Do not spend an odd value on an even remainder: everything left
+            # would be odd and cannot be assembled from the remaining values.
+            if remaining % 2 == 0 and units % 2 == 1:
+                continue
+            out.append((units, token, dots, tuplet))
+            remaining -= units
+            break
         else:
             break
     return out
+
+
+def _beat_effect(dots: int, tuplet: bool) -> str:
+    names: list[str] = []
+    if dots == 1:
+        names.append("d")
+    elif dots == 2:
+        names.append("dd")
+    if tuplet:
+        names.append("tu 3")
+    return "{" + " ".join(names) + "}" if names else ""
 
 
 def _round_u(value: float) -> int:
@@ -1346,17 +1394,14 @@ def emit_note(row: dict, n32: int, crosses_bar: bool) -> list[str]:
             names.append(slide_out)
         return "{" + " ".join(names) + "}" if names else ""
 
-    def beat_effects(dots: int) -> str:
-        return "{d}" if dots == 1 else "{dd}" if dots == 2 else ""
-
     fret, string = row["fret"], row["string"]
     parts = []
-    for idx, (_, duration, dots) in enumerate(chunks):
+    for idx, (_, duration, dots, tuplet) in enumerate(chunks):
         if idx == 0 and not row.get("tied"):
             token = f"{fret}.{string}"
             token += note_effects(idx)
             token += f".{duration}"
-            token += beat_effects(dots)
+            token += _beat_effect(dots, tuplet)
             parts.append(token)
         else:
             # alphaTex ties: "-.<string>.<duration>" (the fret is implied by
@@ -1365,7 +1410,7 @@ def emit_note(row: dict, n32: int, crosses_bar: bool) -> list[str]:
             token = f"-.{string}"
             token += note_effects(idx)
             token += f".{duration}"
-            token += beat_effects(dots)
+            token += _beat_effect(dots, tuplet)
             parts.append(token)
     return parts
 
@@ -1380,8 +1425,8 @@ def emit_grace(row: dict) -> str:
 
 def emit_rest(n32: int) -> list[str]:
     out: list[str] = []
-    for _, token, dots in split_durations(n32):
-        out.append(f"r.{token}" + ("{d}" if dots == 1 else "{dd}" if dots == 2 else ""))
+    for _, token, dots, tuplet in split_durations(n32):
+        out.append(f"r.{token}" + _beat_effect(dots, tuplet))
     return out
 
 
@@ -1754,7 +1799,7 @@ def detect_articulations(
         return (
             (grid.position(note.end) - grid.position(note.start))
             * grid.units_per_beat
-            / 8.0
+            / float(UNITS_PER_QUARTER)
         )
 
     # 1. Short-note runs in front of a long note: ornaments, and the pitch
@@ -1846,7 +1891,8 @@ def detect_articulations(
         if beats(a_note) < ORNAMENT_MAX or beats(b_note) < ORNAMENT_MAIN:
             continue
         units = grid.position(b_note.start) * grid.units_per_beat
-        off = min(units - math.floor(units), math.ceil(units) - units) / 8.0
+        fine = getattr(grid, "fine_units", BINARY_FINE)
+        off = abs(units - round(units / fine) * fine) / float(UNITS_PER_QUARTER)
         if off <= SLIDE_OFF_GRID:
             # An arrival on the grid is a normal pluck; leave it alone.
             continue
@@ -1912,18 +1958,68 @@ def detect_articulations(
     return pairs, counts
 
 
+FEEL_TERNARY_RATIO = 0.55   # ternary grid must fit clearly better than binary
+FEEL_MIN_NOTES = 24
+
+
+def detect_rhythm_feel(
+    notes: list[Note],
+    grid: "BeatGrid",
+    time_signature: tuple[int, int] = DEFAULT_TIME_SIGNATURE,
+) -> tuple[str, dict[str, float]]:
+    """Choose between the straight 16th grid and the triplet/swing grid.
+
+    Both grids agree on every beat and on the half-beat, so only the offbeat
+    onsets tell them apart: a swung/triplet song lands on 1/3 and 2/3 of the
+    beat, a straight song on 1/4 and 3/4. The mean squared distance of every
+    onset to each grid is compared; the ternary grid is chosen only when it
+    fits clearly better (ratio <= FEEL_TERNARY_RATIO), so straight songs and
+    ambiguous/loose transcriptions stay on the existing 16th grid.
+    """
+    info = {"binaryMse": 0.0, "ternaryMse": 0.0, "ratio": 1.0, "notes": float(len(notes))}
+    if len(notes) < FEEL_MIN_NOTES or time_signature[1] != 4:
+        return "binary", info
+    quarter_per_grid_beat = grid.units_per_beat / float(UNITS_PER_QUARTER)
+    fracs: list[float] = []
+    for note in notes:
+        pos = grid.position(note.start) * quarter_per_grid_beat
+        fracs.append(pos - math.floor(pos))
+
+    def mse(step: float) -> float:
+        total = 0.0
+        for f in fracs:
+            x = f / step
+            d = abs(x - round(x)) * step
+            total += d * d
+        return total / len(fracs)
+
+    mse_binary = mse(0.25)
+    mse_ternary = mse(1.0 / 3.0)
+    ratio = mse_ternary / mse_binary if mse_binary > 1e-12 else 1.0
+    info.update({"binaryMse": mse_binary, "ternaryMse": mse_ternary, "ratio": ratio})
+    if mse_ternary <= FEEL_TERNARY_RATIO * mse_binary:
+        return "ternary", info
+    return "binary", info
+
+
 def quantize_rows(
     pairs: list[tuple[Note, tuple[int, int]]],
     grid: "BeatGrid",
     counts: dict[str, int] | None = None,
+    feel: str | None = None,
 ) -> list[dict]:
     """Snap every note onto the song's own beat grid.
 
-    Normal notes stay on the 16th grid with at least a 16th-note duration so
+    Normal notes stay on the 16th grid (or, when the song's feel is ternary,
+    on the triplet-eighth grid) with at least one grid step of duration so
     Dettato's 70-90ms blips cannot litter the score with 32nd notes and
     rests. Only explicit ornaments (grace notes, hammer/pull-offs and slides)
-    may keep the 32nd grid when they are genuinely shorter than a 16th.
+    may keep the finer grid (32nd or triplet-16th) when they are genuinely
+    shorter than the normal step.
     """
+    ternary = (feel or getattr(grid, "feel", "binary")) == "ternary"
+    snap = TERNARY_SNAP if ternary else BINARY_SNAP
+    fine = TERNARY_FINE if ternary else BINARY_FINE
     rows: list[dict] = []
     for note, (string, fret) in pairs:
         if note.absorbed:
@@ -1934,13 +2030,13 @@ def quantize_rows(
             note.grace or note.hammer or note.slide
             or note.slide_in or note.slide_out
         )
-        if ornament and u_end - u_start < 2.0:
-            # Explicit ornament shorter than a 16th: keep 32nd resolution.
-            start = _round_u(u_start)
-            end = max(start + 1, _round_u(u_end))
+        if ornament and u_end - u_start < snap:
+            # Explicit ornament shorter than a normal step: keep fine resolution.
+            start = _round_u(u_start / fine) * fine
+            end = max(start + fine, _round_u(u_end / fine) * fine)
         else:
-            start = _round_u(u_start / 2) * 2
-            end = max(start + 2, _round_u(u_end / 2) * 2)
+            start = _round_u(u_start / snap) * snap
+            end = max(start + snap, _round_u(u_end / snap) * snap)
         rows.append({
             "note": note,
             "start": start,
@@ -1988,11 +2084,17 @@ def quantize_rows(
         )
         if row["start"] <= prev["start"]:
             if ornament or prev_ornament:
-                row["start"] = prev["start"] + 1
+                row["start"] = prev["start"] + fine
             else:
-                row["start"] = ((prev["start"] // 2) + 1) * 2
+                row["start"] = (prev["start"] // snap + 1) * snap
         if row["end"] <= row["start"]:
-            row["end"] = row["start"] + (1 if ornament else 2)
+            row["end"] = row["start"] + (fine if ornament else snap)
+        # Monophonic on the grid: a new onset cuts the previous note, so an
+        # overlap cannot leave the previous row longer than the gap to here.
+        # Without this, the emitter's cursor truncation can produce lengths
+        # that no note value (especially triplet values) can represent.
+        if row["start"] > prev["start"] and prev["end"] > row["start"]:
+            prev["end"] = row["start"]
 
     if counts is None:
         return rows
@@ -2007,7 +2109,7 @@ def quantize_rows(
         if row["flag"]:
             continue
         velocity = row["note"].velocity
-        if velocity <= median_v * DEAD_RATIO and row["end"] - row["start"] <= 2:
+        if velocity <= median_v * DEAD_RATIO and row["end"] - row["start"] <= snap:
             row["flag"] = "x"
             counts["dead"] += 1
         elif velocity <= median_v * GHOST_RATIO:
@@ -2058,12 +2160,18 @@ class BeatGrid:
     ):
         tempo = tempo or {}
         self.time_signature = time_signature
-        self.bar_units = time_signature[0] * 32.0 / float(time_signature[1])
+        # Score ticks (quarter = UNITS_PER_QUARTER) per bar.
+        self.bar_units = float(bar_units_for(time_signature) or 96)
         self.beats_per_bar = int(grid_beats_per_bar or time_signature[0])
         if self.beats_per_bar <= 0:
             self.beats_per_bar = time_signature[0]
-        # 32nd-note units represented by one Beat This! grid beat.
+        # Score ticks represented by one Beat This! grid beat.
         self.units_per_beat = self.bar_units / float(self.beats_per_bar)
+        # Filled by detect_rhythm_feel() / main(); the straight 16th grid is
+        # the default so standalone callers keep the previous behaviour.
+        self.feel = "binary"
+        self.snap_units = BINARY_SNAP
+        self.fine_units = BINARY_FINE
         self.period = float(
             tempo.get("beatPeriod") or (60.0 / bpm if bpm else 0.5)
         )
@@ -2308,10 +2416,10 @@ def to_alphatex(
 ) -> str:
     high_to_low = list(reversed(tuning))
     ts_beats, ts_unit = time_signature
-    bar_len = int(round(ts_beats * 32.0 / ts_unit))
+    bar_len = bar_units_for(time_signature)
     if bar_len <= 0:
         ts_beats, ts_unit = DEFAULT_TIME_SIGNATURE
-        bar_len = 32
+        bar_len = bar_units_for(DEFAULT_TIME_SIGNATURE)
     lines = [
         f'\\title "{_tex_string(title)}"',
         f'\\artist "{_tex_string(artist)}"',
@@ -2417,10 +2525,10 @@ def score_bar_start_seconds(
     score bar position back through BeatGrid to seconds on the recording.
     """
     ts_beats, ts_unit = time_signature
-    bar_len = int(round(ts_beats * 32.0 / ts_unit))
+    bar_len = bar_units_for(time_signature)
     if bar_len <= 0:
         ts_beats, ts_unit = DEFAULT_TIME_SIGNATURE
-        bar_len = 32
+        bar_len = bar_units_for(DEFAULT_TIME_SIGNATURE)
     timeline = [row for row in rows if not row["grace"]]
     if not timeline:
         return []
@@ -2506,6 +2614,13 @@ def main() -> None:
         action="store_true",
         help="disable articulation detection (hammer/pull, slides, grace notes, "
         "ghost/dead notes) - useful for A/B comparison",
+    )
+    ap.add_argument(
+        "--feel",
+        choices=("auto", "binary", "ternary"),
+        default="auto",
+        help="rhythm grid: auto detects straight 16ths vs triplet/swing feel "
+        "from the performance onsets (default auto)",
     )
     ap.add_argument(
         "--sync-only",
@@ -2601,6 +2716,19 @@ def main() -> None:
         bpm,
         time_signature=time_signature,
         grid_beats_per_bar=grid_beats_per_bar,
+    )
+    if args.feel == "auto":
+        feel, feel_info = detect_rhythm_feel(notes, grid, time_signature)
+    else:
+        feel = args.feel
+        _, feel_info = detect_rhythm_feel(notes, grid, time_signature)
+    grid.feel = feel
+    grid.snap_units = TERNARY_SNAP if feel == "ternary" else BINARY_SNAP
+    grid.fine_units = TERNARY_FINE if feel == "ternary" else BINARY_FINE
+    print(
+        f"rhythm feel: {feel} (onset grid fit ratio "
+        f"{feel_info['ratio']:.2f}, notes {int(feel_info['notes'])})",
+        file=sys.stderr,
     )
     if args.audio and not args.plain:
         notes, recovered = recover_audio_onsets(
@@ -2701,6 +2829,8 @@ def main() -> None:
             "tuning": args.tuning,
             "maxFret": args.max_fret,
             "beatGrid": {"folded": grid.folded, "filled": grid.filled},
+            "rhythmFeel": feel,
+            "rhythmFeelRatio": round(feel_info["ratio"], 3),
             "articulations": counts,
             "audioCleanup": audio_counts,
             "title": args.title,

@@ -144,10 +144,21 @@ GitHub 副仓库（`git@github.com:Chen81147/XBass.git`）。后续用户要求�
 
 ## 验证顺序
 
-仓库没有 jest/pytest/eslint。按改动类型选择验证强度：
+仓库没有 jest/eslint；脚本与后端有基于标准库 `unittest` 的测试，放 `tests/`（不引入新依赖）。
+按改动类型选择验证强度：
+
+```bash
+# 纯 Python 逻辑（midi_to_alphatex / detect_tempo / recognize_chords），用根 .venv
+.venv/bin/python -m unittest discover -s tests
+# 后端辅助函数，用 app/backend/.venv
+app/backend/.venv/bin/python -m unittest tests.test_backend_helpers
+```
 
 - 纯前端样式/布局：只跑 `npm run typecheck` + `npm run build`，不跑 Playwright。
 - 涉及转录、播放、alphaTab、文件接口、任务流程：再跑对应的 Playwright 聚焦验证。
+  当前环境若 Chrome/Edge 无头启动即 SIGABRT，先用 alphaTab 的 Node 导入导出校验
+  `bass.alphatex`（`app/web/scripts/score-notes.mjs` / `alphatex-to-gp7.mjs`），并在结论里注明
+  浏览器验证未执行。
 
 ## 验证与交互边界（重要）
 
@@ -422,6 +433,13 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
   mouseup 的 click-seek（临时关闭 `enableSeekToClick` 再恢复），否则播放头会被拉走。
 - alphaTex 的贝斯音色 token 必须用 `electricbassfinger` / `electricbasspick` 等有效名；
   写成 `electricbass` 会被解析成 program 0（钢琴），播放音色会完全不对。
+- alphaTex 三连音是 beat 修饰 `{tu 3}`，写在时值后面（`3.2.8{tu 3}`，连音延续 `-.2.8{tu 3}`，
+  休止 `r.8{tu 3}`），不是 note 修饰；`{d}` 附点等其余 beat 修饰同理。`tu 3` 的
+  `.8/.4/.16/.32` 分别是三连音 8 分/4 分/16 分/32 分，导出 GP7 后再用 alphaTab 读回校验。
+- 量化时间轴：四分音符 = 24 ticks（16 分 = 6、32 分 = 3、三连音 8 分 = 8、三连音 16 分 = 4）。
+  修改 `quantize_rows` / `split_durations` / `emit_note` / `to_alphatex` / `score_bar_start_seconds`
+  时保持这个比例；叠加音符要在量化阶段就钳成单音（`prev["end"] = row["start"]`），否则发射器
+  的游标截断会产生无法表示的长度并丢拍。
 - 分轨波形拖动会触发 `handleStemSeek`：按 `masterBars` 的时间轴把秒数换算成小节，
   用 `api.boundsLookup.findMasterBarByIndex()` 取 `realBounds`，在 `.alphaTab` 内绝对定位
   `.xbass-bar-highlight`，再用 `api.uiFacade.scrollToY()` 滚动 `.viewer`。只到小节级；
@@ -440,10 +458,13 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
 
 ## 已知限制
 
-- 常见拍号（4/4、3/4、2/4、5/4、6/8）由 Beat This! 的 beats/downbeats 与重音推断，拿不准回退 4/4；普通音符以 16 分为主，装饰音可保留 32 分，三连音/摇摆未处理。
+- 常见拍号（4/4、3/4、2/4、5/4、6/8）由 Beat This! 的 beats/downbeats 与重音推断，拿不准回退 4/4；
+  普通音符在直拍歌曲里以 16 分为主，三连音/摇摆歌曲自动切到三连音八分网格，装饰音可保留
+  32 分或三连音 16 分；混合直拍与三连音的段落仍只用单一网格、判不准时回退 16 分。
 - 指法是 DP 近似，不是最优演奏指法；没有手位/跨度硬约束。
-- Dettato 输出 performance MIDI；`midi_to_alphatex.py` 会按 Beat This! 的拍点量化到
-  16 分网格，并用 downbeat 对齐小节线，但不会做三连音或摇摆量化。
+- Dettato 输出 performance MIDI；`midi_to_alphatex.py` 用「四分音符 = 24 ticks」的整数
+  时间轴，按起音对 16 分/三连音八分网格的均方误差自动选节奏型（`--feel auto|binary|ternary`，
+  仅 4 拍子、非复合拍启用），用 `{tu 3}` 输出三连音，并用 downbeat 对齐小节线。
 - 只导出 GP7，GP5 未接。
 - 长音频分段会带来轻微边界差异；回退整首混音转录时，分段太短还会让 grouper 分轨命名不稳定。
 - BPM 检测依赖本地 Beat This!，弱节奏或变速歌曲可能偏差。
