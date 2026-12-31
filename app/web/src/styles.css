@@ -834,28 +834,50 @@ button.primary:hover:not(:disabled) {
   display: none;
 }
 
-.sidebar-restore {
-  display: none;
-  place-items: center;
-  width: 28px;
+.sidebar-restore,
+.panel-collapse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   height: 30px;
-  padding: 0;
-  border: 1px solid var(--line);
+  padding: 0 9px 0 7px;
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-sm);
-  background: var(--panel);
+  background: var(--control-bg);
   color: var(--muted);
-  font-size: 14px;
+  font-size: 11px;
+  font-weight: 600;
   line-height: 1;
 }
 
-.sidebar-restore:hover:not(:disabled) {
+.sidebar-restore {
+  display: none;
+  width: 30px;
+  padding: 0;
+}
+
+.sidebar-restore:hover:not(:disabled),
+.panel-collapse:hover:not(:disabled) {
   border-color: var(--line-strong);
   background: var(--control-bg-hover);
   color: var(--text);
 }
 
+.sidebar-restore svg,
+.panel-collapse svg {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .sidebar.is-collapsed .sidebar-restore {
-  display: grid;
+  display: inline-flex;
 }
 
 .panel-head-side {
@@ -863,26 +885,6 @@ button.primary:hover:not(:disabled) {
   align-items: center;
   gap: 8px;
   min-width: 0;
-}
-
-.panel-collapse {
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1;
-}
-
-.panel-collapse:hover:not(:disabled) {
-  border-color: var(--line-strong);
-  background: var(--control-bg-hover);
-  color: var(--text);
 }
 
 .panel-head {
@@ -939,14 +941,23 @@ button.primary:hover:not(:disabled) {
 }
 
 .dropzone-icon {
-  width: 22px;
-  height: 22px;
+  width: 30px;
+  height: 30px;
+  margin-bottom: 4px;
+  padding: 6px;
+  border: 1px solid color-mix(in srgb, var(--blue) 26%, transparent);
+  border-radius: 10px;
+  background: var(--accent-soft);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
   fill: none;
-  stroke: var(--muted);
-  stroke-width: 1.7;
+  stroke: var(--blue);
+  stroke-width: 1.8;
   stroke-linecap: round;
   stroke-linejoin: round;
-  margin-bottom: 2px;
+}
+
+.dropzone:hover .dropzone-icon {
+  border-color: color-mix(in srgb, var(--blue) 44%, transparent);
 }
 
 .dropzone-title {
@@ -1465,7 +1476,9 @@ button.danger:hover:not(:disabled) {
   padding: 8px;
 }
 
-.error {
+/* Scope the error-box style to <pre> so it does not leak padding/border into
+   `.status-dot.error` (which is a plain 8px dot in the project list). */
+pre.error {
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 10px;
@@ -1536,8 +1549,8 @@ button.danger:hover:not(:disabled) {
 
 .recent-item.running,
 .recent-item.queued {
-  border-color: color-mix(in srgb, #ff9f0a 28%, transparent);
-  background: color-mix(in srgb, #ff9f0a 10%, transparent);
+  border-color: color-mix(in srgb, var(--amber) 32%, transparent);
+  background: color-mix(in srgb, var(--amber) 10%, transparent);
 }
 
 .recent-item.done {
@@ -2082,15 +2095,19 @@ button.danger:hover:not(:disabled) {
 }
 
 .rail-collapse {
-  flex: 0 0 30px;
-  display: grid;
-  place-items: center;
-  width: 30px;
-  padding: 0;
-  border: 1px solid var(--line);
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 9px 0 7px;
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-sm);
-  background: var(--surface-inset);
+  background: var(--control-bg);
   color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .rail-collapse:hover:not(:disabled) {
@@ -2196,8 +2213,8 @@ button.danger:hover:not(:disabled) {
 .score-line {
   display: grid;
   grid-template-columns:
-    minmax(0, 0.5fr) minmax(0, 0.5fr) minmax(0, 1.3fr)
-    minmax(0, 1.1fr);
+    minmax(0, 0.42fr) minmax(0, 0.42fr) minmax(0, 0.42fr)
+    minmax(0, 1.3fr) minmax(0, 1.1fr);
   gap: 7px;
   align-items: end;
   min-width: 0;
@@ -2376,6 +2393,28 @@ button.danger:hover:not(:disabled) {
   border-radius: 4px;
   font-size: 9.5px;
   white-space: nowrap;
+}
+
+.segmented.setting-segmented.jianpu-octave-stepper button.jianpu-octave-step {
+  flex: 0 0 21px;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.segmented.setting-segmented.jianpu-octave-stepper button.jianpu-octave-ref {
+  flex: 1 1 auto;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.segmented.setting-segmented button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+:root[data-theme="light"] .segmented.setting-segmented.jianpu-octave-stepper button.jianpu-octave-ref {
+  color: #1d1d1f;
 }
 
 .setting-switch {
@@ -3123,7 +3162,9 @@ button.danger:hover:not(:disabled) {
 }
 
 .alphaTab .xbass-bar-highlight.is-on {
-  animation: xbass-bar-highlight-in 200ms ease-out forwards;
+  animation: none;
+  opacity: 1;
+  transform: scaleY(1);
 }
 
 @keyframes xbass-bar-highlight-in {
@@ -4084,8 +4125,8 @@ body.is-loop-dragging {
   .score-line {
     gap: 5px;
     grid-template-columns:
-      minmax(0, 0.45fr) minmax(0, 0.45fr) minmax(0, 1.5fr)
-      minmax(0, 1.1fr);
+      minmax(0, 0.38fr) minmax(0, 0.38fr) minmax(0, 0.38fr)
+      minmax(0, 1.5fr) minmax(0, 1.1fr);
   }
 
   .score-line select {
@@ -4151,7 +4192,7 @@ body.is-loop-dragging {
   --green: #248a3d;
   --red: #d70015;
   --red-hover: #b30012;
-  --amber: #c93400;
+  --amber: #e07a00;
   --score-paper: #ffffff;
   --pipeline-bg: #ffffff;
   --pipe-dot-bg: #ffffff;
@@ -4362,16 +4403,16 @@ body.is-loop-dragging {
 :root[data-theme="light"] .panel-collapse,
 :root[data-theme="light"] .rail-collapse,
 :root[data-theme="light"] .sidebar-restore {
-  border-color: transparent;
-  background: transparent;
+  border-color: var(--control-border);
+  background: var(--control-bg);
   color: var(--muted);
 }
 
 :root[data-theme="light"] .panel-collapse:hover:not(:disabled),
 :root[data-theme="light"] .rail-collapse:hover:not(:disabled),
 :root[data-theme="light"] .sidebar-restore:hover:not(:disabled) {
-  border-color: transparent;
-  background: rgba(118, 118, 128, 0.12);
+  border-color: var(--control-border-hover);
+  background: var(--control-bg-hover);
   color: var(--text);
 }
 
@@ -4388,12 +4429,7 @@ body.is-loop-dragging {
 }
 
 :root[data-theme="light"] .dropzone-icon {
-  width: 38px;
-  height: 38px;
-  margin-bottom: 4px;
-  padding: 9px;
-  border: 1px solid rgba(60, 60, 67, 0.1);
-  border-radius: 12px;
+  border-color: rgba(60, 60, 67, 0.1);
   background: #ffffff;
   stroke: var(--blue);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -5578,6 +5614,40 @@ body.is-loop-dragging {
   display: flex;
   align-items: center;
   flex: 0 0 auto;
+}
+
+.prefs-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 2px;
+  border: 1px solid var(--prefs-line);
+  border-radius: 9px;
+  background: var(--prefs-fill);
+}
+
+.prefs-segmented button {
+  height: 22px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--prefs-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.prefs-segmented button:hover {
+  color: var(--prefs-text);
+}
+
+.prefs-segmented button.active {
+  background: var(--prefs-accent);
+  color: #fff;
 }
 
 .prefs-shortcut-control {

@@ -25,6 +25,8 @@ curl http://127.0.0.1:8000/api/jobs/your-song.wav
 | `PUT` | `/api/projects/{id}/gp` | 保存浏览器编辑后的 GP7 |
 | `GET` | `/api/projects/{id}/alphatex` | alphaTex 文本 |
 | `GET` | `/api/projects/{id}/midi` | MIDI |
+| `GET` | `/api/projects/{id}/chords` | 每小节和弦识别结果（缓存于 `chords.json`，旧项目首次请求自动生成） |
+| `GET` | `/api/projects/{id}/sync` | 乐谱小节对应的真实音频时间轴 `barStartSeconds`（旧项目自动回填 `tempo.json`） |
 | `GET` | `/api/projects/{id}/stems` | 可用试听轨道（bass / drums / vocals / other） |
 | `GET` | `/api/projects/{id}/stems/{name}` | 获取单条分轨音频（支持 Range，可拖动进度） |
 | `POST` | `/api/projects/{id}/reveal` | 在系统文件管理器中打开分轨目录 |
@@ -42,6 +44,6 @@ curl http://127.0.0.1:8000/api/jobs/your-song.wav
 | `POST` | `/api/client-log` | 前端上报错误，写入 `logs/xbass.err.log` |
 | `GET` | `/api/health`（`/health` 同义） | 健康检查：版本、`apiVersion`、`root`、`home`、设备、`setupReady`、上传上限等 |
 
-任务状态机最终态：`done` / `error` / `interrupted` / `cancelled`。`job.result` 包含质量字段（`notes`、`bars`、`droppedNotes`、音域、移调、原调等），供 MCP 等外部客户端判断空谱 / 半首谱。
+任务状态机最终态：`done` / `error` / `interrupted` / `cancelled`。`job.result` 包含质量字段（`notes`、`bars`、`droppedNotes`、音域、移调、原调等）和检测到的拍号 `timeSignature`（如 `6/8`，旧任务或回退时为 `4/4`），供 MCP 等外部客户端判断空谱 / 半首谱。
 
 外部客户端（MCP）依赖的契约见 [AGENTS.md](../AGENTS.md) 的「外部客户端 / MCP」一节；修改 `/api/health`、`/api/transcribe`、`/api/jobs/{id}/cancel` 等字段前请同步检查 `xbass-mcp`。

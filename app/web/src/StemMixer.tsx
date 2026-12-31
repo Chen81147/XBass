@@ -487,15 +487,16 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
   const loop = useCallback(() => {
     const clock = audioRefs.current.get(clockName);
     if (!clock) return;
-    timeRef.current = clock.currentTime;
+    const current = clock.currentTime;
+    timeRef.current = current;
     drawWave();
+    // Check the score bar every frame so the highlight switches on the real
+    // bar boundary; keep only the numeric time label throttled.
+    onTimeRef.current?.(current);
     const now = performance.now();
     if (now - lastUiRef.current > 120) {
       lastUiRef.current = now;
-      setDisplayTime(clock.currentTime);
-      // The score uses this to keep its bar highlight on the bar currently
-      // playing; the 120ms throttle is plenty for bar-level resolution.
-      onTimeRef.current?.(clock.currentTime);
+      setDisplayTime(current);
     }
     if (!clock.paused && !clock.ended) {
       rafRef.current = requestAnimationFrame(loop);
@@ -828,7 +829,14 @@ const StemMixer = forwardRef<StemMixerHandle, StemMixerProps>(function StemMixer
       });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-        throw new Error(text || `HTTP ${res.status}`);
+        let detail = text;
+        try {
+          const data = JSON.parse(text) as { detail?: unknown };
+          if (typeof data?.detail === "string") detail = data.detail;
+        } catch {
+          // Not JSON; fall back to the raw response body.
+        }
+        throw new Error(detail || `HTTP ${res.status}`);
       }
     } catch (e) {
       onError?.(

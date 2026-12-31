@@ -350,6 +350,45 @@ def _merge_chunk_notes(
     return np.asarray([entry["note"] for entry in merged], dtype=np.float64)
 
 
+def _sanitize_same_pitch_notes(notes: np.ndarray) -> np.ndarray:
+    """Resolve same-pitch overlaps before writing MIDI.
+
+    The frame decoder/repairer can emit two notes of the same pitch whose
+    onsets/offsets touch or overlap by a tick, and duplicate onsets from the
+    same chunk. Standard MIDI writers then interleave their note_on/note_off
+    events, so readers cannot pair them correctly without a polyphonic queue.
+    Deduplicate near-simultaneous same-pitch notes and trim each note's end to
+    the next same-pitch onset; this keeps the repeated plucks intact while
+    making bass.mid unambiguous for every consumer.
+    """
+    arr = np.asarray(notes, dtype=np.float64)
+    if arr.size == 0:
+        return arr.reshape(0, 4)
+    arr = arr.reshape(-1, 4)
+    by_pitch: dict[int, list[np.ndarray]] = {}
+    for row in arr:
+        by_pitch.setdefault(int(row[2]), []).append(row.copy())
+    cleaned: list[np.ndarray] = []
+    for rows in by_pitch.values():
+        rows.sort(key=lambda row: (float(row[0]), -float(row[1])))
+        kept: list[np.ndarray] = []
+        for row in rows:
+            if kept and float(row[0]) - float(kept[-1][0]) < 0.03:
+                kept[-1][1] = max(float(kept[-1][1]), float(row[1]))
+                kept[-1][3] = max(float(kept[-1][3]), float(row[3]))
+                continue
+            kept.append(row)
+        for prev, nxt in zip(kept, kept[1:]):
+            if float(nxt[0]) < float(prev[1]):
+                prev[1] = max(float(prev[0]), float(nxt[0]))
+        for row in kept:
+            if float(row[1]) <= float(row[0]):
+                row[1] = float(row[0]) + 0.02
+        cleaned.extend(kept)
+    cleaned.sort(key=lambda row: (float(row[0]), int(row[2]), float(row[1])))
+    return np.asarray(cleaned, dtype=np.float64)
+
+
 def merge_results(results: list[tuple[Any, float]], total_seconds: float, source: str):
     """Merge per-chunk Transcriptions into one Transcription."""
     from dettato.pipeline import Track, Transcription
@@ -665,6 +704,8 @@ def main() -> int:
 
     progress.stage("save", 0.0, "合并分段并写出 MIDI", force=True)
     merged = merge_results(results, seconds, str(audio_path))
+    for track in merged.tracks:
+        track.notes = _sanitize_same_pitch_notes(track.notes)
     midi_path = out_dir / "bass.mid"
     merged.save_midi(str(midi_path))
     summary_path = out_dir / "summary.json"

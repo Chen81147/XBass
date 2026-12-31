@@ -48,6 +48,8 @@ type PreferenceProps = {
   prefs: AppPreferences;
   shortcuts: ShortcutMap;
   stemPreview: StemPreviewConfig;
+  staveMode: "scoreTab" | "tab";
+  onChangeStaveMode: (mode: "scoreTab" | "tab") => void;
   onChangePrefs: (patch: Partial<AppPreferences>) => void;
   onChangeShortcut: (action: ShortcutAction, binding: string) => void;
   onResetShortcut: (action: ShortcutAction) => void;
@@ -157,6 +159,8 @@ export default function PreferencesModal({
   prefs,
   shortcuts,
   stemPreview,
+  staveMode,
+  onChangeStaveMode,
   onChangePrefs,
   onChangeShortcut,
   onResetShortcut,
@@ -651,6 +655,36 @@ export default function PreferencesModal({
 
               <h3 className="prefs-group-label">通用</h3>
               <div className="prefs-group">
+                <div className="prefs-row">
+                  <div className="prefs-row-label">
+                    <strong>谱面显示</strong>
+                    <span>选择同时显示五线谱与四线谱，或只显示四线谱</span>
+                  </div>
+                  <div className="prefs-row-control">
+                    <div
+                      className="prefs-segmented"
+                      role="group"
+                      aria-label="谱面显示"
+                    >
+                      <button
+                        type="button"
+                        className={staveMode === "scoreTab" ? "active" : ""}
+                        aria-pressed={staveMode === "scoreTab"}
+                        onClick={() => onChangeStaveMode("scoreTab")}
+                      >
+                        谱+四线
+                      </button>
+                      <button
+                        type="button"
+                        className={staveMode === "tab" ? "active" : ""}
+                        aria-pressed={staveMode === "tab"}
+                        onClick={() => onChangeStaveMode("tab")}
+                      >
+                        仅四线谱
+                      </button>
+                    </div>
+                  </div>
+                </div>
                 <div className="prefs-row">
                   <div className="prefs-row-label">
                     <strong>启动时恢复上次项目</strong>

@@ -9,6 +9,15 @@ import PreferencesModal, {
   type AppPreferences,
 } from "./Preferences";
 import {
+  CHORD_MODES,
+  applyChordsToScore,
+  canonicalizeScoreChords,
+  modeFromStored,
+  type ChordDisplayMode,
+  type ChordsData,
+  type ChordKeyInfo,
+} from "./chords";
+import {
   DEFAULT_SHORTCUTS,
   SHORTCUT_DEFS,
   bindingFromKeyboardEvent,
@@ -58,6 +67,7 @@ type Job = {
   createdAt?: number;
   error?: string;
   bpm?: number | null;
+  timeSignature?: string | null;
   bpmSource?: string;
   key?: string | null;
   requestedKey?: string | null;
@@ -82,6 +92,7 @@ type Job = {
     alphatex: string;
     midi: string;
     bpm?: number | null;
+    timeSignature?: string | null;
     key?: string | null;
     keyMode?: string | null;
     sourceKey?: string | null;
@@ -105,6 +116,14 @@ const LAST_JOB_KEY = "xbass:lastJobId";
 const THEME_KEY = "xbass:theme";
 const KEY_PREFIX = "xbass:key:";
 const STAVE_KEY = "xbass:staveProfile";
+// Bumped from xbass:chordDisplay so the old auto-saved "name" default does
+// not keep overriding the new "none" default for returning users.
+const CHORD_MODE_KEY = "xbass:chordDisplayV2";
+const JIANPU_OCTAVE_KEY = "xbass:jianpuOctave";
+const JIANPU_OCTAVE_DEFAULT = -1;
+const JIANPU_OCTAVE_MIN = -2;
+const JIANPU_OCTAVE_MAX = 2;
+const JIANPU_OCTAVE_GLOBAL = "__XBASS_JIANPU_OCTAVE_SHIFT__";
 const PLAYBACK_KEY = "xbass:playback";
 const SIDEBAR_KEY = "xbass:sidebarCollapsed";
 const RAIL_KEY = "xbass:railCollapsed";
@@ -500,7 +519,81 @@ const SCORE_COLORS = {
 } as const;
 
 function savedStaveMode(): StaveMode {
-  return localStorage.getItem(STAVE_KEY) === "tab" ? "tab" : "scoreTab";
+  try {
+    return localStorage.getItem(STAVE_KEY) === "tab" ? "tab" : "scoreTab";
+  } catch {
+    return "scoreTab";
+  }
+}
+
+function savedChordMode(): ChordDisplayMode {
+  try {
+    return modeFromStored(localStorage.getItem(CHORD_MODE_KEY));
+  } catch {
+    return "none";
+  }
+}
+
+function chordKeyInfoFor(keyName: string): ChordKeyInfo {
+  const meta = KEY_BY_NAME.get(keyName) ?? KEY_BY_NAME.get("C")!;
+  return {
+    pc: meta.pc,
+    mode: meta.mode,
+    flat: meta.sig < 0 || meta.root.includes("b"),
+  };
+}
+
+function applyChordLayer(
+  score: any,
+  data: ChordsData | null,
+  keyName: string,
+  mode: ChordDisplayMode,
+) {
+  applyChordsToScore(score, data, chordKeyInfoFor(keyName), mode, alphaTab.model);
+}
+
+function applyChordNotation(api: any) {
+  try {
+    const elements = api?.settings?.notation?.elements;
+    if (!elements) return;
+    elements.set(alphaTab.NotationElement.EffectChordNames, true);
+    elements.set(alphaTab.NotationElement.ChordDiagramFretboardNumbers, true);
+    // Hide the summary chord-diagram list shown above the score.
+    elements.set(alphaTab.NotationElement.ChordDiagrams, false);
+  } catch {
+    // Older renderer/settings shape; chords still render with defaults.
+  }
+}
+
+function savedJianpuOctave(): number {
+  try {
+    const value = Number(localStorage.getItem(JIANPU_OCTAVE_KEY));
+    if (
+      Number.isInteger(value) &&
+      value >= JIANPU_OCTAVE_MIN &&
+      value <= JIANPU_OCTAVE_MAX
+    ) {
+      return value;
+    }
+  } catch {
+    // Storage is best-effort.
+  }
+  return JIANPU_OCTAVE_DEFAULT;
+}
+
+// The patched alphaTab numbered renderer reads this global while laying out.
+// `octave` is the reference-octave offset shown in the UI, so a lower
+// reference (e.g. C3 -> C2) shifts the rendered octave dots up.
+function applyJianpuOctave(octave: number) {
+  (globalThis as any)[JIANPU_OCTAVE_GLOBAL] = -octave;
+}
+
+// The numbered staff labels the tonic as 1 in major keys and as 6 in minor
+// keys, matching alphaTab's "1 = C" / "6 = a" key signature glyph.
+function jianpuReferenceLabel(keyName: string, octaveOffset: number): string {
+  const key = KEY_BY_NAME.get(keyName) ?? KEY_BY_NAME.get("C")!;
+  const degree = key.mode === "minor" ? "6" : "1";
+  return `${degree}=${key.root}${3 + octaveOffset}`;
 }
 
 // Display flags live on the score itself because alphaTab's GP7 exporter and
@@ -837,7 +930,7 @@ const TERMINAL = new Set<JobStatus>(["done", "error", "interrupted", "cancelled"
 const PIPELINE: { key: string; label: string }[] = [
   { key: "separate", label: "分轨" },
   { key: "transcribe", label: "转录" },
-  { key: "beat", label: "检测 BPM" },
+  { key: "beat", label: "检测 BPM&拍号" },
   { key: "midi", label: "指法转谱" },
   { key: "export", label: "生成 GP 文件" },
 ];
@@ -928,7 +1021,9 @@ function stageSub(stage: StageInfo, job: Job | null): string {
   if (stage.status === "success") {
     const elapsed = fmtStageDuration(stage.duration);
     if (stage.key === "beat" && job?.bpm != null) {
-      return elapsed ? `${Math.round(job.bpm)} BPM · ${elapsed}` : `${Math.round(job.bpm)} BPM`;
+      const sig = job.timeSignature || job.result?.timeSignature || "4/4";
+      const label = `${Math.round(job.bpm)} BPM · ${sig}`;
+      return elapsed ? `${label} · ${elapsed}` : label;
     }
     if (stage.key === "separate" && stage.detail) {
       return stage.detail.replace(/^分轨完成 · /, "");
@@ -1163,6 +1258,7 @@ async function renderScorePdf(api: any): Promise<Blob> {
     },
     player: { enablePlayer: false },
   } as any);
+  applyChordNotation(printApi);
 
   try {
     const bytes: Uint8Array = new alphaTab.exporter.Gp7Exporter().export(
@@ -1321,11 +1417,28 @@ function scoreDurationMs(score: any): number {
 // Maps an audio position to the master bar that starts at that point. Bars can
 // carry their own tempo, so walk the same timeline as scoreDurationMs instead
 // of assuming one constant BPM.
-function barIndexAtMs(score: any, ms: number): number {
+function scoreBarIndexAtSeconds(
+  score: any,
+  seconds: number,
+  barStartSeconds: number[] | null,
+): number {
   const bars: any[] = score?.masterBars ?? [];
   if (!bars.length) return 0;
+  if (barStartSeconds && barStartSeconds.length === bars.length) {
+    if (seconds < barStartSeconds[0]) return -1;
+    let lo = 0;
+    let hi = barStartSeconds.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (barStartSeconds[mid] <= seconds) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
+  // Fallback for projects without Beat This! timing data.
   const fallbackTempo = Number(score.tempo) || 120;
   let elapsed = 0;
+  const ms = seconds * 1000;
   for (let i = 0; i < bars.length; i += 1) {
     const ticks = bars[i].calculateDuration ? bars[i].calculateDuration() : 0;
     const tempo = Number(bars[i].tempo) || fallbackTempo;
@@ -1352,6 +1465,7 @@ export default function App() {
   } | null>(null);
   const barSyncRef = useRef<number | null>(null);
   const barHighlightRef = useRef<HTMLDivElement | null>(null);
+  const barStartSecondsRef = useRef<number[] | null>(null);
   const loopRangeRef = useRef<BarLoopRange | null>(null);
   const displayLoopRef = useRef<BarLoopRange | null>(null);
   const loopingRef = useRef(false);
@@ -1441,7 +1555,12 @@ export default function App() {
   const [artistDraft, setArtistDraft] = useState("");
   const [staveMode, setStaveMode] = useState<StaveMode>(savedStaveMode);
   const [jianpu, setJianpu] = useState(false);
-  const displayPrefsRef = useRef({ staveMode, jianpu });
+  const [jianpuOctave, setJianpuOctave] = useState(savedJianpuOctave);
+  const [chordMode, setChordMode] = useState<ChordDisplayMode>(savedChordMode);
+  const chordModeRef = useRef(chordMode);
+  const chordsRef = useRef<ChordsData | null>(null);
+  const scoreJobRef = useRef<string | null>(null);
+  const displayPrefsRef = useRef({ staveMode, jianpu, jianpuOctave });
   const [theme, setTheme] = useState<"dark" | "light">(() =>
     document.documentElement.dataset.theme === "dark" ? "dark" : "light",
   );
@@ -1460,9 +1579,11 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    displayPrefsRef.current = { staveMode, jianpu };
+    displayPrefsRef.current = { staveMode, jianpu, jianpuOctave };
+    applyJianpuOctave(jianpuOctave);
     try {
       localStorage.setItem(STAVE_KEY, staveMode);
+      localStorage.setItem(JIANPU_OCTAVE_KEY, String(jianpuOctave));
     } catch {
       // Storage is best-effort.
     }
@@ -1475,7 +1596,25 @@ export default function App() {
     } catch {
       // The renderer may be between loads; settings stay applied for next time.
     }
-  }, [staveMode, jianpu]);
+  }, [staveMode, jianpu, jianpuOctave]);
+
+  useEffect(() => {
+    chordModeRef.current = chordMode;
+    try {
+      localStorage.setItem(CHORD_MODE_KEY, chordMode);
+    } catch {
+      // Storage is best-effort.
+    }
+    const api = apiRef.current;
+    if (!api?.score) return;
+    applyChordLayer(api.score, chordsRef.current, currentKeyRef.current, chordMode);
+    try {
+      api.updateSettings();
+      api.render();
+    } catch {
+      // The renderer may be between loads; the next load applies the mode.
+    }
+  }, [chordMode]);
 
   useEffect(() => {
     appPrefsRef.current = appPrefs;
@@ -1645,7 +1784,17 @@ export default function App() {
     (seconds: number) => {
       const api = apiRef.current;
       if (!api?.score) return;
-      const index = barIndexAtMs(api.score, Math.max(0, seconds * 1000));
+      const clamped = Math.max(0, seconds);
+      const index = scoreBarIndexAtSeconds(
+        api.score,
+        clamped,
+        barStartSecondsRef.current,
+      );
+      if (index < 0) {
+        clearBarHighlight();
+        barSyncRef.current = -1;
+        return;
+      }
       barSyncRef.current = index;
       placeBarHighlight(api, index, true);
       const bounds = api.boundsLookup?.findMasterBarByIndex?.(index);
@@ -1660,7 +1809,7 @@ export default function App() {
       const y = offset.y + bounds.realBounds.y - 28;
       ui.scrollToY(scroll, Math.max(0, y), 280);
     },
-    [placeBarHighlight],
+    [clearBarHighlight, placeBarHighlight],
   );
 
   const handleStemSeek = useCallback(
@@ -1681,8 +1830,12 @@ export default function App() {
       const api = apiRef.current;
       if (!api?.score) return;
       // Only move when the bar actually changes, otherwise the forced scroll
-      // fights the user and burns frames at the 120ms callback rate.
-      const index = barIndexAtMs(api.score, Math.max(0, seconds * 1000));
+      // fights the user. StemMixer calls this every animation frame.
+      const index = scoreBarIndexAtSeconds(
+        api.score,
+        Math.max(0, seconds),
+        barStartSecondsRef.current,
+      );
       if (barSyncRef.current === index) return;
       syncScoreToSeconds(seconds);
     },
@@ -1950,6 +2103,7 @@ export default function App() {
     setHiddenStems([]);
     setStemBarHidden(false);
     setJianpu(false);
+    barStartSecondsRef.current = null;
   }, [jobId]);
 
   useEffect(() => {
@@ -2030,6 +2184,7 @@ export default function App() {
       },
     } as any);
     applyStaveMode(api, saved.staveMode, saved.jianpu);
+    applyChordNotation(api);
 
     apiRef.current = api;
     if (import.meta.env.DEV) {
@@ -2061,6 +2216,8 @@ export default function App() {
         transposeScore(s, keyDelta(baseKey, targetKey));
       }
       applyKeySignature(s, targetKey);
+      applyChordLayer(s, chordsRef.current, targetKey, chordModeRef.current);
+      scoreJobRef.current = jobIdRef.current;
       // The settings-level value is not always copied into the loaded score;
       // set it on the score itself so every bar gets a number like Guitar Pro.
       s.stylesheet.barNumberDisplay = 0;
@@ -2597,6 +2754,62 @@ export default function App() {
   }, [logText]);
 
   const loadProject = useCallback(async (id: string) => {
+    scoreJobRef.current = null;
+    chordsRef.current = null;
+    // Recognize (or read cached) per-bar chords alongside the score so old
+    // projects work without re-transcribing. The first call may take a couple
+    // of seconds; the score renders immediately and chords appear after.
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/projects/${encodeURIComponent(id)}/chords`,
+          import.meta.env.DEV ? { cache: "no-store" } : undefined,
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as ChordsData;
+        if (jobIdRef.current !== id) return;
+        if (!data || !Array.isArray(data.bars)) return;
+        chordsRef.current = data;
+        if (scoreJobRef.current === id) {
+          const api = apiRef.current;
+          if (api?.score) {
+            applyChordLayer(
+              api.score,
+              data,
+              currentKeyRef.current,
+              chordModeRef.current,
+            );
+            api.render();
+          }
+        }
+      } catch {
+        if (jobIdRef.current === id) chordsRef.current = null;
+      }
+    })();
+    // Load the audio-timeline bar starts alongside the score. Old projects
+    // are backfilled by the backend into tempo.json on first request.
+    void (async () => {
+      try {
+        const syncRes = await fetch(
+          `/api/projects/${encodeURIComponent(id)}/sync`,
+          import.meta.env.DEV ? { cache: "no-store" } : undefined,
+        );
+        if (!syncRes.ok) return;
+        const data = (await syncRes.json()) as {
+          barStartSeconds?: number[] | null;
+        };
+        if (jobIdRef.current !== id) return;
+        const list = Array.isArray(data.barStartSeconds)
+          ? data.barStartSeconds.map(Number)
+          : [];
+        barStartSecondsRef.current =
+          list.length > 0 && list.every((value) => Number.isFinite(value))
+            ? list
+            : null;
+      } catch {
+        if (jobIdRef.current === id) barStartSecondsRef.current = null;
+      }
+    })();
     const res = await fetch(
       `/api/projects/${id}/gp`,
       import.meta.env.DEV ? { cache: "no-store" } : undefined,
@@ -2607,6 +2820,8 @@ export default function App() {
       if (res.status === 404) {
         localStorage.removeItem(LAST_JOB_KEY);
         apiRef.current?.stop();
+        scoreJobRef.current = null;
+        chordsRef.current = null;
         setScore(null);
         setJob({ status: "interrupted", message: "乐谱文件已丢失，请重新上传" });
         setError("乐谱文件已丢失（项目文件可能已被删除），请重新上传或选择其他任务。");
@@ -2699,6 +2914,8 @@ export default function App() {
       setHiddenStems([]);
       setStemBarHidden(false);
       setJianpu(false);
+      scoreJobRef.current = null;
+      chordsRef.current = null;
       setScore(null);
       setPositionMs(0);
       setDurationMs(0);
@@ -2770,6 +2987,8 @@ export default function App() {
       jobRef.current = null;
       jobIdRef.current = null;
       localStorage.removeItem(LAST_JOB_KEY);
+      scoreJobRef.current = null;
+      chordsRef.current = null;
       setScore(null);
       setPositionMs(0);
       setDurationMs(0);
@@ -2796,6 +3015,8 @@ export default function App() {
     setBusy(true);
     setUploadPct(0);
     setPendingFile(null);
+    scoreJobRef.current = null;
+    chordsRef.current = null;
     setScore(null);
     setPositionMs(0);
     setDurationMs(0);
@@ -2996,7 +3217,16 @@ export default function App() {
       const id = jobIdRef.current;
       if (!id || !api?.score) return Promise.resolve();
       try {
-        return queueGpSave(exportGp7(api), id, {
+        // Internal GP saves always keep standard chord names even when the
+        // screen currently shows scale degrees.
+        const restore = canonicalizeScoreChords(api.score);
+        let bytes: Uint8Array;
+        try {
+          bytes = exportGp7(api);
+        } finally {
+          restore();
+        }
+        return queueGpSave(bytes, id, {
           title: String(api.score.title ?? ""),
           artist: String(api.score.artist ?? ""),
         });
@@ -3077,6 +3307,8 @@ export default function App() {
       setJobId(null);
       setJob(null);
       jobRef.current = null;
+      scoreJobRef.current = null;
+      chordsRef.current = null;
       setScore(null);
       setPositionMs(0);
       setDurationMs(0);
@@ -3203,6 +3435,7 @@ export default function App() {
       applyKeySignature(api.score, nextKey);
       currentKeyRef.current = nextKey;
       setCurrentKey(nextKey);
+      applyChordLayer(api.score, chordsRef.current, nextKey, chordModeRef.current);
       const currentJob = jobIdRef.current;
       if (currentJob) {
         localStorage.setItem(keyStorage(currentJob), nextKey);
@@ -3258,7 +3491,13 @@ export default function App() {
         // Export and reload so alphaTab rebuilds all tie/hammer/slide links
         // and empty beats become proper rests, matching a reopened project.
         // Keep the footer out of the live score and queue the save in order.
-        const cleanBytes = exportGp7(api, false);
+        const restoreChords = canonicalizeScoreChords(api.score);
+        let cleanBytes: Uint8Array;
+        try {
+          cleanBytes = exportGp7(api, false);
+        } finally {
+          restoreChords();
+        }
         void queueGpSave(addGpFooter(cleanBytes), jobIdRef.current, {
           title: String(api.score.title ?? ""),
           artist: String(api.score.artist ?? ""),
@@ -3529,6 +3768,7 @@ export default function App() {
         originalKey !== currentKey && stems.length > 0 ? "；分轨仍为原调" : ""
       }）`
     : "";
+  const jianpuReference = jianpuReferenceLabel(currentKey, jianpuOctave);
 
   const uploading = job?.stage === "upload" && job.status === "running";
   const stemHiddenCount = stems.filter((stem) =>
@@ -3903,11 +4143,13 @@ export default function App() {
           <button
             type="button"
             className="sidebar-restore"
-            title="点击展开"
-            aria-label="点击展开"
+            title="展开项目栏"
+            aria-label="展开项目栏"
             onClick={() => setSidebarCollapsed(false)}
           >
-            »
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M10 6l6 6-6 6" />
+            </svg>
           </button>
           <section className="panel">
             <input
@@ -3924,11 +4166,14 @@ export default function App() {
                 <button
                   type="button"
                   className="panel-collapse"
-                  title="点击折叠"
-                  aria-label="点击折叠"
+                  title="收起项目栏"
+                  aria-label="收起项目栏"
                   onClick={() => setSidebarCollapsed(true)}
                 >
-                  «
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M14 6l-6 6 6 6" />
+                  </svg>
+                  <span>收起</span>
                 </button>
               </div>
             </div>
@@ -4146,7 +4391,10 @@ export default function App() {
                 <div className="flow-head">
                   <div className="pipeline-actions">
                     {job?.bpm != null && (
-                      <span className="chip bpm">♪ {Math.round(Number(job.bpm))} BPM</span>
+                      <span className="chip bpm">
+                        ♪ {Math.round(Number(job.bpm))} BPM ·{" "}
+                        {job.timeSignature || job.result?.timeSignature || "4/4"}
+                      </span>
                     )}
                     {job?.status === "running" && eta != null && (
                       <span className="chip">
@@ -4241,6 +4489,7 @@ export default function App() {
                   <svg viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M6 14l6-6 6 6" />
                   </svg>
+                  <span>收起</span>
                 </button>
               </div>
 
@@ -4280,6 +4529,12 @@ export default function App() {
                         <span className="score-stat">
                           <i>BPM</i>
                           <b>{Math.round(score.tempo)}</b>
+                        </span>
+                        <span className="score-stat">
+                          <i>拍号</i>
+                          <b>
+                            {job?.result?.timeSignature || job?.timeSignature || "4/4"}
+                          </b>
                         </span>
                         <span className="score-stat">
                           <i>小节</i>
@@ -4423,32 +4678,6 @@ export default function App() {
                 <div className="rail-section settings-panel">
                   <div className="settings-pair">
                     <div className="setting-field">
-                      <span>谱面显示</span>
-                      <div
-                        className="segmented setting-segmented"
-                        role="group"
-                        aria-label="谱面显示"
-                      >
-                        <button
-                          type="button"
-                          className={staveMode === "scoreTab" ? "active" : ""}
-                          aria-pressed={staveMode === "scoreTab"}
-                          onClick={() => setStaveMode("scoreTab")}
-                        >
-                          谱+四线
-                        </button>
-                        <button
-                          type="button"
-                          className={staveMode === "tab" ? "active" : ""}
-                          aria-pressed={staveMode === "tab"}
-                          onClick={() => setStaveMode("tab")}
-                        >
-                          仅四线谱
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="setting-field">
                       <span>简谱</span>
                       <div
                         className="segmented setting-segmented"
@@ -4475,44 +4704,113 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+
+                    <div className="setting-field">
+                      <span title="调整简谱中无点数字的八度基准">简谱八度调整</span>
+                      <div
+                        className="segmented setting-segmented jianpu-octave-stepper"
+                        role="group"
+                        aria-label="简谱八度调整"
+                      >
+                        <button
+                          type="button"
+                          className="jianpu-octave-step"
+                          disabled={!jianpu || jianpuOctave <= JIANPU_OCTAVE_MIN}
+                          title="降低无点数字的八度（下方点数减少）"
+                          aria-label="降低简谱八度"
+                          onClick={() =>
+                            setJianpuOctave((value) =>
+                              Math.max(JIANPU_OCTAVE_MIN, value - 1),
+                            )
+                          }
+                        >
+                          −
+                        </button>
+                        <button
+                          type="button"
+                          className="jianpu-octave-ref"
+                          disabled={!jianpu}
+                          title={`当前基准 ${jianpuReference}；点击恢复默认 ${
+                            jianpuReferenceLabel(currentKey, JIANPU_OCTAVE_DEFAULT)
+                          }`}
+                          aria-label={`简谱基准 ${jianpuReference}，点击恢复默认`}
+                          onClick={() => setJianpuOctave(JIANPU_OCTAVE_DEFAULT)}
+                        >
+                          {jianpuReference}
+                        </button>
+                        <button
+                          type="button"
+                          className="jianpu-octave-step"
+                          disabled={!jianpu || jianpuOctave >= JIANPU_OCTAVE_MAX}
+                          title="升高无点数字的八度（上方点数减少）"
+                          aria-label="升高简谱八度"
+                          onClick={() =>
+                            setJianpuOctave((value) =>
+                              Math.min(JIANPU_OCTAVE_MAX, value + 1),
+                            )
+                          }
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="settings-divider" aria-hidden="true" />
 
-                  <div className="setting-field">
-                    <span title="分轨乐谱联动">分轨乐谱联动</span>
-                    <div
-                      className="segmented setting-segmented"
-                      role="group"
-                      aria-label="分轨乐谱联动"
-                    >
-                      <button
-                        type="button"
-                        className={stemSync === "off" ? "active" : ""}
-                        aria-pressed={stemSync === "off"}
-                        title="关闭：试听不影响谱面"
-                        onClick={() => setStemSync("off")}
+                  <div className="settings-pair">
+                    <div className="setting-field">
+                      <span title="分轨乐谱联动">分轨乐谱联动</span>
+                      <div
+                        className="segmented setting-segmented"
+                        role="group"
+                        aria-label="分轨乐谱联动"
                       >
-                        关闭
-                      </button>
-                      <button
-                        type="button"
-                        className={stemSync === "scrub" ? "active" : ""}
-                        aria-pressed={stemSync === "scrub"}
-                        title="拖动定位：拖动波形才定位，播放时不跟随"
-                        onClick={() => setStemSync("scrub")}
+                        <button
+                          type="button"
+                          className={stemSync === "off" ? "active" : ""}
+                          aria-pressed={stemSync === "off"}
+                          title="关闭：试听不影响谱面"
+                          onClick={() => setStemSync("off")}
+                        >
+                          关闭
+                        </button>
+                        <button
+                          type="button"
+                          className={stemSync === "scrub" ? "active" : ""}
+                          aria-pressed={stemSync === "scrub"}
+                          title="拖动定位：拖动波形才定位，播放时不跟随"
+                          onClick={() => setStemSync("scrub")}
+                        >
+                          拖动
+                        </button>
+                        <button
+                          type="button"
+                          className={stemSync === "follow" ? "active" : ""}
+                          aria-pressed={stemSync === "follow"}
+                          title="跟随播放：拖动定位，并在试听播放时逐小节跟随"
+                          onClick={() => setStemSync("follow")}
+                        >
+                          跟随
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="setting-field">
+                      <span>和弦显示</span>
+                      <select
+                        value={chordMode}
+                        aria-label="和弦显示"
+                        onChange={(event) =>
+                          setChordMode(modeFromStored(event.target.value))
+                        }
                       >
-                        拖动
-                      </button>
-                      <button
-                        type="button"
-                        className={stemSync === "follow" ? "active" : ""}
-                        aria-pressed={stemSync === "follow"}
-                        title="跟随播放：拖动定位，并在试听播放时逐小节跟随"
-                        onClick={() => setStemSync("follow")}
-                      >
-                        跟随
-                      </button>
+                        {CHORD_MODES.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   </div>
                 </div>
@@ -4725,6 +5023,8 @@ export default function App() {
         <PreferencesModal
           prefs={appPrefs}
           shortcuts={shortcuts}
+          staveMode={staveMode}
+          onChangeStaveMode={setStaveMode}
           stemPreview={{
             stems,
             hidden: hiddenStems,

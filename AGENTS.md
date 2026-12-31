@@ -35,6 +35,7 @@ cp .env.example .env
 ```bash
 # 开发模式：一条命令启停后端 + Vite，端口自动收敛
 .venv/bin/python scripts/dev.py
+.venv/bin/python scripts/dev.py --background  # 后台启动，可关闭终端
 .venv/bin/python scripts/dev.py --status   # 只读：每个端口属于谁
 .venv/bin/python scripts/dev.py --stop     # 只停本脚本启动的进程
 .venv/bin/python scripts/dev.py --restart
@@ -132,6 +133,15 @@ GitHub 副仓库（`git@github.com:Chen81147/XBass.git`）。后续用户要求�
 
 不要强推、不要删除远端分支，除非用户明确要求；推送前确认当前分支和工作区状态。
 
+## 更新日志维护（强制）
+
+- 修改 `docs/changelog/V*.md` 前先通读该版本已有条目，并对照本轮全部改动判断每条属于
+  「新增 / 改进 / 修复」；不要只补最后一次改动，也不要重复写同一个功能。
+- 同一功能只在「新增」出现一次：首次落地时写一条概括最终能力的条目；后续对它的调参、
+  补行为、边界修复不重复写成新增，按性质归入「改进」或「修复」，能并入原条目就并入。
+- 改完用户可见功能后同步更新更新日志；发布前检查是否遗漏未提交的改动。
+- 按最终用户可见结果描述，不写开发过程流水账。
+
 ## 验证顺序
 
 仓库没有 jest/pytest/eslint。按改动类型选择验证强度：
@@ -213,7 +223,7 @@ E2E_PROJECT=<项目文件夹名> node scripts/editor-e2e.mjs
   → stems/bass.wav（+ drums/vocals/other.mp3 供试听）
   → dettato_worker.py（根 .venv，只转录贝斯轨，长音频分段 + 去重 + 内存看门狗）
   → bass.mid
-  → Beat This! 检测 BPM（跑原曲，不跑贝斯轨）
+  → Beat This! 检测 BPM 与拍号（跑原曲，不跑贝斯轨）
   → midi_to_alphatex.py（贝斯轨选择 + DP 指法 + 调式移调）
   → bass.alphatex
   → node app/web/scripts/alphatex-to-gp7.mjs
@@ -329,7 +339,7 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
 - 「已有贝斯轨」上传功能和 `/api/transcribe/bass` 已移除；旧项目 `job.json` 里的
   `inputMode: "stems"` 仅保留只读展示兼容，不能再新建。
 - 分轨试听和谱面播放共用扬声器：`startJob` / 播放按钮 / 试听条会互相暂停。
-- 流程栏固定 5 个节点：分轨 → 转录 → 检测 BPM → 指法转谱 → 生成 GP 文件。
+- 流程栏固定 5 个节点：分轨 → 转录 → 检测 BPM&拍号 → 指法转谱 → 生成 GP 文件。
   旧项目没有 `separation` 时「分轨」节点显示“未分轨”；分轨失败回退时显示琥珀色警告。
 - PDF 导出不是 `api.print()`：`renderScorePdf()` 在离屏 A4 布局重新渲染，按系统行分页、
   光栅化成 JPEG 后用 `jspdf` 打包，这样中文字体不会丢。`jspdf` 只在导出时动态加载。
@@ -430,7 +440,7 @@ WorkBuddy 走 stdio：配置在 `~/.workbuddy/mcp.json`（Windows 为
 
 ## 已知限制
 
-- 只处理 4/4；普通音符以 16 分为主，装饰音可保留 32 分，三连音/摇摆未处理。
+- 常见拍号（4/4、3/4、2/4、5/4、6/8）由 Beat This! 的 beats/downbeats 与重音推断，拿不准回退 4/4；普通音符以 16 分为主，装饰音可保留 32 分，三连音/摇摆未处理。
 - 指法是 DP 近似，不是最优演奏指法；没有手位/跨度硬约束。
 - Dettato 输出 performance MIDI；`midi_to_alphatex.py` 会按 Beat This! 的拍点量化到
   16 分网格，并用 downbeat 对齐小节线，但不会做三连音或摇摆量化。

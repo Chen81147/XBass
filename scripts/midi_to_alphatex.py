@@ -25,7 +25,9 @@ import argparse
 import bisect
 import json
 import math
+import os
 import sys
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +41,34 @@ TUNINGS: dict[str, list[int]] = {
 }
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+DEFAULT_TIME_SIGNATURE = (4, 4)
+
+
+def parse_time_signature(value) -> tuple[int, int] | None:
+    """Parse "6/8" (or a {beats, unit} mapping); None if invalid/unsupported."""
+    if isinstance(value, dict):
+        num = value.get("beats")
+        den = value.get("unit")
+    else:
+        text = str(value or "").strip().replace(" ", "")
+        if "/" not in text:
+            return None
+        head, tail = text.split("/", 1)
+        try:
+            num, den = int(head), int(tail)
+        except ValueError:
+            return None
+    try:
+        num, den = int(num), int(den)
+    except (TypeError, ValueError):
+        return None
+    if num <= 0 or den <= 0 or num > 16 or den > 32:
+        return None
+    # Every bar must map onto an integer number of 32nd-note units.
+    if (num * 32) % den != 0:
+        return None
+    return num, den
 
 # Natural major and minor keys the UI offers.
 # (display root, pitch class, alphaTex key-signature token, mode)
@@ -435,35 +465,34 @@ def parse_notes(path: Path, track_filter: str | None) -> tuple[list[Note], float
 
     notes: list[Note] = []
     for track in tracks:
-        active: dict[tuple[int, int], tuple[int, int]] = {}
+        # Dettato can leave a one-tick overlap between consecutive notes of
+        # the same pitch, so note_on for the next pluck arrives before the
+        # previous note_off. A single active slot overwrites the earlier note
+        # and the following note_off then truncates the new note to a few
+        # milliseconds (dropped later as a micro note), leaving phantom rests.
+        # Pair events FIFO per (channel, pitch) to keep both real notes.
+        active: dict[tuple[int, int], deque[tuple[int, int]]] = defaultdict(deque)
         tick = 0
         for msg in track:
             tick += msg.time
             if msg.type == "note_on" and msg.velocity > 0:
-                key = (msg.channel, msg.note)
-                if key in active:
-                    start_tick, vel = active.pop(key)
-                    notes.append(Note(
-                        tick_to_seconds(start_tick, mid.ticks_per_beat, tempos),
-                        tick_to_seconds(tick, mid.ticks_per_beat, tempos),
-                        msg.note, vel,
-                    ))
-                active[key] = (tick, msg.velocity)
+                active[(msg.channel, msg.note)].append((tick, msg.velocity))
             elif msg.type in ("note_off", "note_on"):
-                key = (msg.channel, msg.note)
-                if key in active:
-                    start_tick, vel = active.pop(key)
+                queue = active.get((msg.channel, msg.note))
+                if queue:
+                    start_tick, vel = queue.popleft()
                     notes.append(Note(
                         tick_to_seconds(start_tick, mid.ticks_per_beat, tempos),
                         tick_to_seconds(tick, mid.ticks_per_beat, tempos),
                         msg.note, vel,
                     ))
-        for (_, pitch), (start_tick, vel) in active.items():
-            notes.append(Note(
-                tick_to_seconds(start_tick, mid.ticks_per_beat, tempos),
-                tick_to_seconds(tick, mid.ticks_per_beat, tempos),
-                pitch, vel,
-            ))
+        for (_, pitch), queue in active.items():
+            for start_tick, vel in queue:
+                notes.append(Note(
+                    tick_to_seconds(start_tick, mid.ticks_per_beat, tempos),
+                    tick_to_seconds(tick, mid.ticks_per_beat, tempos),
+                    pitch, vel,
+                ))
 
     notes = [n for n in notes if n.end > n.start and 20 <= n.pitch <= 72]
     for n in notes:
@@ -1719,7 +1748,14 @@ def detect_articulations(
     }
 
     def beats(note: Note) -> float:
-        return grid.position(note.end) - grid.position(note.start)
+        # Quarter-note beats, independent of which note value Beat This! used
+        # as its tactus (e.g. dotted quarters in 6/8), so the articulation
+        # thresholds keep the same musical meaning in every meter.
+        return (
+            (grid.position(note.end) - grid.position(note.start))
+            * grid.units_per_beat
+            / 8.0
+        )
 
     # 1. Short-note runs in front of a long note: ornaments, and the pitch
     # glide of a real slide (the transcriber splits one slide into several
@@ -1809,7 +1845,7 @@ def detect_articulations(
             continue
         if beats(a_note) < ORNAMENT_MAX or beats(b_note) < ORNAMENT_MAIN:
             continue
-        units = grid.position(b_note.start) * 8.0
+        units = grid.position(b_note.start) * grid.units_per_beat
         off = min(units - math.floor(units), math.ceil(units) - units) / 8.0
         if off <= SLIDE_OFF_GRID:
             # An arrival on the grid is a normal pluck; leave it alone.
@@ -1892,8 +1928,8 @@ def quantize_rows(
     for note, (string, fret) in pairs:
         if note.absorbed:
             continue
-        u_start = grid.position(note.start) * 8.0
-        u_end = grid.position(note.end) * 8.0
+        u_start = grid.position(note.start) * grid.units_per_beat
+        u_end = grid.position(note.end) * grid.units_per_beat
         ornament = bool(
             note.grace or note.hammer or note.slide
             or note.slide_in or note.slide_out
@@ -1999,21 +2035,35 @@ class BeatGrid:
     the real beats as consecutive slots, and interpolate only genuine gaps.
 
     Downbeats are then used to anchor the bar phase. A run of at least four
-    consecutive downbeats that follow each other by exactly four kept beats
-    (and about four beat steps in time) is treated as a trusted 4/4 bar chain.
-    Its first downbeat is snapped to a whole-bar slot and its following
-    downbeats stay four slots apart, so slow slot drift and intro/pickup
-    phase errors cannot shift the whole rest of the score. Gaps between chains
-    (and the regions before/after them) keep their local beat spacing when it
-    already lands whole bars apart, and are interpolated between trusted bar
-    anchors otherwise.
+    consecutive downbeats that follow each other by the detected meter's grid
+    beats per bar (e.g. four for 4/4, three for 3/4, two for 6/8 on dotted
+    quarters) is treated as a trusted bar chain. Its first downbeat is snapped
+    to a whole-bar slot and its following downbeats stay one bar apart, so slow
+    slot drift and intro/pickup phase errors cannot shift the whole rest of the
+    score. Gaps between chains (and the regions before/after them) keep their
+    local beat spacing when it already lands whole bars apart, and are
+    interpolated between trusted bar anchors otherwise.
 
     ``position`` can be slightly negative for pickup notes; the emitter adds
     whole lead bars so those notes still land before the first downbeat.
     """
 
-    def __init__(self, tempo: dict | None, notes: list[Note], bpm: float):
+    def __init__(
+        self,
+        tempo: dict | None,
+        notes: list[Note],
+        bpm: float,
+        time_signature: tuple[int, int] = DEFAULT_TIME_SIGNATURE,
+        grid_beats_per_bar: int | None = None,
+    ):
         tempo = tempo or {}
+        self.time_signature = time_signature
+        self.bar_units = time_signature[0] * 32.0 / float(time_signature[1])
+        self.beats_per_bar = int(grid_beats_per_bar or time_signature[0])
+        if self.beats_per_bar <= 0:
+            self.beats_per_bar = time_signature[0]
+        # 32nd-note units represented by one Beat This! grid beat.
+        self.units_per_beat = self.bar_units / float(self.beats_per_bar)
         self.period = float(
             tempo.get("beatPeriod") or (60.0 / bpm if bpm else 0.5)
         )
@@ -2039,7 +2089,7 @@ class BeatGrid:
         # intro. Extend the detected bar grid backwards instead (same phase,
         # whole bars), so those empty measures stay in the score.
         if (raw_beats or raw_downbeats) and beat_step > 0 and anchor > 0:
-            bar_span = beat_step * 4.0
+            bar_span = beat_step * float(self.beats_per_bar)
             anchor -= math.floor(anchor / bar_span) * bar_span
         self.anchor = anchor
 
@@ -2076,8 +2126,8 @@ class BeatGrid:
             seq_slots.append(seq_slots[-1] + step)
 
         # Match downbeats to kept beats and find runs of downbeats that are
-        # consistently one 4/4 bar apart. These chains are trustworthy enough
-        # to (re)anchor the bar phase later in the song.
+        # consistently one detected bar apart. These chains are trustworthy
+        # enough to (re)anchor the bar phase later in the song.
         align_tol = max(0.015, 0.05 * beat_step)
         aligned: list[int | None] = []
         for d in raw_downbeats:
@@ -2099,9 +2149,9 @@ class BeatGrid:
             ok = False
             if ka is not None and kb is not None:
                 span = raw_downbeats[i + 1] - raw_downbeats[i]
-                ratio = span / (4.0 * beat_step)
+                ratio = span / (float(self.beats_per_bar) * beat_step)
                 if (
-                    seq_slots[kb] - seq_slots[ka] == 4
+                    seq_slots[kb] - seq_slots[ka] == self.beats_per_bar
                     and 0.85 <= ratio <= 1.15
                 ):
                     ok = True
@@ -2131,25 +2181,31 @@ class BeatGrid:
                 # Snap the first trusted chain to a whole-bar slot. On an
                 # exact halfway tie pick the earlier bar so pickup notes stay
                 # at the end of the preceding bar.
-                q, r = divmod(seq_slots[ka], 4)
-                if r > 2:
+                bpb = self.beats_per_bar
+                q, r = divmod(seq_slots[ka], bpb)
+                if r > bpb / 2.0:
                     q += 1
-                pos = 4 * q
+                pos = bpb * q
             else:
                 prev_k, prev_pos, prev_time = anchors[-1]
                 if ka <= prev_k:
                     continue
                 delta = raw_downbeats[first_di] - prev_time
                 nbars = max(
-                    1, int(math.floor(delta / (4.0 * beat_step) + 0.5))
+                    1,
+                    int(
+                        math.floor(
+                            delta / (float(self.beats_per_bar) * beat_step) + 0.5
+                        )
+                    ),
                 )
-                pos = prev_pos + 4 * nbars
+                pos = prev_pos + self.beats_per_bar * nbars
             anchors.append((ka, pos, raw_downbeats[first_di]))
             for di in chain[1:]:
                 k = aligned[di]
                 if k is None:
                     continue
-                pos += 4
+                pos += self.beats_per_bar
                 anchors.append((k, pos, raw_downbeats[di]))
 
         positions: dict[int, int] = {}
@@ -2205,6 +2261,37 @@ class BeatGrid:
             / span
         )
 
+    def time_at_position(self, position: float) -> float:
+        """Inverse of ``position``: beat position back to audio seconds.
+
+        Used to persist each rendered master bar's real start time so the
+        stem preview can follow the recording instead of a constant-BPM grid.
+        """
+        if not self.beat_times:
+            return self.anchor + position * self.period
+
+        if position <= self.beat_indices[0]:
+            return self.beat_times[0] + (
+                position - self.beat_indices[0]
+            ) * self.period
+        if position >= self.beat_indices[-1]:
+            return self.beat_times[-1] + (
+                position - self.beat_indices[-1]
+            ) * self.period
+
+        i = bisect.bisect_right(self.beat_indices, position) - 1
+        if i < 0:
+            return self.beat_times[0]
+        if i >= len(self.beat_indices) - 1:
+            return self.beat_times[-1]
+        p0 = self.beat_indices[i]
+        p1 = self.beat_indices[i + 1]
+        t0 = self.beat_times[i]
+        if p1 <= p0:
+            return t0
+        t1 = self.beat_times[i + 1]
+        return t0 + (position - p0) * (t1 - t0) / (p1 - p0)
+
 
 def _tex_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
@@ -2217,13 +2304,19 @@ def to_alphatex(
     title: str,
     artist: str,
     key_token: str,
+    time_signature: tuple[int, int] = DEFAULT_TIME_SIGNATURE,
 ) -> str:
     high_to_low = list(reversed(tuning))
+    ts_beats, ts_unit = time_signature
+    bar_len = int(round(ts_beats * 32.0 / ts_unit))
+    if bar_len <= 0:
+        ts_beats, ts_unit = DEFAULT_TIME_SIGNATURE
+        bar_len = 32
     lines = [
         f'\\title "{_tex_string(title)}"',
         f'\\artist "{_tex_string(artist)}"',
         f"\\tempo {int(math.floor(bpm + 0.5))}",
-        "\\ts (4 4)",
+        f"\\ts ({ts_beats} {ts_unit})",
         # alphaTex's \ks token encodes both tonic and mode, e.g. "dmajor" or
         # "aminor". The score is transposed so accidentals match the notes.
         f"\\ks {key_token}",
@@ -2241,20 +2334,20 @@ def to_alphatex(
     # Pickup notes can sit before the first downbeat. Add whole lead bars so
     # every bar starts on a downbeat instead of dropping those notes.
     min_start = min(row["start"] for row in timeline)
-    lead = max(0, math.ceil(-min_start / 32)) * 32
+    lead = max(0, math.ceil(-min_start / bar_len)) * bar_len
     if lead:
         for row in rows:
             row["start"] += lead
             row["end"] += lead
 
     last_unit = max(row["end"] for row in timeline)
-    total_bars = max(1, math.ceil(last_unit / 32))
+    total_bars = max(1, math.ceil(last_unit / bar_len))
     bar = 0
     i = 0
     pending_graces: list[dict] = []
     while bar < total_bars:
-        bar_start = bar * 32
-        bar_end = bar_start + 32
+        bar_start = bar * bar_len
+        bar_end = bar_start + bar_len
         cursor = bar_start
         tokens: list[str] = []
 
@@ -2313,6 +2406,49 @@ def to_alphatex(
     return "\n".join(lines) + "\n"
 
 
+def score_bar_start_seconds(
+    rows: list[dict],
+    grid: BeatGrid,
+    time_signature: tuple[int, int] = DEFAULT_TIME_SIGNATURE,
+) -> list[float]:
+    """Real audio start time for each emitted master bar.
+
+    Mirrors ``to_alphatex``'s lead-bar shift and bar count, then maps every
+    score bar position back through BeatGrid to seconds on the recording.
+    """
+    ts_beats, ts_unit = time_signature
+    bar_len = int(round(ts_beats * 32.0 / ts_unit))
+    if bar_len <= 0:
+        ts_beats, ts_unit = DEFAULT_TIME_SIGNATURE
+        bar_len = 32
+    timeline = [row for row in rows if not row["grace"]]
+    if not timeline:
+        return []
+    min_start = min(row["start"] for row in timeline)
+    lead = max(0, math.ceil(-min_start / bar_len)) * bar_len
+    last_unit = max(row["end"] for row in timeline)
+    total_bars = max(1, math.ceil(last_unit / bar_len))
+    times: list[float] = []
+    for bar in range(total_bars):
+        grid_units = bar * bar_len - lead
+        beat_position = grid_units / grid.units_per_beat
+        times.append(round(grid.time_at_position(beat_position), 4))
+    return times
+
+
+def write_score_bar_start_seconds(
+    tempo_path: Path, tempo: dict, bar_times: list[float]
+) -> None:
+    """Persist the score timeline into the existing tempo.json atomically."""
+    updated = dict(tempo)
+    updated["scoreBarStartSeconds"] = bar_times
+    tmp = tempo_path.with_name(tempo_path.name + ".tmp")
+    tmp.write_text(
+        json.dumps(updated, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    os.replace(tmp, tempo_path)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("midi", type=Path)
@@ -2342,6 +2478,18 @@ def main() -> None:
         help="Beat This! tempo.json with beat/downbeat timestamps for bar alignment",
     )
     ap.add_argument(
+        "--time-signature",
+        default=None,
+        help="override time signature such as 4/4, 3/4, 5/4, 6/8 (default: read from tempo-json, else 4/4)",
+    )
+    ap.add_argument(
+        "--beats-per-bar",
+        type=int,
+        default=None,
+        help="Beat This! grid beats per bar (e.g. 2 for 6/8 on dotted-quarter beats); "
+        "default: read from tempo-json",
+    )
+    ap.add_argument(
         "--key",
         default=None,
         help="target key id such as C, F#, Bb (major) or Am, F#m, Bbm (minor); "
@@ -2359,7 +2507,14 @@ def main() -> None:
         help="disable articulation detection (hammer/pull, slides, grace notes, "
         "ghost/dead notes) - useful for A/B comparison",
     )
+    ap.add_argument(
+        "--sync-only",
+        action="store_true",
+        help="only compute and write scoreBarStartSeconds into --tempo-json",
+    )
     args = ap.parse_args()
+    if args.sync_only and not args.tempo_json:
+        raise SystemExit("--sync-only requires --tempo-json")
 
     notes, midi_bpm = parse_notes(args.midi, args.track or None)
     source_notes = len(notes)
@@ -2370,6 +2525,37 @@ def main() -> None:
         except (OSError, ValueError) as exc:
             print(f"tempo-json ignored: {exc}", file=sys.stderr)
     bpm = args.bpm or (float(tempo["bpm"]) if tempo and tempo.get("bpm") else midi_bpm)
+
+    time_signature = DEFAULT_TIME_SIGNATURE
+    grid_beats_per_bar: int | None = None
+    if tempo:
+        parsed = parse_time_signature(tempo.get("timeSignature"))
+        if parsed:
+            time_signature = parsed
+        raw_grid = tempo.get("gridBeatsPerBar")
+        if isinstance(raw_grid, (int, float)) and int(raw_grid) > 0:
+            grid_beats_per_bar = int(raw_grid)
+    if args.time_signature:
+        parsed = parse_time_signature(args.time_signature)
+        if not parsed:
+            raise SystemExit(f"unsupported time signature: {args.time_signature!r}")
+        time_signature = parsed
+    if args.beats_per_bar is not None:
+        if args.beats_per_bar <= 0:
+            raise SystemExit("--beats-per-bar must be positive")
+        grid_beats_per_bar = args.beats_per_bar
+    elif grid_beats_per_bar is None:
+        # Without a detected grid, assume quarter-note tactus except 6/8,
+        # whose usual two dotted-quarter beats per bar are the safe default.
+        if time_signature == (6, 8):
+            grid_beats_per_bar = 2
+        else:
+            grid_beats_per_bar = time_signature[0]
+    print(
+        f"meter: {time_signature[0]}/{time_signature[1]} "
+        f"({grid_beats_per_bar} grid beat(s)/bar)",
+        file=sys.stderr,
+    )
 
     notes, filtered_silent_notes = (
         drop_silent_notes(notes, args.audio) if args.audio else (notes, 0)
@@ -2409,7 +2595,13 @@ def main() -> None:
             notes, args.audio, score_transpose=delta, tuning=tuning
         )
         audio_counts.update(cleanup_counts)
-    grid = BeatGrid(tempo, notes, bpm)
+    grid = BeatGrid(
+        tempo,
+        notes,
+        bpm,
+        time_signature=time_signature,
+        grid_beats_per_bar=grid_beats_per_bar,
+    )
     if args.audio and not args.plain:
         notes, recovered = recover_audio_onsets(
             notes,
@@ -2461,7 +2653,24 @@ def main() -> None:
             pairs, grid, slide_in_hints, slide_out_hints
         )
     rows = quantize_rows(pairs, grid, counts=None if args.plain else counts)
-    tex = to_alphatex(rows, tuning, bpm, args.title, args.artist, target_key[2])
+    bar_times = score_bar_start_seconds(rows, grid, time_signature)
+    if args.sync_only:
+        if tempo is None:
+            tempo = {}
+        write_score_bar_start_seconds(args.tempo_json, tempo, bar_times)
+        print(f"wrote scoreBarStartSeconds ({len(bar_times)} bars) to {args.tempo_json}")
+        return
+    tex = to_alphatex(
+        rows,
+        tuning,
+        bpm,
+        args.title,
+        args.artist,
+        target_key[2],
+        time_signature=time_signature,
+    )
+    if args.output and args.tempo_json and tempo is not None:
+        write_score_bar_start_seconds(args.tempo_json, tempo, bar_times)
 
     kept = [pair[0] for pair in pairs if not pair[0].absorbed]
     if args.stats_json:
@@ -2470,6 +2679,8 @@ def main() -> None:
             "notes": len(kept),
             "bars": bars,
             "bpm": round(float(bpm), 2),
+            "timeSignature": f"{time_signature[0]}/{time_signature[1]}",
+            "gridBeatsPerBar": grid.beats_per_bar,
             "key": target_key[0],
             "keyMode": target_key[3],
             "keyToken": target_key[2],

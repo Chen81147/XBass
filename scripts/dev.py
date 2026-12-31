@@ -13,6 +13,7 @@ silently showed the packaged app. This script owns both processes:
 
 Examples:
   .venv/bin/python scripts/dev.py
+  .venv/bin/python scripts/dev.py --background
   .venv/bin/python scripts/dev.py --status
   .venv/bin/python scripts/dev.py --restart
   .venv/bin/python scripts/dev.py --stop
@@ -374,6 +375,7 @@ def _spawn(cmd: list[str], cwd: Path, env: dict[str, str], log_path: Path) -> su
             cmd,
             cwd=str(cwd),
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
             **kwargs,
@@ -538,6 +540,11 @@ def _start(args: argparse.Namespace) -> int:
     )
 
     print()
+    if args.background:
+        print(f"XBass 开发环境已在后台运行：{WEB_URL}")
+        print(f"  后端 {api_url}   前端 {WEB_URL}")
+        print("  可以关闭终端；用 --status 查看，--stop 停止。")
+        return 0
     print(f"XBass 开发环境已就绪：{WEB_URL}")
     print(f"  后端 {api_url}   前端 {WEB_URL}")
     print("  Ctrl-C 停止两端；另开终端用 --status / --stop 管理。")
@@ -568,6 +575,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--status", action="store_true", help="只看端口占用，不动任何进程")
     parser.add_argument("--stop", action="store_true", help="停止开发环境（状态丢失时按端口清理本仓库后端）")
     parser.add_argument("--restart", action="store_true", help="强制重启（含本仓库的 Vite）")
+    parser.add_argument(
+        "--background",
+        "-b",
+        action="store_true",
+        help="启动后立即返回，前后端在后台运行（用 --stop 停止）",
+    )
     parser.add_argument("--dry-run", action="store_true", help="只打印将执行的命令")
     return parser.parse_args()
 

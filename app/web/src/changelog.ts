@@ -45,9 +45,9 @@ function parseRelease(path: string, raw: string): ChangelogRelease {
       continue;
     }
 
-    const dateMatch = line.match(/发布日期[：:]\s*(\d{4}-\d{2}-\d{2})/);
-    if (dateMatch) {
-      date = dateMatch[1];
+    if (/^[-*]\s*发布日期[：:]/.test(line)) {
+      const dateMatch = line.match(/发布日期[：:]\s*(\d{4}-\d{2}-\d{2})/);
+      if (dateMatch) date = dateMatch[1];
       continue;
     }
     if (/^[-*]\s*版本号[：:]/.test(line)) continue;

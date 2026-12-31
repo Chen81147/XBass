@@ -43,6 +43,8 @@ cp .env.example .env
 ```bash
 # 开发模式：后端 + Vite，一条命令，端口自动收敛
 .venv/bin/python scripts/dev.py
+# 后台启动：命令立即返回，可关闭终端
+.venv/bin/python scripts/dev.py --background
 
 # 只看端口占用 / 停止 / 强制重启
 .venv/bin/python scripts/dev.py --status
@@ -174,7 +176,7 @@ xbass/
 │   ├── dettato_worker.py   安全分段转录 + 真实进度事件
 │   ├── components.py       首次启动组件清单 / 下载 / 校验
 │   ├── release.py          slim / offline 分发包构建
-│   ├── detect_tempo.py     Beat This! BPM 检测
+│   ├── detect_tempo.py     Beat This! BPM 与拍号检测
 │   ├── midi_to_alphatex.py MIDI → alphaTex + 指法 + 移调
 │   ├── poc_dettato.sh      CLI 全流程
 │   └── logs/               本地日志（不提交）

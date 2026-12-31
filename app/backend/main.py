@@ -17,6 +17,7 @@ from collections import deque
 import json
 import importlib.util
 import logging
+import math
 import os
 import platform
 import re
@@ -507,7 +508,7 @@ STAGE_LABELS = {
     "separate": "分离音轨",
     "transcribe": "转录中",
     "save": "写出 MIDI",
-    "beat": "检测 BPM",
+    "beat": "检测 BPM&拍号",
     "midi": "MIDI → alphaTex",
     "alphatex": "alphaTex → Guitar Pro",
     "gp7": "生成 GP 文件",
@@ -522,7 +523,7 @@ STAGE_LABELS = {
 PIPELINE: list[tuple[str, str]] = [
     ("separate", "分轨"),
     ("transcribe", "转录"),
-    ("beat", "检测 BPM"),
+    ("beat", "检测 BPM&拍号"),
     ("midi", "指法转谱"),
     ("export", "生成 GP 文件"),
 ]
@@ -958,6 +959,55 @@ def _install_signal_handlers() -> None:
             pass
 
 
+def _migrate_project_layout(project: Path, data: dict[str, Any]) -> bool:
+    """Fold legacy per-project scratch files into job.json / cleaner layout."""
+    changed = False
+    legacy_layout = "stats" not in data
+    stats_path = project / "bass.stats.json"
+    if stats_path.is_file():
+        if "stats" not in data:
+            try:
+                data["stats"] = json.loads(stats_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data["stats"] = {}
+            changed = True
+        if "stats" in data:
+            try:
+                job_path = project / "job.json"
+                tmp = job_path.with_name(job_path.name + ".tmp")
+                tmp.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=1),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, job_path)
+            except OSError:
+                changed = False
+            else:
+                try:
+                    stats_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    dettato_dir = project / "dettato"
+    if dettato_dir.exists() and (project / "bass.mid").is_file():
+        shutil.rmtree(dettato_dir, ignore_errors=True)
+    separation_file = project / "stems" / "separation.json"
+    if separation_file.exists():
+        try:
+            separation_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if legacy_layout and "stats" in data:
+        # Note editing is paused; drop the old edited copy once during the
+        # layout migration. Future edits are not removed by this migration.
+        edited = project / "bass.edited.gp"
+        if edited.exists():
+            try:
+                edited.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return changed
+
+
 def _recover_jobs() -> None:
     """Reload persisted jobs and turn interrupted runs into a visible state."""
     for path in sorted(PROJECTS.glob("*/job.json")):
@@ -969,6 +1019,7 @@ def _recover_jobs() -> None:
         except Exception:  # noqa: BLE001
             continue
         data["id"] = job_id
+        migrated = _migrate_project_layout(path.parent, data)
         if data.get("status") in ("queued", "running"):
             pid = data.get("pid")
             if isinstance(pid, int) and _pid_alive(pid) and _is_worker_pid(pid):
@@ -994,6 +1045,8 @@ def _recover_jobs() -> None:
         else:
             with LOCK:
                 JOBS[job_id] = data
+                if migrated:
+                    _persist(job_id)
 
 
 # --------------------------------------------------------------------------- job log
@@ -1511,25 +1564,168 @@ def _prepare_analysis_audio(
 
 def _reveal_in_file_manager(path: Path) -> None:
     """Open the local file manager at path, selecting files where supported."""
+    target = path.resolve()
     system = platform.system()
     if system == "Darwin":
-        args = ["open", str(path)]
-        if path.is_file():
-            args = ["open", "-R", str(path)]
-    elif system == "Windows":
-        args = ["explorer", str(path)]
-        if path.is_file():
-            args = ["explorer", f"/select,{path}"]
-    else:
-        target = path if path.is_dir() else path.parent
-        args = ["xdg-open", str(target)]
-    subprocess.Popen(
-        args,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=os.name != "nt",
-        **_no_window(),
-    )
+        # LaunchServices can fail to resolve the name "Finder" in background
+        # processes, so try its bundle id, its absolute app path, and plain
+        # `open` (default folder handler) in order.
+        reveal_args = ["-R", str(target)] if target.is_file() else [str(target)]
+        candidates: list[tuple[str, list[str]]] = []
+        # A background backend may live in a different launchd bootstrap
+        # session than the logged-in GUI, where LaunchServices cannot resolve
+        # Finder/apps. Running `open` inside Finder's own bootstrap namespace
+        # (bsexec) restores normal GUI opening.
+        finder_pid: str | None = None
+        # `pgrep` relies on sysmond and can fail in restricted/sandboxed
+        # sessions, so fall back to `ps` which reads the process table directly.
+        try:
+            pgrep = subprocess.run(
+                ["/usr/bin/pgrep", "-x", "Finder"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pgrep = None
+        if pgrep is not None and pgrep.returncode == 0 and pgrep.stdout.split():
+            finder_pid = pgrep.stdout.split()[0]
+        if not finder_pid:
+            try:
+                ps_proc = subprocess.run(
+                    ["/bin/ps", "-axo", "pid=,comm="],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                ps_proc = None
+            if ps_proc is not None and ps_proc.returncode == 0:
+                for line in ps_proc.stdout.splitlines():
+                    parts = line.strip().split(None, 1)
+                    if (
+                        len(parts) == 2
+                        and parts[1].rstrip().endswith(
+                            "/Finder.app/Contents/MacOS/Finder"
+                        )
+                    ):
+                        finder_pid = parts[0]
+                        break
+        if finder_pid:
+            candidates.append(
+                (
+                    "launchctl bsexec open",
+                    [
+                        "/bin/launchctl",
+                        "bsexec",
+                        finder_pid,
+                        "/usr/bin/open",
+                        "-b",
+                        "com.apple.finder",
+                        *reveal_args,
+                    ],
+                )
+            )
+        candidates.extend(
+            [
+                (
+                    "open -b com.apple.finder",
+                    ["/usr/bin/open", "-b", "com.apple.finder", *reveal_args],
+                ),
+                (
+                    "open -a Finder.app",
+                    [
+                        "/usr/bin/open",
+                        "-a",
+                        "/System/Library/CoreServices/Finder.app",
+                        *reveal_args,
+                    ],
+                ),
+                ("open", ["/usr/bin/open", *reveal_args]),
+            ]
+        )
+        failures: list[str] = []
+        for label, args in candidates:
+            try:
+                proc = subprocess.run(
+                    args, capture_output=True, text=True, timeout=15
+                )
+            except subprocess.TimeoutExpired:
+                failures.append(f"{label}: timed out")
+                continue
+            except OSError as exc:
+                failures.append(f"{label}: {exc}")
+                continue
+            if proc.returncode == 0:
+                return
+            detail = (proc.stderr or proc.stdout or "").strip()
+            failures.append(f"{label}: {detail or f'exit {proc.returncode}'}")
+        # LaunchServices by name/bundle id can be unavailable to a background
+        # backend process; targeting the Finder.app path via AppleScript is
+        # resolved directly and works in that case.
+        opener = "reveal" if target.is_file() else "open"
+        script = (
+            "on run argv\n"
+            'tell application "/System/Library/CoreServices/Finder.app"\n'
+            "activate\n"
+            f"{opener} (POSIX file (item 1 of argv))\n"
+            "end tell\n"
+            "end run"
+        )
+        try:
+            fallback = subprocess.run(
+                ["/usr/bin/osascript", "-e", script, str(target)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            failures.append("osascript: timed out")
+        except OSError as exc:
+            failures.append(f"osascript: {exc}")
+        else:
+            if fallback.returncode == 0:
+                return
+            detail = (fallback.stderr or fallback.stdout or "").strip()
+            failures.append(f"osascript: {detail or f'exit {fallback.returncode}'}")
+        details = "; ".join(failures)
+        if len(details) > 600:
+            details = details[:600] + "…"
+        raise OSError(
+            f"无法在 Finder 中打开 {target}。"
+            "当前后端可能运行在没有 macOS 图形会话的环境中"
+            "（例如 OpenCode 内置终端或后台服务）；"
+            "请从系统“终端”或 XBass 应用启动后重试，或手动打开该路径。"
+            f"（尝试详情：{details}）"
+        )
+    if system == "Windows":
+        args = ["explorer", str(target)]
+        if target.is_file():
+            args = ["explorer", f"/select,{target}"]
+        subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=False,
+            **_no_window(),
+        )
+        return
+    target_dir = target if target.is_dir() else target.parent
+    try:
+        proc = subprocess.run(
+            ["xdg-open", str(target_dir)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OSError("xdg-open timed out") from exc
+    if proc.returncode != 0:
+        detail = (
+            (proc.stderr or proc.stdout or "").strip()
+            or f"xdg-open exited with {proc.returncode}"
+        )
+        raise OSError(detail)
 
 
 # --------------------------------------------------------------------------- job runner
@@ -1646,9 +1842,13 @@ def run_job(
                         timeout=int(os.environ.get("XBASS_SEPARATE_TIMEOUT", "1800")),
                         env=_worker_env(model),
                     )
+                    separation_file = stems_dir / "separation.json"
                     summary = json.loads(
-                        (stems_dir / "separation.json").read_text(encoding="utf-8")
+                        separation_file.read_text(encoding="utf-8")
                     )
+                    # The metadata is persisted in job.json; keep only the
+                    # audio files in the finished project directory.
+                    separation_file.unlink(missing_ok=True)
                     stem_bass = stems_dir / "bass.wav"
                     if not stem_bass.is_file():
                         raise RuntimeError("分轨没有产出 bass.wav")
@@ -1725,9 +1925,13 @@ def run_job(
             if not mids:
                 raise RuntimeError(f"没有生成 MIDI：{out_dir}")
             _raise_if_cancelled(job_id)
-            midi = mids[0]
-            shutil.copyfile(midi, project / "bass.mid")
-            jlog.write(f"MIDI: {midi} -> {project / 'bass.mid'}")
+            worker_midi = mids[0]
+            midi = project / "bass.mid"
+            shutil.copyfile(worker_midi, midi)
+            jlog.write(f"MIDI: {worker_midi} -> {midi}")
+            # Worker output directory is scratch space; the project only keeps
+            # the canonical bass.mid copy.
+            shutil.rmtree(out_dir, ignore_errors=True)
 
             # Detect the real tempo from the original recording. This is local
             # (Beat This!) and must not fail the whole transcription: a failed
@@ -1740,9 +1944,10 @@ def run_job(
                 progress=90,
                 detail=f"分析{bpm_source_label}节拍（Beat This!）",
             )
-            jlog.write(f"stage: 检测 BPM（Beat This!，{bpm_source_label}）")
+            jlog.write(f"stage: 检测 BPM&拍号（Beat This!，{bpm_source_label}）")
             tempo_file = project / "tempo.json"
             bpm: float | None = None
+            time_sig = "4/4"
             try:
                 _run_stream(
                     job_id,
@@ -1761,13 +1966,20 @@ def run_job(
                 )
                 tempo = json.loads(tempo_file.read_text(encoding="utf-8"))
                 bpm = float(tempo["bpm"])
+                time_sig = str(tempo.get("timeSignature") or "4/4")
+                meter_conf = tempo.get("meterConfidence")
                 _set(
                     job_id,
                     bpm=round(bpm, 2),
+                    timeSignature=time_sig,
                     bpmSource="beat_this",
-                    detail=f"检测到 {int(bpm + 0.5)} BPM",
+                    detail=f"检测到 {int(bpm + 0.5)} BPM · {time_sig}",
                 )
-                jlog.write(f"tempo: {bpm:.2f} BPM ({tempo.get('beatCount')} beats)")
+                jlog.write(
+                    f"tempo: {bpm:.2f} BPM · {time_sig}"
+                    + (f" (confidence {meter_conf})" if meter_conf is not None else "")
+                    + f" ({tempo.get('beatCount')} beats)"
+                )
             except JobCancelled:
                 raise
             except Exception as exc:  # noqa: BLE001 - tempo is best-effort
@@ -1775,13 +1987,14 @@ def run_job(
                 _set(
                     job_id,
                     bpmSource="midi",
-                    detail="测速失败，回退到 MIDI 中的 120 BPM",
+                    timeSignature="4/4",
+                    detail="测速失败，回退到 MIDI 中的 120 BPM · 4/4",
                 )
                 _mark_stage(
                     job_id,
                     "beat",
                     "skipped",
-                    detail="测速失败，回退 120 BPM",
+                    detail="测速失败，回退 120 BPM · 4/4",
                 )
 
             _set(
@@ -1834,13 +2047,23 @@ def run_job(
                 stats = json.loads(stats_file.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 stats = {}
+            finally:
+                # Stats live inside job.json from now on.
+                stats_file.unlink(missing_ok=True)
             if stats:
                 jlog.write(
                     "stats: "
                     + json.dumps(
                         {
                             k: stats.get(k)
-                            for k in ("notes", "bars", "droppedNotes", "key", "bpm")
+                            for k in (
+                        "notes",
+                        "bars",
+                        "droppedNotes",
+                        "key",
+                        "bpm",
+                        "timeSignature",
+                    )
                         },
                         ensure_ascii=False,
                     )
@@ -1901,11 +2124,12 @@ def run_job(
                 message="完成",
                 detail=(
                     f"用时 {elapsed}s"
-                    + (f" · {int(bpm + 0.5)} BPM" if bpm else "")
+                    + (f" · {int(bpm + 0.5)} BPM · {time_sig}" if bpm else "")
                     + (f" · {_key_label(score_key)}" if score_key else "")
                 ),
                 elapsed=elapsed,
                 eta=0,
+                stats=stats,
                 result={
                     "title": title,
                     "artist": artist,
@@ -1913,6 +2137,7 @@ def run_job(
                     "alphatex": f"/api/projects/{job_id}/alphatex",
                     "midi": f"/api/projects/{job_id}/midi",
                     "bpm": round(bpm, 2) if bpm else stats.get("bpm"),
+                    "timeSignature": stats.get("timeSignature") or time_sig,
                     "key": score_key or stats.get("key"),
                     "notes": stats.get("notes"),
                     "bars": stats.get("bars"),
@@ -2842,7 +3067,7 @@ def reveal_data() -> dict[str, str]:
         target.mkdir(parents=True, exist_ok=True)
         _reveal_in_file_manager(target)
     except OSError as exc:
-        raise HTTPException(500, f"cannot open file manager: {exc}") from exc
+        raise HTTPException(500, str(exc)) from exc
     return {"revealed": str(target)}
 
 
@@ -2854,8 +3079,196 @@ def reveal_logs() -> dict[str, str]:
         target.mkdir(parents=True, exist_ok=True)
         _reveal_in_file_manager(target)
     except OSError as exc:
-        raise HTTPException(500, f"cannot open file manager: {exc}") from exc
+        raise HTTPException(500, str(exc)) from exc
     return {"revealed": str(target)}
+
+
+_SYNC_TIMELINE_LOCK = threading.Lock()
+
+
+def _valid_bar_start_seconds(value: Any) -> list[float] | None:
+    if not isinstance(value, list) or not value:
+        return None
+    result: list[float] = []
+    for item in value:
+        if (
+            isinstance(item, bool)
+            or not isinstance(item, (int, float))
+            or not math.isfinite(float(item))
+        ):
+            return None
+        result.append(float(item))
+    return result
+
+
+def _read_bar_start_seconds(tempo_path: Path) -> list[float] | None:
+    try:
+        data = json.loads(tempo_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return _valid_bar_start_seconds(data.get("scoreBarStartSeconds"))
+
+
+def _backfill_bar_start_seconds(project_dir: Path) -> list[float] | None:
+    """Rebuild scoreBarStartSeconds for old projects from existing files."""
+    tempo_path = project_dir / "tempo.json"
+    midi_path = project_dir / "bass.mid"
+    stats_path = project_dir / "bass.stats.json"
+    if not tempo_path.is_file() or not midi_path.is_file():
+        return None
+    try:
+        tempo = json.loads(tempo_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    job_data: dict[str, Any] = {}
+    job_path = project_dir / "job.json"
+    if job_path.is_file():
+        try:
+            job_data = json.loads(job_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            job_data = {}
+    stats: dict[str, Any] = (
+        job_data.get("stats") if isinstance(job_data.get("stats"), dict) else {}
+    )
+    if not stats and stats_path.is_file():
+        # Compatibility for an old project before layout migration runs.
+        try:
+            stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stats = {}
+
+    cmd = [
+        str(PYTHON),
+        str(SCRIPTS_DIR / "midi_to_alphatex.py"),
+        str(midi_path),
+        "--tempo-json",
+        str(tempo_path),
+        "--sync-only",
+        "--tuning",
+        str(stats.get("tuning") or job_data.get("tuning") or "4"),
+    ]
+    bpm = tempo.get("bpm") or stats.get("bpm")
+    if isinstance(bpm, (int, float)) and float(bpm) > 0:
+        cmd += ["--bpm", f"{float(bpm):.4f}"]
+    max_fret = stats.get("maxFret")
+    if isinstance(max_fret, int) and max_fret > 0:
+        cmd += ["--max-fret", str(max_fret)]
+    key_arg: str | None = None
+    if isinstance(stats.get("keyToken"), str) and stats["keyToken"]:
+        key_arg = stats["keyToken"]
+    elif isinstance(stats.get("key"), str) and stats["key"]:
+        minor = stats.get("keyMode") == "minor"
+        key_arg = f"{stats['key']}m" if minor else stats["key"]
+    if key_arg:
+        cmd += ["--key", key_arg]
+    bass_audio = project_dir / "stems" / "bass.wav"
+    if bass_audio.is_file():
+        cmd += ["--audio", str(bass_audio)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            **_no_window(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning(
+            "score timeline backfill failed for %s: %s", project_dir.name, exc
+        )
+        return None
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        logger.warning(
+            "score timeline backfill failed for %s (exit %s): %s",
+            project_dir.name,
+            proc.returncode,
+            detail,
+        )
+        return None
+    return _read_bar_start_seconds(tempo_path)
+
+
+def _project_bar_start_seconds(project_dir: Path) -> list[float] | None:
+    tempo_path = project_dir / "tempo.json"
+    if not tempo_path.is_file():
+        return None
+    existing = _read_bar_start_seconds(tempo_path)
+    if existing is not None:
+        return existing
+    with _SYNC_TIMELINE_LOCK:
+        existing = _read_bar_start_seconds(tempo_path)
+        if existing is not None:
+            return existing
+        return _backfill_bar_start_seconds(project_dir)
+
+
+@app.get("/api/projects/{job_id}/sync")
+def project_sync(job_id: str) -> dict[str, Any]:
+    """Return each rendered master bar's real start time in the stem audio."""
+    project_dir = _proj(job_id)
+    if not project_dir.is_dir():
+        raise HTTPException(404, "project not found")
+    return {"barStartSeconds": _project_bar_start_seconds(project_dir)}
+
+
+_CHORDS_LOCK = threading.Lock()
+
+
+def _project_chords(project_dir: Path) -> dict[str, Any]:
+    """Return cached per-bar chord recognition, computing it on first request."""
+    chords_path = project_dir / "chords.json"
+    with _CHORDS_LOCK:
+        if chords_path.is_file():
+            try:
+                cached = json.loads(chords_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and isinstance(cached.get("bars"), list):
+                    return cached
+            except (OSError, ValueError):
+                pass
+        # Old projects may not have scoreBarStartSeconds yet; the sync
+        # timeline backfill writes it into tempo.json, which the chord
+        # recognizer needs for bar alignment.
+        _project_bar_start_seconds(project_dir)
+        script = SCRIPTS_DIR / "recognize_chords.py"
+        if not script.is_file():
+            raise HTTPException(500, "chord recognition script missing")
+        try:
+            proc = subprocess.run(
+                [str(PYTHON), str(script), str(project_dir)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=int(os.environ.get("XBASS_CHORDS_TIMEOUT", "240")),
+                **_no_window(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("chord recognition failed for %s: %s", project_dir.name, exc)
+            raise HTTPException(500, f"chord recognition failed: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            msg = detail[-1] if detail else f"exit {proc.returncode}"
+            logger.warning("chord recognition failed for %s: %s", project_dir.name, msg)
+            raise HTTPException(500, f"chord recognition failed: {msg}")
+        try:
+            data = json.loads(chords_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logger.warning("chord result unreadable for %s: %s", project_dir.name, exc)
+            raise HTTPException(500, "chord result unreadable") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("bars"), list):
+            raise HTTPException(500, "chord result malformed")
+        return data
+
+
+@app.get("/api/projects/{job_id}/chords")
+def project_chords(job_id: str) -> dict[str, Any]:
+    """Per-bar recognized chords (cached in the project's chords.json)."""
+    project_dir = _proj(job_id)
+    if not project_dir.is_dir():
+        raise HTTPException(404, "project not found")
+    return _project_chords(project_dir)
 
 
 @app.post("/api/projects/{job_id}/reveal")
@@ -2870,7 +3283,7 @@ def reveal_project(job_id: str) -> dict[str, str]:
     try:
         _reveal_in_file_manager(target)
     except OSError as exc:
-        raise HTTPException(500, f"cannot open file manager: {exc}") from exc
+        raise HTTPException(500, str(exc)) from exc
     return {"revealed": str(target)}
 
 

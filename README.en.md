@@ -64,7 +64,7 @@ Tool list, port settings, and troubleshooting: [xbass-mcp README](https://gitee.
 ## Known limitations
 
 1. BPM is detected locally by Beat This!; weak rhythms, tempo changes, or drumless songs may be inaccurate
-2. Only 4/4 is handled; ordinary notes snap to a sixteenth-note grid, while ornaments may keep thirty-second resolution. Triplets / swing are not supported. Fingering is a DP approximation (low-position preference + fewer position shifts), not optimal performance fingering
+2. Common meters (4/4, 3/4, 2/4, 5/4, 6/8) are detected automatically and bars follow the detected meter, falling back to 4/4 when uncertain; ordinary notes snap to a sixteenth-note grid, while ornaments may keep thirty-second resolution. Triplets / swing are not supported. Fingering is a DP approximation (low-position preference + fewer position shifts), not optimal performance fingering
 3. Articulation detection (hammer-ons, pull-offs, slides, grace notes, ghost notes, dead notes, etc.) is still unreliable and is not considered supported yet
 4. Only GP7 is exported; GP5 is not supported
 5. Long-audio chunking and separation fallback may introduce boundary differences or extra harmonics; each project uses about 70MB (bass.wav + three MP3 stems)
